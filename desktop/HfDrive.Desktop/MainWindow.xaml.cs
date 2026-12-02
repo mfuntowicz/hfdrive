@@ -7,6 +7,7 @@ using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Navigation;
 using Windows.Foundation;
 using Windows.Graphics;
 using Windows.Win32;
@@ -17,15 +18,10 @@ namespace HfDrive.Desktop;
 /// <summary>
 /// Lifecycle shell of the desktop application.
 ///
-/// Surface selection: the window always starts with the compact onboarding
-/// surface (the shared SetupPage, no navigation pane) while authenticating and
-/// loading state — there is never a full-dashboard flash first. When an
-/// accepted provider status of the live session shows at least one configured
-/// connection, the window switches to the full normal shell. A compact wizard
-/// is only reset when an accepted status truly reports zero connections (a
-/// disconnect is not an empty configuration); a successful setup screen stays
-/// until the setup model raises <c>Finished</c>. "Setup" navigation and
-/// Add drive open the same compact shared SetupPage.
+/// Startup begins on the compact setup surface while status loads. A live
+/// snapshot with a configured connection can open the normal shell, but
+/// explicit navigation takes priority. Missing or empty status never takes
+/// the user out of Settings or a connection removal review.
 ///
 /// Provider startup: on launch the window connects to an existing provider
 /// pipe first; if none is listening it starts exactly the packaged (or, in
@@ -79,17 +75,15 @@ public sealed partial class MainWindow : Window
     private NavigationView? _navigation;
     private Frame? _contentFrame;
     private Frame? _compactFrame;
+    /// <summary>True while a Remove connection landing waits for the operations page to exist.</summary>
+    private bool _removeConnectionLandingPending;
     private string _lastNormalTag = "settings";
     private bool _isCompact;
-    private bool _hasNormalShell;
-    private bool _startupDecisionMade;
     private bool _startupCompleted;
     private bool _startupRunning;
     private bool _closed;
-    private bool _previousNeedsSetup;
-    /// <summary>True while the compact flow was opened explicitly by the user
-    /// (Add drive); automatic onboarding keeps it false.</summary>
-    private bool _explicitAddDrive;
+    // User-opened or suspended setup keeps its draft until it finishes.
+    private bool _keepSetupDraft;
     private string? _lastLaunchDetail;
     private readonly CancellationTokenSource _windowLifetime = new();
 
@@ -127,9 +121,8 @@ public sealed partial class MainWindow : Window
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
         _session.StateChanged += OnSessionStateChanged;
 
-        // Compact first: the onboarding surface shows the real connection and
-        // login state as it arrives; the normal shell appears only for a
-        // configured account.
+        // Start compact while waiting for the first live status or an explicit
+        // navigation request.
         ShowCompactShell();
         _viewModel.ApplySessionState();
 
@@ -171,12 +164,11 @@ public sealed partial class MainWindow : Window
     /// exactly this id arrives.</param>
     public void OpenSection(string tag, Guid? connectionId, Guid? conflictId)
     {
-        if (tag == "setup" && _viewModel.HasObservedStatus && !_viewModel.NeedsSetup)
-            OpenAddDriveFlow(explicitRequest: true);
-        else if (_viewModel.NeedsSetup || (!_hasNormalShell && !_viewModel.HasObservedStatus))
-            ShowCompactShell();
+        if (tag == "setup")
+            OpenAddDriveFlow();
         else
         {
+            if (_isCompact) _keepSetupDraft = true;
             _lastNormalTag = tag is "settings" or "connections" or "operations" ? tag : "account";
             ShowNormalShell();
             if (tag == "operations" && connectionId is { } scoped)
@@ -184,6 +176,36 @@ public sealed partial class MainWindow : Window
         }
         AppWindow.Show();
         Activate();
+    }
+
+    /// <summary>
+    /// Narrow entry for Connections → Remove connection: opens the operations
+    /// surface scoped to the given connection (the scope UUID is prefilled
+    /// exactly like every scoped entry) and lands on its Remove connection
+    /// card — heading, removal mode and preview controls in view, keyboard
+    /// focus on the removal mode. Presentation only: nothing is prepared,
+    /// confirmed or otherwise submitted, so every removal step stays with the
+    /// user. Recorded-conflict routing is untouched — this entry carries no
+    /// conflict id and never selects a conflict row.
+    /// </summary>
+    public void OpenConnectionRemoval(Guid connectionId)
+    {
+        OpenSection("operations", connectionId, null);
+        if (_contentFrame?.Content is OperationsPage page)
+            page.FocusRemoveConnectionWorkflow();
+        else
+            _removeConnectionLandingPending = true;
+    }
+
+    /// <summary>
+    /// Applies a queued Remove connection landing once the operations page
+    /// instance exists (a first navigation creates it after the request).
+    /// </summary>
+    private void OnContentNavigated(object sender, NavigationEventArgs e)
+    {
+        if (!_removeConnectionLandingPending || e.Content is not OperationsPage page) return;
+        _removeConnectionLandingPending = false;
+        page.FocusRemoveConnectionWorkflow();
     }
 
     /// <summary>
@@ -217,15 +239,14 @@ public sealed partial class MainWindow : Window
         _compactFrame ??= CreateSetupFrame();
         ShellHost.Children.Clear();
         ShellHost.Children.Add(_compactFrame);
-        // A way back exists only once a normal shell has been established.
-        CompactHeader.Visibility = _hasNormalShell ? Visibility.Visible : Visibility.Collapsed;
+        CompactHeader.Visibility = Visibility.Visible;
+        BackToShellButton.Visibility = _navigation is null ? Visibility.Collapsed : Visibility.Visible;
         ApplyWindowSize(compact: true);
         UpdateCaptionDragRegion();
     }
 
     private void ShowNormalShell()
     {
-        _hasNormalShell = true;
         _isCompact = false;
         // Themed branded caption chrome (idempotent): the window keeps its
         // native resize frame and min/max/close window controls while the
@@ -265,6 +286,7 @@ public sealed partial class MainWindow : Window
         }
 
         _contentFrame = new Frame();
+        _contentFrame.Navigated += OnContentNavigated;
         _navigation = new NavigationView
         {
             IsBackButtonVisible = NavigationViewBackButtonVisible.Collapsed,
@@ -294,9 +316,7 @@ public sealed partial class MainWindow : Window
 
         if (tag == "setup")
         {
-            // "Setup" (Add drive) opens the same compact shared SetupPage flow,
-            // starting from a freshly reset ephemeral wizard.
-            OpenAddDriveFlow(explicitRequest: true);
+            OpenAddDriveFlow();
             return;
         }
 
@@ -334,35 +354,29 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    /// <summary>Add drive / Setup navigation: reset only ephemeral wizard input, then show the compact flow.</summary>
-    private void OpenAddDriveFlow(bool explicitRequest)
+    private void OpenAddDriveFlow()
     {
-        // An explicit Add drive stays open until the user finishes or goes
-        // back; automatic onboarding (last connection removed) may be left by
-        // a later accepted status that reports a configured account.
-        _explicitAddDrive = explicitRequest;
-        _setupViewModel.StartNewSetup();
-        ShowCompactShell();
+        if (!_isCompact && !_keepSetupDraft)
+            _setupViewModel.StartNewSetup();
+
+        _keepSetupDraft = true;
+        if (!_isCompact) ShowCompactShell();
     }
 
     /// <summary>The setup model reports a successful connect; return to the normal shell.</summary>
     private void OnSetupFinished(object? sender, EventArgs e)
     {
-        _startupDecisionMade = true;
-        _explicitAddDrive = false;
+        _keepSetupDraft = false;
         _lastNormalTag = "connections";
         ShowNormalShell();
         Activate();
     }
 
-    private void OnBackToShellClick(object sender, RoutedEventArgs e)
-    {
-        _explicitAddDrive = false;
-        if (_hasNormalShell)
-        {
-            ShowNormalShell();
-        }
-    }
+    private void OnBackToShellClick(object sender, RoutedEventArgs e) =>
+        OpenSection(_lastNormalTag);
+
+    private void OnManageConnectionsClick(object sender, RoutedEventArgs e) =>
+        OpenSection("connections");
 
     // ------------------------------------------------------------------
     // Surface selection from observed provider status
@@ -375,45 +389,13 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (!_viewModel.HasObservedStatus) return;
-        if (!_startupDecisionMade)
+        // Yield only automatic startup, never an explicit draft, the Review
+        // step (including Connect in flight), or a visible management page.
+        if (_isCompact && !_keepSetupDraft && _viewModel.HasObservedStatus && !_viewModel.NeedsSetup
+            && _setupViewModel.IsReviewStepVisible != Visibility.Visible)
         {
-            // Only an accepted status of the live session decides the surface.
-            // Disconnection or a failed provider start is never "empty config".
-            if (!_viewModel.HasObservedStatus)
-            {
-                return;
-            }
-
-            _startupDecisionMade = true;
-            _previousNeedsSetup = _viewModel.NeedsSetup;
-            if (!_viewModel.NeedsSetup)
-            {
-                ShowNormalShell();
-            }
-            return;
-        }
-
-        // Reset the ephemeral wizard only when the last connection is truly
-        // removed by an accepted provider status: a transition from configured
-        // to zero connections. A first-observed empty status (startup) and a
-        // disconnect never count as a reset. That reset is automatic onboarding,
-        // not a user request.
-        bool needsSetup = _viewModel.NeedsSetup;
-        if (needsSetup && !_previousNeedsSetup && !_isCompact)
-        {
-            OpenAddDriveFlow(explicitRequest: false);
-        }
-        else if (!needsSetup && _previousNeedsSetup && _isCompact && !_explicitAddDrive)
-        {
-            // Empty -> configured: an early status snapshot can precede the
-            // local connection status; when a later accepted status reports a
-            // configured account, automatic onboarding returns to the normal
-            // shell. An explicitly requested Add drive wizard stays open.
             ShowNormalShell();
         }
-
-        _previousNeedsSetup = needsSetup;
     }
 
     // ------------------------------------------------------------------

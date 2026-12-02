@@ -1078,3 +1078,40 @@ verification.
   `LocalRootInvalid` panel. **Connect drive** was not clicked and the provider
   still reported zero connections. Evidence:
   `artifacts/acceptance/syncroot-review-fixed.png`.
+
+### Setup error layout and offline removal access
+
+- **passed** — the rebuilt WinUI desktop displayed an actual prefix validation
+  error at 660 × 760 with aligned heading and message, full text and bottom
+  padding. At 480 px wide the same message wrapped across two visible lines.
+  Evidence: `artifacts/acceptance/setup-error-wrapped.png` and
+  `artifacts/acceptance/setup-error-multiline.png`.
+- **passed** — the native tray **Settings** action opened Settings from the
+  wizard. **Add drive** resumed the step, input and error. **Manage
+  connections** opened the live offline drive's row, and **Remove
+  connection** prefilled that record and obtained a **Safe remove** preview
+  from the provider. No removal was confirmed. Evidence:
+  `artifacts/acceptance/setup-offline-removal-preview.png`.
+
+### Removal from a live registered root
+
+- The operation ledger distinguished the screenshot's **Free space** failure
+  (`internal`) from **Confirm removal** (`conflict`). The installed Windows
+  root reported CFAPI state `0x3` (sync root and placeholder). Its Windows-owned
+  metadata is now excluded from child conversion; descendant preservation and
+  residue checks still run before unregistration.
+- **Passed**: `live_unlink_preserves_files_in_a_registered_root` ran the engine's
+  safe preview and removal with real CFAPI callbacks on a disposable root.
+  The Windows registration and durable binding disappeared; the local file
+  contents were unchanged.
+- **Passed**: the Windows registration round trip re-adopted the existing ID
+  and exact root without changing its file identity. A different root under
+  the same ID and the same root under a different ID were both rejected.
+  Adoption reads the current user's recorded path and confirms it with
+  CFAPI and filesystem identity, without resolving a WinRT folder object.
+- **Passed**: the locked desktop build compiled to a separate output beside the
+  active Visual Studio session. The running staged app rendered the removal
+  card separately from connection-control results. The staged executable
+  was not allowlisted for the live development provider, so this check did not
+  exercise the prefilled shortcut against the live connection. No live removal
+  was confirmed. Evidence: `artifacts/acceptance/removal-card-staged.png`.

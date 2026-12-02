@@ -150,13 +150,37 @@
                 <!-- Global state: error, provider retry, login instructions.
                      The login panel is deliberately global so the device-code
                      alternative is available on the Folder &amp; access step too. -->
-                <InfoBar Severity="Error"
-                         IsClosable="False"
-                         IsOpen="{x:Bind ViewModel.HasError, Mode=OneWay}"
-                         Title="Setup needs attention">
-                    <TextBlock Text="{x:Bind ViewModel.ErrorText, Mode=OneWay}"
+                <Grid Padding="16,14"
+                      ColumnSpacing="14"
+                      RowSpacing="4"
+                      CornerRadius="{ThemeResource ControlCornerRadius}"
+                      Background="{ThemeResource SystemFillColorCriticalBackgroundBrush}"
+                      Visibility="{x:Bind ViewModel.HasError, Mode=OneWay, Converter={StaticResource BoolToVisibility}}">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Grid Width="16" Height="16" CornerRadius="8"
+                          VerticalAlignment="Center"
+                          Background="{ThemeResource SystemFillColorCriticalBrush}"
+                          AutomationProperties.AccessibilityView="Raw">
+                        <FontIcon Glyph="&#xE711;" FontSize="8"
+                                  Foreground="{ThemeResource TextFillColorInverseBrush}" />
+                    </Grid>
+                    <TextBlock Grid.Column="1"
+                               Text="Setup needs attention"
+                               Style="{StaticResource BodyStrongTextBlockStyle}"
                                TextWrapping="Wrap" />
-                </InfoBar>
+                    <TextBlock Grid.Row="1" Grid.Column="1"
+                               Text="{x:Bind ViewModel.ErrorText, Mode=OneWay}"
+                               TextWrapping="Wrap"
+                               IsTextSelectionEnabled="True"
+                               AutomationProperties.LiveSetting="Assertive" />
+                </Grid>
 
 
                 <InfoBar Severity="Informational"

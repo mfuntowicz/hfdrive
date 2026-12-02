@@ -281,6 +281,55 @@ pub(crate) fn sync_root_info_for_id(id: &str) -> Result<StorageProviderSyncRootI
         .map_err(|e| super::error_code(&e))
 }
 
+/// Read one current-user root path from Windows' registration store without
+/// resolving a WinRT folder object. `IStorageFolder` resolution can crash
+/// when a registered folder was deleted.
+pub(crate) fn recorded_root_path(id: &str, sid: &str) -> Result<Option<PathBuf>, u32> {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_INVALID_NAME};
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+
+    if id.is_empty() || id.contains(['\\', '/', '\0']) {
+        return Err(ERROR_INVALID_NAME.0);
+    }
+    let key = HSTRING::from(format!(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\{id}\UserSyncRoots"
+    ));
+    let sid = HSTRING::from(sid);
+    let mut bytes = 0;
+    // SAFETY: both strings are terminated; the first call queries the size.
+    let result = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, &key, &sid, RRF_RT_REG_SZ,
+        None, None, Some(&mut bytes)) };
+    if result == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if result.0 != 0 {
+        return Err(result.0);
+    }
+    if bytes < 2 || bytes > 65_536 || bytes % 2 != 0 {
+        return Err(ERROR_INVALID_DATA.0);
+    }
+    let mut data = vec![0u16; bytes as usize / 2];
+    // SAFETY: `bytes` is the exact capacity of the initialized buffer.
+    let result = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, &key, &sid, RRF_RT_REG_SZ,
+        None, Some(data.as_mut_ptr().cast()), Some(&mut bytes)) };
+    if result == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if result.0 != 0 {
+        return Err(result.0);
+    }
+    let units = data.get(..(bytes as usize / 2)).ok_or(ERROR_INVALID_DATA.0)?;
+    let path = units.strip_suffix(&[0]).ok_or(ERROR_INVALID_DATA.0)?;
+    if bytes % 2 != 0 || path.contains(&0) {
+        return Err(ERROR_INVALID_DATA.0);
+    }
+    let path = PathBuf::from(String::from_utf16(path).map_err(|_| ERROR_INVALID_DATA.0)?);
+    if !path.is_absolute() {
+        return Err(ERROR_INVALID_DATA.0);
+    }
+    Ok(Some(path))
+}
+
 /// Resolve a filesystem path to its WinRT folder object, waiting for the
 /// async operation on the calling (MTA) thread. Resolving a local folder
 /// completes promptly; the wait is bounded and cancellable only by timeout.

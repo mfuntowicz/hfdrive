@@ -21,7 +21,9 @@ public sealed partial class ConnectionsPage : Page
     {
         if (sender is Button { DataContext: ConnectionViewModel connection })
         {
-            ((App)Application.Current).OpenMainSection("operations", connection.Status.ConnectionId, null);
+            // Land directly on the Remove connection card for this connection;
+            // nothing is prepared or removed until the user acts there.
+            ((App)Application.Current).OpenConnectionRemoval(connection.Status.ConnectionId);
         }
     }
 

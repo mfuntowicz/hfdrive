@@ -7,10 +7,13 @@
     <!--
       Lifecycle shell. The window starts in the compact onboarding layout (the
       shared SetupPage, no navigation pane) while authenticating/loading state,
-      and switches to the full navigation shell only when an accepted provider
-      status shows a configured connection or the user finishes setup. The
-      content host receives either the single page frame (compact) or the
-      navigation shell (configured) from code-behind.
+      and switches to the full navigation shell when an accepted provider
+      status shows a configured connection, when the user finishes setup, or
+      when an explicit route asks for the full shell (a requested section or
+      the compact header's "Manage connections" recovery button, available
+      even before any status is observed). Empty snapshots never switch back.
+      The content host receives either the single page frame (compact) or the
+      navigation shell from code-behind.
 
       Chrome: the window always owns its caption (ExtendsContentIntoTitleBar),
       so no separate white title strip ever paints. The compact setup flow
@@ -163,17 +166,34 @@
                 Click="OnStartupRetryClick" />
         </Grid>
 
-        <!-- Compact-flow header: a way back to the normal shell once one exists. -->
+        <!--
+          Compact-flow header: recovery access to the full shell. "Manage
+          connections" opens the normal shell's Connections surface directly
+          (without opening or resetting any setup) and is always available,
+          including before any normal shell was ever shown; "Back to HF
+          Drive" only exists once a normal shell has been established. Both
+          are plain client content below the caption drag region.
+        -->
         <Grid
             x:Name="CompactHeader"
             Grid.Row="3"
             Visibility="Collapsed"
             Padding="12,8,12,0">
-            <Button
-                x:Name="BackToShellButton"
-                HorizontalAlignment="Left"
-                Content="Back to HF Drive"
-                Click="OnBackToShellClick" />
+            <StackPanel
+                Orientation="Horizontal"
+                Spacing="8">
+                <Button
+                    x:Name="BackToShellButton"
+                    Content="Back to HF Drive"
+                    Click="OnBackToShellClick" />
+                <Button
+                    x:Name="ManageConnectionsButton"
+                    Content="Manage connections"
+                    AutomationProperties.AutomationId="ManageConnections"
+                    AutomationProperties.Name="Manage connections"
+                    ToolTipService.ToolTip="Review or remove drives in the full HF Drive window"
+                    Click="OnManageConnectionsClick" />
+            </StackPanel>
         </Grid>
 
         <Grid x:Name="ShellHost" Grid.Row="4" />

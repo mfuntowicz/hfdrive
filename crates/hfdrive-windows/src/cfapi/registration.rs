@@ -123,26 +123,32 @@ pub fn sync_root_id(user_sid: &str, connection: ConnectionId) -> CfResult<String
 ///
 /// Registration goes through `StorageProviderSyncRootManager` only;
 /// `CfRegisterSyncRoot` is never called. An existing registration with the
-/// same id and the same path is kept as-is ([`RegistrationOutcome::AlreadyRegistered`]);
-/// a registration for this path under a *different* id is an error (the
-/// overlap check in [`crate::filesystem::validate`] should have refused it).
+/// same id and the same Windows-recorded root path is kept as-is
+/// ([`RegistrationOutcome::AlreadyRegistered`]) — this is the provider
+/// restart adoption: the durable record and the registration survive, and
+/// the same root is never re-registered. A registration under this id at a
+/// *different* root is an error (the overlap check in
+/// [`crate::filesystem::validate`] should have refused it), and so is an
+/// existing registration whose recorded root cannot be read — adoption is
+/// never inferred from the id alone.
 pub fn register_sync_root(
     root: &ValidatedRoot,
     user_sid: &str,
     info: &RegistrationInfo,
 ) -> CfResult<RegistrationOutcome> {
     let id = sync_root_id(user_sid, info.connection)?;
-    for existing in registered_sync_roots()? {
-        if existing.id == id {
-            return match existing.path {
-                Some(path) if same_path(&path, &root.final_path) => {
-                    Ok(RegistrationOutcome::AlreadyRegistered)
-                }
-                _ => Err(CfError::Precondition(
-                    "a different root is registered under this connection id",
-                )),
-            };
+    // Prove the exact ID's path with Windows' record and the native CFAPI
+    // query. WinRT information lookups can report an existing root absent.
+    if let Some(path) = registered_root_path(&id)? {
+        if same_path(&path, &root.final_path) && sync_root_registered_at_path(&root.final_path)? {
+            return Ok(RegistrationOutcome::AlreadyRegistered);
         }
+        return Err(CfError::Precondition(
+            "the Windows registration does not match the validated root",
+        ));
+    }
+    if sync_root_info_for_id(&id)?.is_some() {
+        return Err(CfError::Precondition("the registered root path is unavailable"));
     }
     crate::ffi::syncroot::register(&crate::ffi::syncroot::RegistrationRequest {
         id,
@@ -235,6 +241,22 @@ pub fn registered_sync_roots_skipping_path_for(skip_id: Option<&str>) -> CfResul
         .collect())
 }
 
+/// The root Windows recorded for this ID under the current user's SID.
+/// This never opens the registration's WinRT folder.
+pub(crate) fn registered_root_path(id: &str) -> CfResult<Option<PathBuf>> {
+    let sid = crate::ffi::token::current_process_user_sid()
+        .map_err(|error| CfError::Win32 {
+            operation: "GetTokenInformation(TokenUser)",
+            code: crate::ffi::error_code(&error),
+        })?
+        .to_string()
+        .ok_or(CfError::Precondition("the current Windows user SID is unavailable"))?;
+    crate::ffi::syncroot::recorded_root_path(id, &sid).map_err(|code| CfError::Win32 {
+        operation: "RegGetValueW(SyncRootManager\\UserSyncRoots)",
+        code,
+    })
+}
+
 /// `StorageFolder.GetFolderFromPathAsync` rejects extended `\\?\` paths.
 /// Keep the validated extended path for identity/CFAPI, but register the
 /// equivalent ordinary DOS or UNC path through WinRT.
@@ -251,7 +273,7 @@ fn registration_path(path: &std::path::Path) -> Cow<'_, std::path::Path> {
     Cow::Borrowed(path)
 }
 
-fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+pub(crate) fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     let a = registration_path(a);
     let b = registration_path(b);
     let a_owned = a.to_string_lossy();

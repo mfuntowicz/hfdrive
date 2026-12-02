@@ -1270,7 +1270,10 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             .await
             .map_err(|_| UnlinkBlocked::new("durable state is unavailable"))?
         {
-            if item.deleted || skip.contains(&item.item_id) {
+            // The registered root has Windows' own cloud reparse metadata,
+            // not an HF Drive child identity. Unregister clears it after the
+            // residue scan has proved that all descendants are safe.
+            if item.deleted || item.item_id == self.config.root_item_id || skip.contains(&item.item_id) {
                 continue;
             }
             let Some(path) = registry_path(&self.state, self.config.connection_id, item.item_id).await
@@ -3421,6 +3424,76 @@ mod tests {
         cancel.cancel();
         runtime.disconnect().await.unwrap();
         fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_unlink_preserves_files_in_a_registered_root() {
+        use crate::sync::{engine::{EngineConfig, SyncEngine, UnlinkMode, UnlinkOutcome}, registry, test_support::connection_fixture};
+        use hfdrive_windows::filesystem::{RootContext, validate_sync_root, volume::placeholder_state};
+
+        let fixture = connection_fixture().await;
+        let file = fixture.root.join("keep.txt");
+        let bytes = b"keep these resident bytes";
+        std::fs::write(&file, bytes).unwrap();
+        local_item(&fixture, "keep.txt").await;
+        let validated = validate_sync_root(&fixture.root, &RootContext {
+            state_dir: fixture.directory.path().join("state"),
+            configured_roots: Vec::new(),
+            existing_sync_root_id: None,
+        }).unwrap();
+        let pipe = hfdrive_windows::ipc::current_pipe_name().unwrap();
+        let sid = pipe.strip_prefix(r"\\.\pipe\LOCAL\HFDrive.")
+            .and_then(|name| name.strip_suffix(".v1")).unwrap();
+        let (runtime, cancel) = unlink_runtime(&fixture);
+        registry::register_connection(&fixture.account, fixture.connection, &validated, sid,
+            "HF Drive unlink regression", env!("CARGO_PKG_VERSION")).await.unwrap();
+        let connected = registry::connect_root(&validated, fixture.workspace);
+        let connected = match connected {
+            Ok(connected) => connected,
+            Err(error) => {
+                registry::unregister_connection(sid, fixture.connection).unwrap();
+                panic!("disposable root did not connect: {error}");
+            }
+        };
+
+        runtime.attach(connected).await;
+        let registered_root = query_file_state(&fixture.root);
+        let state = Arc::new(fixture.state);
+        let engine = SyncEngine::new(
+            EngineConfig {
+                state_dir: fixture.directory.path().join("state"),
+                user_sid: sid.to_owned(),
+                device_id: DeviceId::new(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+            },
+            state.clone(),
+            Arc::new(Scheduler::new(Default::default())),
+            CancellationToken::new(),
+        );
+        engine.insert_runtime_for_test(runtime, cancel).await;
+        let removal = async {
+            let mode = UnlinkMode::SafeRemove;
+            let preview = engine.prepare_unlink(fixture.connection, mode).await?;
+            engine.execute_unlink(fixture.connection, &preview, mode).await
+        }.await;
+        let still_registered = hfdrive_windows::cfapi::sync_root_registered_at_path(&fixture.root);
+        let still_configured = fixture.account.get_connection(fixture.connection).await;
+        let drained = engine.drain().await;
+        if removal.is_err() {
+            registry::unregister_connection(sid, fixture.connection).unwrap();
+        }
+        drop(engine);
+        Arc::try_unwrap(state).ok().unwrap().close().await.unwrap();
+        drained.unwrap();
+
+        let root = registered_root.unwrap();
+        let flags = placeholder_state(root.identity.attributes, root.identity.reparse_tag);
+        assert!(flags.is_placeholder() && flags.is_sync_root(),
+            "this must exercise the root's Windows-owned placeholder metadata");
+        assert_eq!(removal.unwrap(), UnlinkOutcome::Unlinked);
+        assert!(!still_registered.unwrap(), "safe removal must unregister the root");
+        assert!(still_configured.unwrap().is_none(), "safe removal must delete the durable binding");
+        assert_eq!(std::fs::read(file).unwrap(), bytes);
     }
 
     /// The residue scan gate: unregistration is withheld while a reviewed

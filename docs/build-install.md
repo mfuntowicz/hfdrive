@@ -122,8 +122,15 @@ locked restore. The portable protocol library declares `win-x64` as an additiona
 restore target so solution builds and RID-specific desktop builds share the same
 lockfile; its target framework remains `net11.0`.
 
-Exit the desktop/tray UI before rebuilding. If the provider is running, stop it
-explicitly using the existing Debug CLI:
+Stop debugging and exit the desktop through the tray's **Exit HF Drive** action
+before rebuilding in place; closing the window only hides it. The desktop
+project checks the output assembly and executable before building or cleaning,
+so a debugger lock cannot leave newer compiled XAML alongside an older assembly.
+If a prior failed build already left mixed output (`XamlParseException` on page
+load), rebuild `HfDrive.Desktop` in Visual Studio after exiting the desktop.
+
+If rebuilding Rust and the provider is running, stop it explicitly using the
+existing Debug CLI:
 
 ```powershell
 & .\target\x86_64-pc-windows-msvc\debug\hfdrive.exe provider exit --confirm

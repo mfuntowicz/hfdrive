@@ -80,35 +80,48 @@ fn registration_policy_is_frozen_to_the_supported_combination() {
 
 #[test]
 fn candidate_registration_does_not_require_enumerating_deleted_roots() {
-    use hfdrive_windows::cfapi::{register_sync_root, unregister_sync_root, RegistrationInfo};
-    use hfdrive_windows::filesystem::validate::{validate_sync_root, RootContext};
+    use hfdrive_windows::cfapi::{
+        register_sync_root, unregister_sync_root, RegistrationInfo, RegistrationOutcome,
+    };
+    use hfdrive_windows::filesystem::{FsError, RootContext, validate_sync_root};
 
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("candidate");
+    let other = directory.path().join("other");
     std::fs::create_dir(&root).unwrap();
-    let validated = validate_sync_root(
-        &root,
-        &RootContext {
-            state_dir: directory.path().join("state"),
-            configured_roots: Vec::new(),
-            existing_sync_root_id: None,
-        },
-    )
-    .unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let mut context = RootContext {
+        state_dir: directory.path().join("state"),
+        configured_roots: Vec::new(),
+        existing_sync_root_id: None,
+    };
+    let validated = validate_sync_root(&root, &context).unwrap();
+    let other_root = validate_sync_root(&other, &context).unwrap();
     let connection = ConnectionId::new();
-    register_sync_root(
-        &validated,
-        "S-1-5-21-1-2-3-1001",
-        &RegistrationInfo {
-            connection,
-            display_name: "HF Drive registration test".to_owned(),
-            icon_resource: "@HFDrive,-101".to_owned(),
-            version: "0.1.0".to_owned(),
-        },
-    )
-    .unwrap();
+    let pipe = hfdrive_windows::ipc::current_pipe_name().unwrap();
+    let sid = pipe.strip_prefix(r"\\.\pipe\LOCAL\HFDrive.")
+        .and_then(|name| name.strip_suffix(".v1")).unwrap();
+    let info = RegistrationInfo {
+        connection,
+        display_name: "HF Drive registration test".to_owned(),
+        icon_resource: "@HFDrive,-101".to_owned(),
+        version: "0.1.0".to_owned(),
+    };
+    register_sync_root(&validated, sid, &info).unwrap();
     let registered = hfdrive_windows::cfapi::sync_root_registered_at_path(&validated.final_path);
-    unregister_sync_root("S-1-5-21-1-2-3-1001", connection).unwrap();
+    context.existing_sync_root_id = Some(sync_root_id(sid, connection).unwrap());
+    let reconnect = validate_sync_root(&root, &context);
+    let wrong_root = validate_sync_root(&other, &context);
+    context.existing_sync_root_id = Some(sync_root_id(sid, ConnectionId::new()).unwrap());
+    let wrong_id = validate_sync_root(&root, &context);
+    let adopted = register_sync_root(&validated, sid, &info);
+    let rebind = register_sync_root(&other_root, sid, &info);
+    unregister_sync_root(sid, connection).unwrap();
+    assert_eq!(reconnect.unwrap().identity.file_id, validated.identity.file_id);
+    assert!(matches!(wrong_root, Err(FsError::OverlapsSyncRoot { .. })));
+    assert!(matches!(wrong_id, Err(FsError::OverlapsSyncRoot { .. })));
+    assert_eq!(adopted.unwrap(), RegistrationOutcome::AlreadyRegistered);
+    assert!(matches!(rebind, Err(CfError::Precondition(_))));
     assert!(
         registered.unwrap(),
         "the canonical extended path must detect the registered root"

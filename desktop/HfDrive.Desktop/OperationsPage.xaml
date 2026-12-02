@@ -17,7 +17,7 @@
          SettingsPage owns that surface. Content stretches inside a ~900px
          column with 24px gutters; button rows use star-column grids or
          full-width rows so they reflow instead of clipping at narrow widths. -->
-    <ScrollViewer Padding="24,16">
+    <ScrollViewer x:Name="PageScroller" Padding="24,16">
         <StackPanel Spacing="16" MaxWidth="900" HorizontalAlignment="Stretch">
 
             <!-- Heading -->
@@ -132,6 +132,13 @@
                         </StackPanel>
                     </Expander>
 
+                    <!-- This card's own outcome (Pause/Resume, Pin/Unpin, Free
+                         space, selective sync) is labeled so a stale failure
+                         here can never read as the removal card's outcome
+                         below. -->
+                    <TextBlock Text="Connection controls result"
+                               Style="{StaticResource BodyStrongTextBlockStyle}"
+                               TextWrapping="Wrap" />
                     <TextBlock Text="{x:Bind ViewModel.ConnectionResultText, Mode=OneWay}"
                                TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                     <TextBlock Text="{x:Bind ViewModel.ConnectionErrorText, Mode=OneWay}"
@@ -142,17 +149,22 @@
 
             <!-- Remove connection: prepare → review → confirm. Nothing is
                  removed by preparing; confirmation always names the exact
-                 reviewed preview and is disabled until it is current. -->
-            <Border Style="{StaticResource HfSettingsCardStyle}">
+                 reviewed preview and is disabled until it is current. The
+                 card, its heading and the removal mode are named so an
+                 explicit removal entry can land here (scroll + focus only —
+                 nothing is ever prepared or confirmed by the landing). -->
+            <Border x:Name="RemoveConnectionCard" Style="{StaticResource HfSettingsCardStyle}">
                 <StackPanel Spacing="12">
                     <StackPanel Spacing="4">
-                        <TextBlock Text="Remove connection"
+                        <TextBlock x:Name="RemoveConnectionHeading"
+                                   Text="Remove connection"
                                    Style="{StaticResource HfSettingsSectionTitleStyle}" />
                         <TextBlock Style="{StaticResource HfSettingsDescriptionStyle}"
                                    Text="Scoped to the connection ID entered at the top of this page. Preparing shows exactly what a removal would do and never removes anything; confirmation names the reviewed preview so a changed connection can never be removed from a stale review." />
                     </StackPanel>
 
-                    <ComboBox Header="Removal mode"
+                    <ComboBox x:Name="RemovalModePicker"
+                              Header="Removal mode"
                               ItemsSource="{x:Bind ViewModel.UnlinkModes, Mode=OneTime}"
                               SelectedItem="{x:Bind ViewModel.SelectedUnlinkMode, Mode=TwoWay}"
                               HorizontalAlignment="Stretch"

@@ -108,4 +108,41 @@
     </ItemGroup>
   </Target>
 
+  <UsingTask TaskName="CheckDesktopOutputWritable"
+             TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Files ParameterType="Microsoft.Build.Framework.ITaskItem[]" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.IO" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        foreach (var file in Files)
+        {
+            var path = file.ItemSpec;
+            try
+            {
+                // Check write access without changing the file or its contents.
+                using (File.Open(path, FileMode.Open, FileAccess.Write,
+                    FileShare.ReadWrite | FileShare.Delete)) { }
+            }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                Log.LogError("Cannot update '{0}'. Stop debugging and exit HF Drive from the tray, then rebuild. {1}",
+                    path, ex.Message);
+            }
+        }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <!-- WinUI can copy XBFs before the assembly copy hits a debugger lock.
+       Fail before either build or clean can separate those outputs. -->
+  <Target Name="CheckDesktopOutputBeforeBuild" BeforeTargets="PrepareForBuild;CoreClean"
+          Condition="'$(DesignTimeBuild)' != 'true'">
+    <CheckDesktopOutputWritable Files="$(TargetPath);$(TargetDir)$(TargetName).exe" />
+  </Target>
+
 </Project>

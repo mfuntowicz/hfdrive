@@ -217,6 +217,9 @@ converted to a normal file through the guarded `cfapi::revert_to_normal`
 * pin state is not a precondition: pinned resident content converts with its
   bytes kept.
 
+The registered root directory is not converted as a child placeholder. Its
+Windows-owned metadata is left to unregistration, after the child conversions
+and a complete descendant scan have proved no placeholder residue remains.
 Only after every preservation check passes does the safe path disconnect and
 unregister. `blockers` holds only known impossibilities visible before
 execution (e.g. an unavailable recovery area); retention failures surface

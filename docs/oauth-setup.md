@@ -24,14 +24,13 @@ production startup always uses the registered client above.
 
 ## Desktop onboarding
 
-HF Drive opens a compact, four-step WinUI window when the authenticated provider
-reports no configured drives. It also returns to setup when the last drive is
-removed. Startup connects to the existing provider or starts the exact trusted
-provider image; connection failure shows Retry, not an invented empty setup.
-Configured users go directly to the normal application. Adding another drive
-opens the same compact form without deleting existing connections or local files.
-Automatic onboarding returns to the normal shell if a later accepted status
-reveals an existing drive; an explicitly opened **Add drive** form stays open.
+HF Drive starts on the compact, four-step WinUI surface while it connects to the
+existing provider or starts the exact trusted provider image. Connection
+failure shows Retry, not an invented empty setup. An accepted status with
+configured drives opens the normal application from automatic onboarding.
+Adding a drive opens the compact form without deleting any connection or
+local files. Status changes, including removal of the last drive, do not
+redirect a user who is already in Settings or another management page.
 
 For development, build through `scripts/build.ps1` (or initialize
 `scripts/Initialize-BuildEnvironment.ps1` before Cargo). The provider embeds
@@ -40,10 +39,13 @@ that environment does not authorize a development desktop.
 
 Setup has no system title bar or minimize/maximize buttons. Drag the blank top
 strip to move it; the single top-right close icon hides setup to the tray without
-discarding the wizard or stopping the provider. Finishing setup or choosing
-**Back to HF Drive** restores the normal application's standard window controls.
-**Open HF Drive** reopens the current surface, including an unfinished setup;
-explicit account, connection, and issue actions still navigate to their pages.
+discarding the wizard or stopping the provider. **Manage connections** opens
+the full Connections page directly, even before setup finishes. Use
+**Remove connection** on the offline drive to open its removal controls directly
+and prepare a preview. No registration is removed until you confirm. **Back to
+HF Drive** returns to the previous full page, when available. Tray **Settings**
+and other explicit section actions open their requested pages, and **Add drive**
+resumes an unfinished setup. Tray **Open HF Drive** reopens the current surface.
 
 1. **Sign in** — request bucket read access through Hugging Face. Device sign-in
    remains an explicit alternative. An already signed-in account skips this page.

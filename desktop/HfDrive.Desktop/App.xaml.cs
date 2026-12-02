@@ -96,6 +96,16 @@ public partial class App : Application
         _window?.OpenSection(tag, connectionId, conflictId);
     }
 
+    /// <summary>
+    /// Connections → Remove connection: opens the operations surface scoped to
+    /// one connection and lands on its Remove connection card. Never prepares,
+    /// confirms or otherwise submits a removal; every step stays with the user.
+    /// </summary>
+    public void OpenConnectionRemoval(Guid connectionId)
+    {
+        _window?.OpenConnectionRemoval(connectionId);
+    }
+
     // ── Close-to-tray and exit paths ─────────────────────────────────────
 
     private void OnMainWindowClosing(object sender, Microsoft.UI.Windowing.AppWindowClosingEventArgs e)

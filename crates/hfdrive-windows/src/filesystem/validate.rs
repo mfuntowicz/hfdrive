@@ -14,7 +14,10 @@
 //! already registered HF Drive connection carries the cloud-family reparse
 //! tag at the root directory itself. Such a root is admitted only when the
 //! exact expected sync-root id is registered with Windows at this exact root,
-//! proven through handle identity and canonical path; that one registration
+//! proven through the Windows-recorded root path (the read-only
+//! `SyncRootManager\<id>\UserSyncRoots` registry value — never a WinRT folder
+//! object, so a deleted root cannot crash) and handle identity at that path;
+//! that one registration
 //! is also the only overlap exemption. A missing, wrong or foreign
 //! registration id, and any junction, mount point or symlink, is refused even
 //! when an id is supplied. Every ancestor of the root still rejects every
@@ -178,20 +181,14 @@ fn check_root_reparse(path: &Path, attributes: u32, tag: u32, allow_cloud: bool)
 }
 
 fn registration_matches(
-    expected_id: Option<&str>,
-    registered_id: &str,
     candidate_path: &Path,
     candidate_id: &raw::IdInfo,
     registered_path: &Path,
     registered_identity: &raw::IdInfo,
 ) -> bool {
-    expected_id == Some(registered_id)
-        && candidate_id.volume_serial_number == registered_identity.volume_serial_number
+    candidate_id.volume_serial_number == registered_identity.volume_serial_number
         && candidate_id.file_id == registered_identity.file_id
-        && super::names::windows_case_equivalent(
-            candidate_path.to_string_lossy().trim_end_matches(['\\', '/']),
-            registered_path.to_string_lossy().trim_end_matches(['\\', '/']),
-        )
+        && crate::cfapi::registration::same_path(candidate_path, registered_path)
 }
 
 fn check_overlaps(
@@ -217,49 +214,35 @@ fn check_overlaps(
         }
     }
 
+    let overlap = || FsError::OverlapsSyncRoot { other: final_path.to_path_buf() };
+    let registration_error = |error| match error {
+        crate::cfapi::CfError::Win32 { operation, code } => FsError::Win32 { operation, code },
+        _ => overlap(),
+    };
+    // Query the candidate directly; WinRT information lookups can report an
+    // existing root absent, and resolving its folder can crash on stale paths.
+    let registered = crate::cfapi::registration::sync_root_registered_at_path(final_path)
+        .map_err(registration_error)?;
     if let Some(expected) = context.existing_sync_root_id.as_deref() {
-        let info = crate::cfapi::registration::sync_root_info_for_id(expected)
-            .map_err(|error| match error {
-                crate::cfapi::CfError::Win32 { code, .. } => FsError::Win32 {
-                    operation: "GetSyncRootInformationForId",
-                    code,
-                },
-                _ => FsError::OverlapsSyncRoot { other: final_path.to_path_buf() },
-            })?;
-        let Some(info) = info else {
-            return Err(FsError::OverlapsSyncRoot { other: final_path.to_path_buf() });
+        let recorded = crate::cfapi::registration::registered_root_path(expected)
+            .map_err(registration_error)?;
+        let Some(recorded) = recorded.filter(|path|
+            registered && crate::cfapi::registration::same_path(final_path, path)) else {
+            return Err(overlap());
         };
-        let id = info.Id()
-            .map_err(|error| FsError::Win32 {
-                operation: "StorageProviderSyncRootInfo.Id",
-                code: error.code().0 as u32,
-            })?
-            .to_string();
-        if registration_matches(
-            Some(expected),
-            &id,
-            final_path,
-            identity,
-            final_path,
-            identity,
-        ) {
+        // The exact ID on this user must resolve to the same open file.
+        let handle = raw::open_query(&recorded, true).map_err(|code| raw_classify(&recorded, code))?;
+        let registered_identity = raw::id_info(&handle)
+            .map_err(op("GetFileInformationByHandleEx(FileIdInfo)"))?;
+        if registration_matches(final_path, identity, &recorded, &registered_identity) {
             return Ok(true);
         }
-        return Err(FsError::OverlapsSyncRoot { other: final_path.to_path_buf() });
+        return Err(overlap());
     }
 
-    // Check only the candidate. Enumerating every registered root or resolving
-    // its WinRT folder can crash Windows when an older root was deleted.
-    let registered = crate::cfapi::registration::sync_root_registered_at_path(final_path)
-        .map_err(|error| match error {
-            crate::cfapi::CfError::Win32 { code, .. } => FsError::Win32 {
-                operation: "CfGetSyncRootInfoByPath",
-                code,
-            },
-            _ => FsError::OverlapsSyncRoot { other: final_path.to_path_buf() },
-        })?;
+    // An unowned registration is never admitted as a new root.
     if registered {
-        Err(FsError::OverlapsSyncRoot { other: final_path.to_path_buf() })
+        Err(overlap())
     } else {
         Ok(false)
     }
@@ -346,8 +329,6 @@ mod tests {
         let path = Path::new("C:\\Data\\Drive");
         let id = raw::IdInfo { volume_serial_number: 7, file_id: [1; 16] };
         let owned = registration_matches(
-            Some("HFDrive!owner!connection"),
-            "HFDrive!owner!connection",
             path,
             &id,
             Path::new("c:\\data\\DRIVE\\"),
@@ -361,21 +342,32 @@ mod tests {
     }
 
     #[test]
+    fn ownership_matches_across_extended_and_dos_spellings_of_the_same_root() {
+        let id = raw::IdInfo { volume_serial_number: 7, file_id: [1; 16] };
+        // The validated candidate carries the extended `\\?\` spelling while
+        // Windows records the ordinary DOS path of the same root.
+        let owned = registration_matches(
+            Path::new(r"\\?\C:\Data\Drive"),
+            &id,
+            Path::new(r"c:\data\drive"),
+            &id,
+        );
+        assert!(owned);
+    }
+
+    #[test]
     fn a_claimed_id_cannot_adopt_a_foreign_or_replaced_cloud_root() {
         let path = Path::new("C:\\Data\\Drive");
         let id = raw::IdInfo { volume_serial_number: 7, file_id: [1; 16] };
         let other_volume = raw::IdInfo { volume_serial_number: 8, file_id: [1; 16] };
         let replacement = raw::IdInfo { volume_serial_number: 7, file_id: [2; 16] };
-        for (expected, registered, registered_path, registered_identity) in [
-            (None, "HFDrive!owner!connection", path, &id),
-            (Some("HFDrive!owner!connection"), "OtherProvider!root", path, &id),
-            (Some("HFDrive!owner!wrong"), "HFDrive!owner!connection", path, &id),
-            (Some("HFDrive!owner!connection"), "HFDrive!owner!connection", Path::new("C:\\Data\\Other"), &id),
-            (Some("HFDrive!owner!connection"), "HFDrive!owner!connection", path, &other_volume),
-            (Some("HFDrive!owner!connection"), "HFDrive!owner!connection", path, &replacement),
+        for (registered_path, registered_identity) in [
+            (Path::new("C:\\Data\\Other"), &id),
+            (path, &other_volume),
+            (path, &replacement),
         ] {
             let owned = registration_matches(
-                expected, registered, path, &id, registered_path, registered_identity,
+                path, &id, registered_path, registered_identity,
             );
             assert!(!owned);
             assert!(matches!(
