@@ -192,6 +192,15 @@ try {
     New-Item -ItemType Directory -Force -Path $layoutDir | Out-Null
 
     Copy-Item -Path (Join-Path $publishDir '*') -Destination $layoutDir -Recurse -Force
+    # Publish does not copy the XAML compiler's .xbf payload; stage it from the
+    # desktop build output so packaged LoadComponent can resolve App.xaml/pages.
+    $xbfApp = Get-ChildItem -LiteralPath (Join-Path $repoRoot "desktop\HfDrive.Desktop\bin\x64\$Configuration") `
+        -Recurse -Filter 'App.xbf' -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $xbfApp) {
+        throw "The desktop build output has no App.xbf under desktop\HfDrive.Desktop\bin\x64\$Configuration."
+    }
+    Copy-Item -Path (Join-Path $xbfApp.DirectoryName '*.xbf') -Destination $layoutDir -Force
     New-Item -ItemType Directory -Force -Path (Join-Path $layoutDir 'provider') | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $layoutDir 'cli') | Out-Null
     # Explorer context-menu COM DLL at the manifest's com:Class/@Path.
@@ -234,6 +243,66 @@ try {
     if ($renderedManifest -match '\{\{') {
         throw 'The rendered AppxManifest.xml still contains template tokens.'
     }
+
+    # Self-contained WinUI does not get activatable-class registrations from a
+    # framework package. Merge the Windows App SDK's lifted registrations into
+    # the desktop application; without them Microsoft.UI.Xaml/Input activation
+    # fails with 0xc000027b before the first window appears.
+    [xml]$props = Get-Content -LiteralPath (Join-Path $repoRoot 'Directory.Packages.props')
+    $wasdkVersion = @($props.Project.ItemGroup.PackageVersion |
+            Where-Object { $_.Include -eq 'Microsoft.WindowsAppSDK' } |
+            Select-Object -ExpandProperty Version)
+    if ($wasdkVersion.Count -ne 1) {
+        throw 'Directory.Packages.props must pin exactly one Microsoft.WindowsAppSDK version.'
+    }
+    $nugetRoot = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:USERPROFILE '.nuget\packages' }
+    $liftedRegistrations = Join-Path $nugetRoot "microsoft.windowsappsdk.winui\$wasdkVersion\build\native\LiftedWinRTClassRegistrations.xml"
+    if (-not (Test-Path -LiteralPath $liftedRegistrations)) {
+        throw "Missing Windows App SDK WinRT registrations at '$liftedRegistrations'."
+    }
+
+    [xml]$manifest = $renderedManifest
+    $manifestNs = New-Object System.Xml.XmlNamespaceManager($manifest.NameTable)
+    $manifestNs.AddNamespace('f', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10')
+    $packageExtensions = $manifest.SelectSingleNode('/f:Package/f:Extensions', $manifestNs)
+    if (-not $packageExtensions) {
+        $packageExtensions = $manifest.CreateElement('Extensions', $manifest.DocumentElement.NamespaceURI)
+        $applications = $manifest.SelectSingleNode('/f:Package/f:Applications', $manifestNs)
+        if ($applications) {
+            [void]$manifest.DocumentElement.InsertBefore($packageExtensions, $applications)
+        }
+        else {
+            [void]$manifest.DocumentElement.AppendChild($packageExtensions)
+        }
+    }
+
+    [xml]$lifted = Get-Content -LiteralPath $liftedRegistrations
+    $liftedExtensions = @($lifted.DocumentElement.SelectNodes('*'))
+    if ($liftedExtensions.Count -eq 0) {
+        throw "Windows App SDK WinRT registrations at '$liftedRegistrations' are empty."
+    }
+    foreach ($extension in $liftedExtensions) {
+        $pathNode = $extension.SelectSingleNode('*[local-name()="InProcessServer"]/*[local-name()="Path"]')
+        if ($pathNode) {
+            $registeredPath = $pathNode.InnerText
+            $staged = Get-ChildItem -LiteralPath $layoutDir -Filter $registeredPath -File -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+            if (-not $staged) {
+                throw "The WinRT registration references '$registeredPath', which is not in the package layout."
+            }
+            if ($staged.Name -cne $registeredPath) {
+                Rename-Item -LiteralPath $staged.FullName -NewName $registeredPath
+            }
+        }
+        [void]$packageExtensions.AppendChild($manifest.ImportNode($extension, $true))
+    }
+    $renderedManifest = $manifest.OuterXml
+    foreach ($classId in @('Microsoft.UI.Xaml.Application', 'Microsoft.UI.Input.InputCursor')) {
+        if ($renderedManifest -notmatch [regex]::Escape("ActivatableClassId=`"$classId`"")) {
+            throw "The rendered manifest is missing the self-contained WinRT registration for '$classId'."
+        }
+    }
+
     Set-Content -LiteralPath (Join-Path $layoutDir 'AppxManifest.xml') -Value $renderedManifest -Encoding utf8
 
     # ---- Self-contained / layout assertions (fail closed) ------------------
@@ -247,7 +316,9 @@ try {
             (Join-Path $layoutDir 'cli\hfdrive.exe'),
             (Join-Path $layoutDir 'shell\HfDrive.Shell\HfDrive.Shell.dll'),
             (Join-Path $layoutDir 'System.Private.CoreLib.dll'),
-            (Join-Path $layoutDir 'Microsoft.WinUI.dll'))) {
+            (Join-Path $layoutDir 'Microsoft.WinUI.dll'),
+            (Join-Path $layoutDir 'Microsoft.UI.Xaml.dll'),
+            (Join-Path $layoutDir 'Microsoft.UI.Input.dll'))) {
         if (-not (Test-Path -LiteralPath $required)) {
             throw "Package layout is missing '$required'; refusing a non-self-contained or incomplete layout."
         }
@@ -287,13 +358,21 @@ try {
     & $buildEnv.MakePri createconfig /cf $priConfig /dq lang-en-US /o
     if ($LASTEXITCODE -ne 0) { throw "makepri createconfig failed with exit code $LASTEXITCODE." }
     # The desktop publish already contains WinUI's internal resources. Index
-    # only application-owned assets; otherwise MakePri sees duplicate entries
-    # such as Microsoft.UI.Xaml/Assets/NoiseAsset_256x256_PNG.png. All runtime
-    # files remain in the MSIX layout.
+    # only application-owned assets and compiled XAML; otherwise MakePri sees
+    # duplicate entries such as Microsoft.UI.Xaml/Assets/NoiseAsset_256x256_PNG.png.
+    # The temporary root mirrors the package root so PRI paths stay correct.
+    $priRoot = Join-Path $stagingDir 'pri-root'
+    if (Test-Path -LiteralPath $priRoot) { Remove-Item -Recurse -Force -LiteralPath $priRoot }
+    New-Item -ItemType Directory -Force -Path $priRoot | Out-Null
+    Copy-Item -LiteralPath $assetDir -Destination (Join-Path $priRoot 'assets') -Recurse -Force
+    Copy-Item -Path (Join-Path $layoutDir '*.xbf') -Destination $priRoot -Force
+    Get-ChildItem -LiteralPath $layoutDir -Filter '*.pri' -File |
+        Where-Object { $_.Name -notlike 'Resources*.pri' } |
+        Copy-Item -Destination $priRoot -Force
     [xml]$priConfigXml = Get-Content -LiteralPath $priConfig
-    $priConfigXml.resources.index.startIndexAt = 'assets'
+    $priConfigXml.resources.index.startIndexAt = '.'
     $priConfigXml.Save($priConfig)
-    & $buildEnv.MakePri new /cf $priConfig /pr $layoutDir /in (Get-HfDrivePackageName) `
+    & $buildEnv.MakePri new /cf $priConfig /pr $priRoot /in (Get-HfDrivePackageName) `
         /mn (Join-Path $layoutDir 'AppxManifest.xml') /of (Join-Path $layoutDir 'Resources.pri') /o
     if ($LASTEXITCODE -ne 0) { throw "makepri new failed with exit code $LASTEXITCODE." }
 

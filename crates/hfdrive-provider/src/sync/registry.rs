@@ -22,9 +22,7 @@ use std::path::{Path, PathBuf};
 use hfdrive_core::ids::{ConnectionId, ItemId, WorkspaceId};
 use hfdrive_core::storage::DriveBinding;
 use hfdrive_state::AccountStore;
-use hfdrive_windows::cfapi::registration::{
-    self, RegistrationInfo, RegisteredRoot, sync_root_id,
-};
+use hfdrive_windows::cfapi::registration::{self, RegistrationInfo, sync_root_id};
 use hfdrive_windows::cfapi::{CfConnection, ConnectConfig, QueueCapacity};
 use hfdrive_windows::filesystem::validate::{
     RootContext, ValidatedRoot, validate_sync_root,
@@ -173,13 +171,6 @@ pub fn unregister_connection(user_sid: &str, connection: ConnectionId) -> Result
 /// Checks one registration by stable ID without resolving a deleted folder.
 pub fn registration_present(user_sid: &str, connection: ConnectionId) -> Result<bool, AdmissionError> {
     registration::sync_root_registered(user_sid, connection)
-        .map_err(|_| AdmissionError::Registration)
-}
-
-/// Every HF Drive root registered with Windows (any provider), used for
-/// overlap checks and restore reconciliation.
-pub fn registered_roots(skip_path_for: Option<&str>) -> Result<Vec<RegisteredRoot>, AdmissionError> {
-    registration::registered_sync_roots_skipping_path_for(skip_path_for)
         .map_err(|_| AdmissionError::Registration)
 }
 

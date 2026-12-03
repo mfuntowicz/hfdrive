@@ -515,5 +515,13 @@
                        Opacity="0.8"
                        TextWrapping="Wrap" />
         </Grid>
+
+        <!-- A one-pixel blue-grey frame keeps the tray distinct from the
+             desktop without changing the neutral panel surfaces. -->
+        <Border Grid.RowSpan="3"
+                BorderBrush="{ThemeResource HfTrayBorderBrush}"
+                BorderThickness="2"
+                CornerRadius="8"
+                IsHitTestVisible="False" />
     </Grid>
 </Window>

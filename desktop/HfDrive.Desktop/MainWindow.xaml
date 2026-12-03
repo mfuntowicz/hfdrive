@@ -26,19 +26,21 @@
       the configured shell keeps the native resize frame and min/max/close
       window controls in the caption's right inset.
     -->
-    <Grid x:Name="RootLayout">
-        <!-- Only the Mica-owning window makes its shell transparent. Application
-             resources stay opaque for the tray, which has no SystemBackdrop. -->
+    <Grid x:Name="RootLayout"
+          Background="{ThemeResource HfPageBackgroundBrush}">
+        <!-- The window uses the shared neutral grey shell; only the inner
+             frame is window-specific. -->
         <Grid.Resources>
             <ResourceDictionary>
                 <ResourceDictionary.ThemeDictionaries>
                     <ResourceDictionary x:Key="Light">
-                        <SolidColorBrush x:Key="HfPageBackgroundBrush" Color="Transparent" />
-                        <SolidColorBrush x:Key="HfHeaderBackgroundBrush" Color="Transparent" />
+                        <SolidColorBrush x:Key="HfWindowBorderBrush" Color="#D0D0D0" />
                     </ResourceDictionary>
                     <ResourceDictionary x:Key="Dark">
-                        <SolidColorBrush x:Key="HfPageBackgroundBrush" Color="Transparent" />
-                        <SolidColorBrush x:Key="HfHeaderBackgroundBrush" Color="Transparent" />
+                        <SolidColorBrush x:Key="HfWindowBorderBrush" Color="#3A3A3A" />
+                    </ResourceDictionary>
+                    <ResourceDictionary x:Key="HighContrast">
+                        <SolidColorBrush x:Key="HfWindowBorderBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
                     </ResourceDictionary>
                 </ResourceDictionary.ThemeDictionaries>
             </ResourceDictionary>
@@ -197,5 +199,13 @@
         </Grid>
 
         <Grid x:Name="ShellHost" Grid.Row="4" />
+
+        <!-- A one-pixel inner frame keeps the app visually contained in both
+             the borderless compact setup and the native normal shell. -->
+        <Border Grid.RowSpan="5"
+                BorderBrush="{ThemeResource HfWindowBorderBrush}"
+                BorderThickness="1"
+                CornerRadius="8"
+                IsHitTestVisible="False" />
     </Grid>
 </Window>

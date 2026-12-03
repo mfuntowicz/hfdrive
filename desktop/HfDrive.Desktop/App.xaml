@@ -13,9 +13,8 @@
                     the native Light, Dark and HighContrast theme dictionaries so
                     the UI follows the system contrast theme; pages reference
                     these keys with ThemeResource so theme switches apply live.
-                    MainWindow locally makes its shell/caption transparent for
-                    Mica; these shared HF brushes remain opaque for the tray.
-                    Settings cards and form controls use native Mica-aware
+                    MainWindow and the tray share the same neutral shell and
+                    card surfaces. Settings cards and form controls use native
                     Fluent resources rather than custom navy fills. Huggy keeps
                     brand yellow; focus/accent and high-contrast colors remain
                     owned by Windows/WinUI.
@@ -23,11 +22,12 @@
                 <ResourceDictionary>
                     <ResourceDictionary.ThemeDictionaries>
                         <ResourceDictionary x:Key="Light">
-                            <SolidColorBrush x:Key="HfPageBackgroundBrush" Color="#F9FAFB" />
-                            <SolidColorBrush x:Key="HfHeaderBackgroundBrush" Color="#FFFFFF" />
+                            <SolidColorBrush x:Key="HfPageBackgroundBrush" Color="#F3F3F3" />
+                            <SolidColorBrush x:Key="HfHeaderBackgroundBrush" Color="#F3F3F3" />
                             <SolidColorBrush x:Key="HfHeaderForegroundBrush" Color="#111827" />
                             <SolidColorBrush x:Key="HfCardBackgroundBrush" Color="#FFFFFF" />
-                            <SolidColorBrush x:Key="HfCardBorderBrush" Color="#E5E7EB" />
+                            <SolidColorBrush x:Key="HfCardBorderBrush" Color="#D0D0D0" />
+                            <SolidColorBrush x:Key="HfTrayBorderBrush" Color="#BFDBFE" />
                             <SolidColorBrush x:Key="HfStorageAccentBrush" Color="#2563EB" />
                             <SolidColorBrush x:Key="HfStorageAccentFillBrush" Color="#EFF6FF" />
                             <SolidColorBrush x:Key="HfStorageAccentForegroundBrush" Color="#2563EB" />
@@ -41,11 +41,12 @@
                             <SolidColorBrush x:Key="NavigationViewItemBackgroundSelected" Color="#E5E7EB" />
                         </ResourceDictionary>
                         <ResourceDictionary x:Key="Dark">
-                            <SolidColorBrush x:Key="HfPageBackgroundBrush" Color="#0B0F19" />
-                            <SolidColorBrush x:Key="HfHeaderBackgroundBrush" Color="#0B0F19" />
+                            <SolidColorBrush x:Key="HfPageBackgroundBrush" Color="#1C1C1C" />
+                            <SolidColorBrush x:Key="HfHeaderBackgroundBrush" Color="#1C1C1C" />
                             <SolidColorBrush x:Key="HfHeaderForegroundBrush" Color="#F3F4F6" />
-                            <SolidColorBrush x:Key="HfCardBackgroundBrush" Color="#0D121E" />
-                            <SolidColorBrush x:Key="HfCardBorderBrush" Color="#1F2937" />
+                            <SolidColorBrush x:Key="HfCardBackgroundBrush" Color="#252525" />
+                            <SolidColorBrush x:Key="HfCardBorderBrush" Color="#3A3A3A" />
+                            <SolidColorBrush x:Key="HfTrayBorderBrush" Color="#334155" />
                             <SolidColorBrush x:Key="HfStorageAccentBrush" Color="#3B82F6" />
                             <SolidColorBrush x:Key="HfStorageAccentFillBrush" Color="#172033" />
                             <SolidColorBrush x:Key="HfStorageAccentForegroundBrush" Color="#93C5FD" />
@@ -67,6 +68,7 @@
                             <SolidColorBrush x:Key="HfHeaderForegroundBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
                             <SolidColorBrush x:Key="HfCardBackgroundBrush" Color="{ThemeResource SystemColorWindowColor}" />
                             <SolidColorBrush x:Key="HfCardBorderBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                            <SolidColorBrush x:Key="HfTrayBorderBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
                             <SolidColorBrush x:Key="HfStorageAccentBrush" Color="{ThemeResource SystemColorHotlightColor}" />
                             <SolidColorBrush x:Key="HfStorageAccentFillBrush" Color="{ThemeResource SystemColorHighlightColor}" />
                             <SolidColorBrush x:Key="HfStorageAccentForegroundBrush" Color="{ThemeResource SystemColorHighlightTextColor}" />

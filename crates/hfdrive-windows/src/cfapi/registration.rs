@@ -100,7 +100,6 @@ pub enum RegistrationOutcome {
 #[derive(Clone, Debug)]
 pub struct RegisteredRoot {
     pub id: String,
-    pub path: Option<PathBuf>,
 }
 
 /// Build the stable sync root ID for one connection.
@@ -223,21 +222,13 @@ pub fn sync_root_registered(user_sid: &str, connection: ConnectionId) -> CfResul
 /// All sync roots registered with Windows (any provider). Used by root
 /// overlap validation and by reconnect flows.
 pub fn registered_sync_roots() -> CfResult<Vec<RegisteredRoot>> {
-    registered_sync_roots_skipping_path_for(None)
-}
-
-/// Enumerates roots while skipping path resolution for one deleted root ID.
-pub fn registered_sync_roots_skipping_path_for(skip_id: Option<&str>) -> CfResult<Vec<RegisteredRoot>> {
-    let roots = crate::ffi::syncroot::current_roots(skip_id).map_err(|code| CfError::Win32 {
+    let roots = crate::ffi::syncroot::current_roots().map_err(|code| CfError::Win32 {
         operation: "StorageProviderSyncRootManager.GetCurrentSyncRoots",
         code,
     })?;
     Ok(roots
         .into_iter()
-        .map(|root| RegisteredRoot {
-            id: root.id,
-            path: root.path,
-        })
+        .map(|root| RegisteredRoot { id: root.id })
         .collect())
 }
 

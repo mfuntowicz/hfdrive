@@ -96,9 +96,8 @@ public sealed partial class MainWindow : Window
         _setupViewModel = new SetupViewModel(_session, viewModel);
         _operationsViewModel = new OperationsViewModel(_session);
         InitializeComponent();
-        // Mica owns the shell backdrop; transparent page/caption/navigation
-        // resources expose it while content uses default Fluent brushes.
-        SystemBackdrop = new MicaBackdrop();
+        // The window shell is the shared opaque neutral surface; no
+        // SystemBackdrop is used.
         AppWindow.SetIcon(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "CatchingHuggy.ico"));
 
         // Setup chrome before the first show: the window starts compact and

@@ -253,11 +253,10 @@ pub(crate) fn unregister(id: &str) -> Result<(), u32> {
 /// One currently registered sync root on this machine/user (any provider).
 pub(crate) struct RegisteredRoot {
     pub id: String,
-    pub path: Option<PathBuf>,
 }
 
 /// All sync roots registered with Windows (any provider).
-pub(crate) fn current_roots(_skip_path_for: Option<&str>) -> Result<Vec<RegisteredRoot>, u32> {
+pub(crate) fn current_roots() -> Result<Vec<RegisteredRoot>, u32> {
     let _mta = MtaGuard::enter()?;
     let roots =
         StorageProviderSyncRootManager::GetCurrentSyncRoots().map_err(|e| super::error_code(&e))?;
@@ -269,7 +268,7 @@ pub(crate) fn current_roots(_skip_path_for: Option<&str>) -> Result<Vec<Register
         // A deleted root's IStorageFolder can fail natively. Only its stable
         // ID is needed for identity/overlap checks; never resolve the folder
         // object during enumeration.
-        out.push(RegisteredRoot { id, path: None });
+        out.push(RegisteredRoot { id });
     }
     Ok(out)
 }

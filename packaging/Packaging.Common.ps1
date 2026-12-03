@@ -17,6 +17,10 @@
 #>
 Set-StrictMode -Version Latest
 
+# The Certificate: provider is not auto-loaded in every pwsh host; certificate
+# discovery below must fail closed rather than silently see an empty store.
+Import-Module Microsoft.PowerShell.Security -ErrorAction Stop
+
 $script:HfDrivePackageName = 'HFDrive'
 $script:HfDriveDevPublisher = 'CN=HFDrive Development'
 $script:HfDriveApplicationIds = @('HFDrive', 'Provider', 'Cli')
@@ -160,7 +164,7 @@ function Resolve-HfDriveCodeSigningCertificate {
             if ($Thumbprint -and ($_.Thumbprint -ne $Thumbprint.Replace(' ', '').ToUpperInvariant())) { return $false }
             if ($Subject -and -not (Test-HfDriveDistinguishedNameEqual -Left $_.Subject -Right $Subject)) { return $false }
             if (-not $_.HasPrivateKey) { return $false }
-            $eku = @($_.EnhancedKeyUsageList | ForEach-Object { $_.ObjectId.Value })
+            $eku = @($_.EnhancedKeyUsageList | ForEach-Object { $_.ObjectId.ToString() })
             return ($eku -contains $codeSigningEku)
         }
     }
