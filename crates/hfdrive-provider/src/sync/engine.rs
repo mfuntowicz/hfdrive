@@ -38,14 +38,13 @@
 //! durable unlink-phase marker is not invented here.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hfdrive_core::ids::{ConnectionId, ItemId, OperationId};
 use hfdrive_core::storage::{DriveBinding, ObjectRef};
-use hfdrive_state::{
-    AccountStore, SnapshotStatus, StateStore,
-};
+use hfdrive_state::{AccountStore, SnapshotStatus, StateStore};
 use hfdrive_windows::filesystem::volume::query_file_state;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -56,7 +55,7 @@ use crate::scheduler::Scheduler;
 use crate::sync::controller::{
     ConnectionConfig, ConnectionHealth, ConnectionRuntime, WatchFailure, WatchUpdate,
 };
-use crate::sync::publish::{PublishError, initialize_workspace};
+use crate::sync::publish::{Initialization, PublishError, initialize_workspace};
 use crate::sync::registry::{self, AdmissionError, AdmissionEvidence};
 use crate::sync::remote::RemoteOps;
 
@@ -288,6 +287,12 @@ pub enum EngineError {
     PreviewChanged,
     #[error("the operation requires sign-in")]
     NeedsSignIn,
+    #[error("the active account changed before runtime release")]
+    AccountChanged,
+    #[error("the visibility review changed before runtime release")]
+    VisibilityChanged,
+    #[error("public-history consent is required before runtime release")]
+    PublicConsentRequired,
     #[error("the connection is read-only for this operation")]
     ReadOnly,
 }
@@ -352,11 +357,7 @@ async fn run_startup_recovery<R: RemoteOps>(
 
 /// True when the item has local unsynchronized changes (its durable
 /// generation is dirty).
-async fn entry_dirty(
-    account: &AccountStore,
-    connection_id: ConnectionId,
-    item_id: ItemId,
-) -> bool {
+async fn entry_dirty(account: &AccountStore, connection_id: ConnectionId, item_id: ItemId) -> bool {
     account
         .observation(connection_id, item_id)
         .await
@@ -377,22 +378,27 @@ fn resolution_sides(value: &serde_json::Value) -> Option<Vec<ResolutionSide>> {
     if sides.len() != 2 {
         return None;
     }
-    sides.iter().map(|side| {
-        Some(ResolutionSide {
-            operation_id: side.get("operation_id")?.as_str()?.parse().ok()?,
-            parent_id: side.get("parent_id")?
-                .as_str()
-                .map(|value| value.parse::<ItemId>())
-                .transpose()
-                .ok()?,
-            name: side.get("name")?.as_str()?.to_owned(),
-            content_version_id: side.get("content_version_id")?
-                .as_str()
-                .map(|value| value.parse::<hfdrive_core::ids::VersionId>())
-                .transpose()
-                .ok()?,
+    sides
+        .iter()
+        .map(|side| {
+            Some(ResolutionSide {
+                operation_id: side.get("operation_id")?.as_str()?.parse().ok()?,
+                parent_id: side
+                    .get("parent_id")?
+                    .as_str()
+                    .map(|value| value.parse::<ItemId>())
+                    .transpose()
+                    .ok()?,
+                name: side.get("name")?.as_str()?.to_owned(),
+                content_version_id: side
+                    .get("content_version_id")?
+                    .as_str()
+                    .map(|value| value.parse::<hfdrive_core::ids::VersionId>())
+                    .transpose()
+                    .ok()?,
+            })
         })
-    }).collect()
+        .collect()
 }
 
 /// Runs one connection's remote-watch worker.
@@ -540,7 +546,10 @@ async fn run_connection_watch<E: RemoteEvents>(
 /// The durable resume position: the persisted event cursor of this
 /// connection, validated as an opaque cursor. An invalid persisted value is
 /// never used to skip events; the watch starts from the beginning instead.
-async fn resume_cursor(account: &AccountStore, connection_id: ConnectionId) -> Option<hfdrive_hf::EventCursor> {
+async fn resume_cursor(
+    account: &AccountStore,
+    connection_id: ConnectionId,
+) -> Option<hfdrive_hf::EventCursor> {
     account
         .scan_state(connection_id)
         .await
@@ -599,9 +608,23 @@ impl<R: RemoteOps> SyncEngine<R> {
     ) {
         let previous = self.running.lock().await.insert(
             runtime.connection_id(),
-            Registered { runtime, cancel, watch_task: None },
+            Registered {
+                runtime,
+                cancel,
+                watch_task: None,
+            },
         );
-        assert!(previous.is_none(), "test runtime must have a unique connection");
+        assert!(
+            previous.is_none(),
+            "test runtime must have a unique connection"
+        );
+    }
+
+    /// Holds the registry lock in integration regressions without exposing
+    /// its private entries to the provider's storage tests.
+    #[cfg(test)]
+    pub(crate) async fn running_map_guard_for_test(&self) -> impl Sized + '_ {
+        self.running.lock().await
     }
 
     /// The shared scheduler (provider-wide, never per connection).
@@ -629,6 +652,7 @@ impl<R: RemoteOps> SyncEngine<R> {
             .list_connections()
             .await?
             .into_iter()
+            .filter(|record| record.connection_id != connection)
             .map(|record| (record.root_path, record.binding))
             .collect::<Vec<_>>();
         Ok(registry::admit_root(
@@ -643,16 +667,23 @@ impl<R: RemoteOps> SyncEngine<R> {
 
     /// Registers, connects and starts one connection's runtime. The remote
     /// services move into the runtime; the engine keeps only the runtime.
+    /// `admit` is the caller's activation fence: it is revalidated after the
+    /// running-map wait and again at the actual registration effect.
     pub async fn connect(
         &self,
         config: ConnectionConfig,
         services: ConnectionServices<R>,
         validated: &hfdrive_windows::filesystem::validate::ValidatedRoot,
         account: AccountStore,
+        admit: impl Fn() -> Result<(), EngineError> + Send,
     ) -> Result<Arc<ConnectionRuntime<R>>, EngineError> {
         let connection_id = config.connection_id;
         let mut running = self.running.lock().await;
-        if let Some(existing) = running.get(&connection_id).map(|entry| entry.runtime.clone()) {
+        admit()?;
+        if let Some(existing) = running
+            .get(&connection_id)
+            .map(|entry| entry.runtime.clone())
+        {
             // Idempotent connect reuses a registry entry only while its CFAPI
             // runtime is actually driving the root. A stale entry (missing,
             // cancelled or finished runtime) is not a successful connect: it
@@ -673,7 +704,7 @@ impl<R: RemoteOps> SyncEngine<R> {
                 );
             }
         }
-        self.connect_locked(&mut running, config, services, validated, account)
+        self.connect_locked(&mut running, config, services, validated, account, admit)
             .await
     }
 
@@ -689,8 +720,10 @@ impl<R: RemoteOps> SyncEngine<R> {
         services: ConnectionServices<R>,
         validated: &hfdrive_windows::filesystem::validate::ValidatedRoot,
         account: AccountStore,
+        admit: impl Fn() -> Result<(), EngineError> + Send,
     ) -> Result<Arc<ConnectionRuntime<R>>, EngineError> {
         let mut running = self.running.lock().await;
+        admit()?;
         if let Some(entry) = running.remove(&config.connection_id) {
             if let Err((error, entry)) = Self::stop_entry(entry).await {
                 // Keep the entry for the next connect's stale drain (the
@@ -700,7 +733,7 @@ impl<R: RemoteOps> SyncEngine<R> {
                 return Err(error);
             }
         }
-        self.connect_locked(&mut running, config, services, validated, account)
+        self.connect_locked(&mut running, config, services, validated, account, admit)
             .await
     }
 
@@ -709,13 +742,61 @@ impl<R: RemoteOps> SyncEngine<R> {
     /// intent continue untouched. A connection without a runtime has nothing
     /// dispatching and quiesces trivially.
     pub async fn quiesce(&self, connection_id: ConnectionId) -> Result<(), EngineError> {
+        self.quiesce_guarded(connection_id, || Ok(())).await
+    }
+
+    /// Revalidates the caller's reservation after the runtime-map wait and
+    /// before even cloning or pausing the runtime. Repair uses this to keep an
+    /// obsolete account's initial quiesce from touching a live target.
+    pub async fn quiesce_guarded(
+        &self,
+        connection_id: ConnectionId,
+        admit: impl FnOnce() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
         let runtime = {
             let running = self.running.lock().await;
-            running.get(&connection_id).map(|entry| entry.runtime.clone())
+            admit()?;
+            running
+                .get(&connection_id)
+                .map(|entry| entry.runtime.clone())
         };
         if let Some(runtime) = runtime {
             runtime.quiesce().await;
         }
+        Ok(())
+    }
+
+    /// Quiesces a still-current visibility observation. The asynchronous fence
+    /// runs after the registry wait but without holding the registry lock. Its
+    /// optional guard is held only through the synchronous pause: `None` means
+    /// a newer visibility mutation superseded this observation, while `Some`
+    /// excludes a release between the final revision check and that pause.
+    /// Waiting for the cancelled round happens after dropping the guard and
+    /// never pauses a newer accepted release a second time.
+    pub async fn quiesce_guarded_async<Fut, G>(
+        &self,
+        connection_id: ConnectionId,
+        admit: impl FnOnce() -> Fut + Send,
+    ) -> Result<(), EngineError>
+    where
+        Fut: Future<Output = Result<Option<G>, EngineError>> + Send,
+        G: Send,
+    {
+        let runtime = {
+            let running = self.running.lock().await;
+            running
+                .get(&connection_id)
+                .map(|entry| entry.runtime.clone())
+        };
+        let Some(runtime) = runtime else {
+            return Ok(());
+        };
+        let Some(release) = admit().await? else {
+            return Ok(());
+        };
+        runtime.pause();
+        drop(release);
+        runtime.wait_quiesced().await;
         Ok(())
     }
 
@@ -729,13 +810,21 @@ impl<R: RemoteOps> SyncEngine<R> {
         services: ConnectionServices<R>,
         validated: &hfdrive_windows::filesystem::validate::ValidatedRoot,
         account: AccountStore,
+        admit: impl Fn() -> Result<(), EngineError> + Send,
     ) -> Result<Arc<ConnectionRuntime<R>>, EngineError> {
+        // A reconnect may have drained the previous runtime after the outer
+        // map admission check. Reject a displaced request before any further
+        // work, and repeat the check after the durable-intent read immediately
+        // before the native registration effect.
+        admit()?;
         let connection_id = config.connection_id;
         let workspace = config.workspace;
-        let start_paused = config.start_paused || account
-            .settings(format!("connection/{connection_id}/paused"))
-            .await?
-            .is_some_and(|row| row.value_json.as_bool() == Some(true));
+        let start_paused = config.start_paused
+            || account
+                .settings(format!("connection/{connection_id}/paused"))
+                .await?
+                .is_some_and(|row| row.value_json.as_bool() == Some(true));
+        admit()?;
         registry::register_connection(
             &account,
             connection_id,
@@ -824,24 +913,35 @@ impl<R: RemoteOps> SyncEngine<R> {
         Ok(runtime)
     }
 
-    /// Explicitly initializes a brand-new managed prefix. Never implicit.
-    pub async fn initialize(&self, connection_id: ConnectionId) -> Result<(), EngineError> {
+    /// Explicitly initializes a brand-new managed prefix under the reviewed
+    /// bootstrap identities persisted at preview time. Never implicit: the
+    /// caller decides from the reviewed plan, and a re-drive of an interrupted
+    /// bootstrap reuses the very same identities and bytes.
+    pub(crate) async fn initialize(
+        &self,
+        connection_id: ConnectionId,
+        bootstrap: &crate::setup_namespace::BootstrapIds,
+    ) -> Result<Initialization, EngineError> {
         let running = self.running.lock().await;
-        let entry = running.get(&connection_id).ok_or(EngineError::UnknownConnection)?;
+        let entry = running
+            .get(&connection_id)
+            .ok_or(EngineError::UnknownConnection)?;
         if !entry.runtime.writable() {
             return Err(EngineError::ReadOnly);
         }
         let cancel = self.cancel.child_token();
         let ctx = entry.runtime.round_context(&cancel);
-        initialize_workspace(&ctx).await?;
-        Ok(())
+        Ok(initialize_workspace(&ctx, bootstrap).await?)
     }
 
     /// Per-connection health projection. The runtime liveness is folded in by
     /// the async [`ConnectionRuntime::health`] (never a stale snapshot), and
     /// the registry lock is released before it runs so foreground status never
     /// waits behind connection restoration or drain work holding this map.
-    pub async fn health(&self, connection_id: ConnectionId) -> Result<ConnectionHealth, EngineError> {
+    pub async fn health(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<ConnectionHealth, EngineError> {
         let runtime = {
             let running = self.running.lock().await;
             running
@@ -855,17 +955,87 @@ impl<R: RemoteOps> SyncEngine<R> {
 
     /// Pauses one connection's remote scheduling (observation continues).
     pub async fn pause(&self, connection_id: ConnectionId) -> Result<(), EngineError> {
+        self.pause_guarded(connection_id, || Ok(())).await
+    }
+
+    /// Revalidates account admission after the registry wait and immediately
+    /// before the synchronous pause. A rejected guard leaves the runtime
+    /// untouched; any durable pause intent committed by the caller remains.
+    pub async fn pause_guarded(
+        &self,
+        connection_id: ConnectionId,
+        admit: impl FnOnce() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
         let running = self.running.lock().await;
-        let entry = running.get(&connection_id).ok_or(EngineError::UnknownConnection)?;
+        // The map wait is an admission boundary even when the requested root
+        // has no runtime. Otherwise a displaced Pause is reported as a
+        // successful idempotent UnknownConnection instead of being rejected.
+        admit()?;
+        let entry = running
+            .get(&connection_id)
+            .ok_or(EngineError::UnknownConnection)?;
         entry.runtime.pause();
         Ok(())
     }
 
     /// Resumes one connection; the next drive revalidates capabilities.
+    ///
+    /// A registry entry is never a successful resume on its own: only a
+    /// runtime that is live and actually driving its root resumes. A stale
+    /// entry (missing, cancelled or finished pump) is left exactly as it is
+    /// and reported as [`EngineError::UnknownConnection`], so no caller can
+    /// treat it as a resumed — admitted — target.
     pub async fn resume(&self, connection_id: ConnectionId) -> Result<(), EngineError> {
+        self.resume_guarded(connection_id, || Ok(())).await
+    }
+
+    /// Revalidates account admission after every registry/pump wait and
+    /// immediately before the synchronous unpause. A rejected guard leaves
+    /// the runtime paused; there is no tentative wake to roll back.
+    pub async fn resume_guarded(
+        &self,
+        connection_id: ConnectionId,
+        admit: impl FnOnce() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
         let running = self.running.lock().await;
-        let entry = running.get(&connection_id).ok_or(EngineError::UnknownConnection)?;
+        let entry = running
+            .get(&connection_id)
+            .ok_or(EngineError::UnknownConnection)?;
+        // A pump handle being present is not proof of liveness: recheck it.
+        if !entry.runtime.runtime_state().await.is_active() {
+            return Err(EngineError::UnknownConnection);
+        }
+        admit()?;
         entry.runtime.resume();
+        Ok(())
+    }
+
+    /// Async variant for the final durable visibility fence. The registry map
+    /// remains locked through the pump-liveness wait and the caller's durable
+    /// check, so a preview persisted after an earlier CAS is observed before
+    /// the synchronous unpause rather than one await too late.
+    pub async fn resume_guarded_async<Fut, G>(
+        &self,
+        connection_id: ConnectionId,
+        admit: impl FnOnce() -> Fut + Send,
+    ) -> Result<(), EngineError>
+    where
+        Fut: Future<Output = Result<G, EngineError>> + Send,
+        G: Send,
+    {
+        let running = self.running.lock().await;
+        let entry = running
+            .get(&connection_id)
+            .ok_or(EngineError::UnknownConnection)?;
+        if !entry.runtime.runtime_state().await.is_active() {
+            return Err(EngineError::UnknownConnection);
+        }
+        // The caller's release permit is returned by the async fence and held
+        // through this synchronous effect. A visibility writer cannot commit
+        // between the final revision/account checks and the actual unpause.
+        let _release = admit().await?;
+        entry.runtime.resume();
+        drop(_release);
         Ok(())
     }
 
@@ -878,7 +1048,9 @@ impl<R: RemoteOps> SyncEngine<R> {
         pin: bool,
     ) -> Result<(), EngineError> {
         let running = self.running.lock().await;
-        let entry = running.get(&connection_id).ok_or(EngineError::UnknownConnection)?;
+        let entry = running
+            .get(&connection_id)
+            .ok_or(EngineError::UnknownConnection)?;
         Ok(entry.runtime.set_pin(item_id, pin).await?)
     }
 
@@ -889,7 +1061,9 @@ impl<R: RemoteOps> SyncEngine<R> {
         item_id: ItemId,
     ) -> Result<(), EngineError> {
         let running = self.running.lock().await;
-        let entry = running.get(&connection_id).ok_or(EngineError::UnknownConnection)?;
+        let entry = running
+            .get(&connection_id)
+            .ok_or(EngineError::UnknownConnection)?;
         Ok(entry.runtime.free_space(item_id).await?)
     }
 
@@ -901,14 +1075,18 @@ impl<R: RemoteOps> SyncEngine<R> {
         excluded: bool,
     ) -> Result<(), EngineError> {
         let running = self.running.lock().await;
-        let entry = running.get(&connection_id).ok_or(EngineError::UnknownConnection)?;
+        let entry = running
+            .get(&connection_id)
+            .ok_or(EngineError::UnknownConnection)?;
         Ok(entry.runtime.set_excluded(item_id, excluded).await?)
     }
 
     /// Clears parked retry timers for one connection.
     pub async fn retry(&self, connection_id: ConnectionId) -> Result<(), EngineError> {
         let running = self.running.lock().await;
-        let entry = running.get(&connection_id).ok_or(EngineError::UnknownConnection)?;
+        let entry = running
+            .get(&connection_id)
+            .ok_or(EngineError::UnknownConnection)?;
         Ok(entry.runtime.retry_now().await?)
     }
 
@@ -920,7 +1098,9 @@ impl<R: RemoteOps> SyncEngine<R> {
     /// provenance (`restored_version_id`), a **fresh** version id for the
     /// record this operation publishes, and the validated payload reference —
     /// the historical record itself is never rewritten and no payload is
-    /// re-uploaded. An unverifiable historical binding is refused outright.
+    /// re-uploaded. This only enqueues the remote version: neither Explorer
+    /// bytes nor the registry content identity change before guarded local
+    /// application proves them. An unverifiable historical binding is refused.
     pub async fn restore_item(
         &self,
         connection_id: ConnectionId,
@@ -929,7 +1109,9 @@ impl<R: RemoteOps> SyncEngine<R> {
         operation: OperationId,
     ) -> Result<OperationId, EngineError> {
         let running = self.running.lock().await;
-        let entry = running.get(&connection_id).ok_or(EngineError::UnknownConnection)?;
+        let entry = running
+            .get(&connection_id)
+            .ok_or(EngineError::UnknownConnection)?;
         if !entry.runtime.writable() {
             return Err(EngineError::ReadOnly);
         }
@@ -976,7 +1158,9 @@ impl<R: RemoteOps> SyncEngine<R> {
             object,
             modified_at: record.display.modified_at,
         };
-        let observation = account.bump_observation(connection_id, item_id, None).await?;
+        let observation = account
+            .bump_observation(connection_id, item_id, None)
+            .await?;
         let entry = crate::sync::outbox::intent_entry(
             connection_id,
             operation,
@@ -1001,41 +1185,64 @@ impl<R: RemoteOps> SyncEngine<R> {
         operation: OperationId,
     ) -> Result<hfdrive_state::ConflictRecord, EngineError> {
         let running = self.running.lock().await;
-        let runtime = running.get(&connection_id).ok_or(EngineError::UnknownConnection)?;
+        let runtime = running
+            .get(&connection_id)
+            .ok_or(EngineError::UnknownConnection)?;
         if !runtime.runtime.writable() {
             return Err(EngineError::ReadOnly);
         }
-        let account = self.state.open_account(runtime.runtime.account_key()).await?;
-        let conflict = account.conflict(connection_id, conflict_id).await?
+        let account = self
+            .state
+            .open_account(runtime.runtime.account_key())
+            .await?;
+        let conflict = account
+            .conflict(connection_id, conflict_id)
+            .await?
             .ok_or(EngineError::UnknownConflict)?;
         if conflict.resolution_state != hfdrive_state::ConflictResolution::Unresolved {
             return Err(EngineError::InvalidResolution);
         }
         if resolution == hfdrive_state::ConflictResolution::KeepBoth {
-            let preserved_id = conflict.revisions_json.get("preserved_item_id")
+            let preserved_id = conflict
+                .revisions_json
+                .get("preserved_item_id")
                 .and_then(serde_json::Value::as_str)
                 .and_then(|value| value.parse::<ItemId>().ok())
                 .ok_or(EngineError::UnknownConflict)?;
-            let preserved = account.item(connection_id, preserved_id).await?
+            let preserved = account
+                .item(connection_id, preserved_id)
+                .await?
                 .ok_or(EngineError::UnknownConflict)?;
             if preserved.deleted {
                 return Err(EngineError::UnknownConflict);
             }
-            let expected_version = conflict.revisions_json.get("preserved_version_id")
+            let expected_version = conflict
+                .revisions_json
+                .get("preserved_version_id")
                 .and_then(serde_json::Value::as_str)
                 .and_then(|value| value.parse::<hfdrive_core::ids::VersionId>().ok());
             if expected_version.is_some() && preserved.content_version_id != expected_version {
                 return Err(EngineError::UnknownConflict);
             }
-            return Ok(account.resolve_conflict(connection_id, conflict_id, resolution).await?);
+            return Ok(account
+                .resolve_conflict(connection_id, conflict_id, resolution)
+                .await?);
         }
-        if !matches!(resolution, hfdrive_state::ConflictResolution::KeepLocal | hfdrive_state::ConflictResolution::KeepRemote) {
+        if !matches!(
+            resolution,
+            hfdrive_state::ConflictResolution::KeepLocal
+                | hfdrive_state::ConflictResolution::KeepRemote
+        ) {
             return Err(EngineError::InvalidResolution);
         }
-        let sides = resolution_sides(&conflict.revisions_json).ok_or(EngineError::UnknownConflict)?;
+        let sides =
+            resolution_sides(&conflict.revisions_json).ok_or(EngineError::UnknownConflict)?;
         let mut selected = None;
         for side in sides {
-            let local = account.outbox_entry(connection_id, side.operation_id).await?.is_some();
+            let local = account
+                .outbox_entry(connection_id, side.operation_id)
+                .await?
+                .is_some();
             let wanted = match resolution {
                 hfdrive_state::ConflictResolution::KeepLocal => local,
                 hfdrive_state::ConflictResolution::KeepRemote => !local,
@@ -1049,21 +1256,26 @@ impl<R: RemoteOps> SyncEngine<R> {
             }
         }
         let side = selected.ok_or(EngineError::UnknownConflict)?;
-        let item = account.item(connection_id, conflict.item_id).await?
+        let item = account
+            .item(connection_id, conflict.item_id)
+            .await?
             .ok_or(EngineError::UnknownConflict)?;
         let intent = if let Some(version) = side.content_version_id {
             if !matches!(item.kind, hfdrive_state::ItemKind::File) {
                 return Err(EngineError::InvalidResolution);
             }
             let parent_id = side.parent_id.ok_or(EngineError::InvalidResolution)?;
-            hfdrive_core::names::validate_name(&side.name).map_err(|_| EngineError::InvalidResolution)?;
+            hfdrive_core::names::validate_name(&side.name)
+                .map_err(|_| EngineError::InvalidResolution)?;
             let cancel = self.cancel.child_token();
             let record = crate::sync::remote::version_record(
                 runtime.runtime.remote(),
                 runtime.runtime.workspace_id(),
                 version,
                 &cancel,
-            ).await.map_err(|_| EngineError::UnknownConflict)?;
+            )
+            .await
+            .map_err(|_| EngineError::UnknownConflict)?;
             let object = ObjectRef {
                 key: record.object_key,
                 sha256: record.sha256,
@@ -1096,10 +1308,14 @@ impl<R: RemoteOps> SyncEngine<R> {
         } else {
             // A deleted side (or a content-less non-directory claim) resolves
             // to the item's removal.
-            crate::sync::outbox::SyncIntent::Delete { item_id: *conflict.item_id.as_uuid() }
+            crate::sync::outbox::SyncIntent::Delete {
+                item_id: *conflict.item_id.as_uuid(),
+            }
         };
-        let observation = account.bump_observation(connection_id, conflict.item_id, None).await?;
-        let entry = crate::sync::outbox::intent_entry(
+        let observation = account
+            .bump_observation(connection_id, conflict.item_id, None)
+            .await?;
+        let mut entry = crate::sync::outbox::intent_entry(
             connection_id,
             operation,
             Some(conflict.item_id),
@@ -1107,9 +1323,15 @@ impl<R: RemoteOps> SyncEngine<R> {
             None,
             observation.generation,
             &intent,
-        ).map_err(|_| PublishError::UnsupportedFormat)?;
+        )
+        .map_err(|_| PublishError::UnsupportedFormat)?;
+        if matches!(intent, crate::sync::outbox::SyncIntent::Move { .. }) {
+            crate::sync::outbox::mark_directory_conflict_resolution(&mut entry);
+        }
         account.record_outbox(entry).await?;
-        Ok(account.resolve_conflict(connection_id, conflict_id, resolution).await?)
+        Ok(account
+            .resolve_conflict(connection_id, conflict_id, resolution)
+            .await?)
     }
 
     // -----------------------------------------------------------------------
@@ -1118,7 +1340,9 @@ impl<R: RemoteOps> SyncEngine<R> {
 
     /// Prepares an unlink for one exact mode: counts what preservation
     /// requires, computes the export space and records the **exact identity**
-    /// of every entry a removal may abandon. Never mutates.
+    /// of every entry a removal may abandon. It never mutates the root or
+    /// remote; offline preview may retire a proven-unowned staging registration
+    /// whose file is confirmed absent before computing the remaining exports.
     ///
     /// `blockers` holds only known impossibilities visible before execution
     /// (e.g. the recovery area is unavailable, an entry cannot be inspected,
@@ -1155,10 +1379,14 @@ impl<R: RemoteOps> SyncEngine<R> {
         entry: Option<&Registered<R>>,
     ) -> Result<(UnlinkPlan, Option<hfdrive_state::ConnectionRecord>), EngineError> {
         let offline = if entry.is_none() {
-            Some(self.state.reconcile_connections().await?
-                .into_iter()
-                .find(|record| record.connection_id == connection_id)
-                .ok_or(EngineError::UnknownConnection)?)
+            Some(
+                self.state
+                    .reconcile_connections()
+                    .await?
+                    .into_iter()
+                    .find(|record| record.connection_id == connection_id)
+                    .ok_or(EngineError::UnknownConnection)?,
+            )
         } else {
             None
         };
@@ -1169,18 +1397,44 @@ impl<R: RemoteOps> SyncEngine<R> {
                 entry.runtime.root(),
             ),
             None => {
-                let record = offline.as_ref().expect("the offline connection was resolved");
+                let record = offline
+                    .as_ref()
+                    .expect("the offline connection was resolved");
                 if !matches!(std::fs::symlink_metadata(&record.root_path),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound)
                 {
                     return Err(AdmissionError::LocalRoot(
-                        "the root is not confirmed absent; reconnect it before preparing removal".to_owned(),
-                    ).into());
+                        "the root is not confirmed absent; reconnect it before preparing removal"
+                            .to_owned(),
+                    )
+                    .into());
                 }
-                (record.account_key, record.binding.workspace_id, record.root_path.as_path())
+                (
+                    record.account_key,
+                    record.binding.workspace_id,
+                    record.root_path.as_path(),
+                )
             }
         };
         let account = self.state.open_account(account_key).await?;
+        if offline.is_some() {
+            // Registration can be durable before the ordinary staging file is
+            // created. A confirmed NotFound retires only that proven-unowned
+            // row; other I/O errors remain preservation blockers. Doing this
+            // before the preview keeps a permanently absent staging path out
+            // of the missing-root export set.
+            let staging_dir = hfdrive_state::StatePaths::new(self.config.state_dir.clone())
+                .account(account_key)
+                .drive(workspace)
+                .snapshots();
+            crate::sync::ordinary_work::reclaim_unowned_ordinary_snapshots(
+                &account,
+                connection_id,
+                &staging_dir,
+            )
+            .await
+            .map_err(PublishError::Ordinary)?;
+        }
         let mut plan = UnlinkPlan {
             connection_id,
             mode,
@@ -1190,10 +1444,14 @@ impl<R: RemoteOps> SyncEngine<R> {
         plan.dirty_files = counts.dirty_files;
         plan.conflict_files = counts.conflict_files;
         if plan.conflict_files > 0 {
-            plan.blockers.push("unresolved conflicts must be resolved before removal".to_owned());
+            plan.blockers
+                .push("unresolved conflicts must be resolved before removal".to_owned());
         }
         for snapshot in account.list_snapshots(connection_id).await? {
-            if matches!(snapshot.status, SnapshotStatus::Capturing | SnapshotStatus::Ready) {
+            if matches!(
+                snapshot.status,
+                SnapshotStatus::Capturing | SnapshotStatus::Ready
+            ) {
                 plan.required_export_bytes += snapshot.size.unwrap_or(0);
             }
         }
@@ -1212,19 +1470,31 @@ impl<R: RemoteOps> SyncEngine<R> {
                     recovery.display(),
                 ));
             }
-            if !account.list_active_outbox(connection_id, 1).await?.is_empty()
-                || !account.pending_local_actions(connection_id).await?.is_empty()
+            if !account
+                .list_active_outbox(connection_id, 1)
+                .await?
+                .is_empty()
+                || !account
+                    .pending_local_actions(connection_id)
+                    .await?
+                    .is_empty()
             {
                 plan.blockers.push(
-                    "pending local work cannot be preserved while the local root is missing".to_owned(),
+                    "pending local work cannot be preserved while the local root is missing"
+                        .to_owned(),
                 );
             }
             if plan.conflict_files == 0
-                && account.list_conflicts(connection_id).await?.iter().any(|conflict| {
-                    conflict.resolution_state == hfdrive_state::ConflictResolution::Unresolved
-                })
+                && account
+                    .list_conflicts(connection_id)
+                    .await?
+                    .iter()
+                    .any(|conflict| {
+                        conflict.resolution_state == hfdrive_state::ConflictResolution::Unresolved
+                    })
             {
-                plan.blockers.push("unresolved conflicts must be resolved before removal".to_owned());
+                plan.blockers
+                    .push("unresolved conflicts must be resolved before removal".to_owned());
             }
             return Ok((plan, offline));
         }
@@ -1261,7 +1531,10 @@ impl<R: RemoteOps> SyncEngine<R> {
             let Some(path) =
                 crate::sync::controller::registry_path(&account, connection_id, item.item_id).await
             else {
-                plan.blockers.push(format!("item {} has no resolvable local path", item.item_id));
+                plan.blockers.push(format!(
+                    "item {} has no resolvable local path",
+                    item.item_id
+                ));
                 continue;
             };
             let absolute = root.join(&path);
@@ -1275,7 +1548,8 @@ impl<R: RemoteOps> SyncEngine<R> {
                     continue;
                 }
                 Err(_) => {
-                    plan.blockers.push(format!("{} cannot be inspected", path.to_string_lossy()));
+                    plan.blockers
+                        .push(format!("{} cannot be inspected", path.to_string_lossy()));
                     continue;
                 }
             };
@@ -1295,8 +1569,10 @@ impl<R: RemoteOps> SyncEngine<R> {
                     Ok(resident) if resident >= live.size => (false, false),
                     Ok(resident) => (true, resident > 0),
                     Err(_) => {
-                        plan.blockers
-                            .push(format!("{} residency cannot be inspected", path.to_string_lossy()));
+                        plan.blockers.push(format!(
+                            "{} residency cannot be inspected",
+                            path.to_string_lossy()
+                        ));
                         continue;
                     }
                 }
@@ -1415,7 +1691,9 @@ impl<R: RemoteOps> SyncEngine<R> {
             .collect();
         ordered.sort_by_key(|item_id| std::cmp::Reverse(depth(*item_id)));
         for item_id in ordered {
-            let Some(fact) = facts.get(&item_id) else { continue; };
+            let Some(fact) = facts.get(&item_id) else {
+                continue;
+            };
             if !fact.owned || fact.version_id.is_some() {
                 // Only HFDR-owned directory placeholders (no content version)
                 // can be abandoned; an inconsistent record was reported above.
@@ -1430,7 +1708,9 @@ impl<R: RemoteOps> SyncEngine<R> {
             }
         }
         for item_id in candidates {
-            let Some(fact) = facts.get(&item_id) else { continue; };
+            let Some(fact) = facts.get(&item_id) else {
+                continue;
+            };
             plan.abandon.push(UnlinkFile {
                 item_id,
                 path: fact.path.clone(),
@@ -1447,9 +1727,14 @@ impl<R: RemoteOps> SyncEngine<R> {
         plan.all_resident = plan.online_only_files == 0 && plan.partial_files == 0;
         // Known impossibility only: without a writable recovery area no dirty
         // content can be retained.
-        if !entry.expect("the live path has a runtime").runtime.recovery_area_ready() {
-            plan.blockers
-                .push("the recovery area is unavailable; dirty content cannot be preserved".to_owned());
+        if !entry
+            .expect("the live path has a runtime")
+            .runtime
+            .recovery_area_ready()
+        {
+            plan.blockers.push(
+                "the recovery area is unavailable; dirty content cannot be preserved".to_owned(),
+            );
         }
         Ok((plan, None))
     }
@@ -1467,7 +1752,10 @@ impl<R: RemoteOps> SyncEngine<R> {
             .account(account_key)
             .recovery();
         for snapshot in account.list_snapshots(connection_id).await? {
-            if !matches!(snapshot.status, SnapshotStatus::Capturing | SnapshotStatus::Ready) {
+            if !matches!(
+                snapshot.status,
+                SnapshotStatus::Capturing | SnapshotStatus::Ready
+            ) {
                 continue;
             }
             let label = snapshot.snapshot_id.to_string();
@@ -1483,9 +1771,10 @@ impl<R: RemoteOps> SyncEngine<R> {
             })?;
             if snapshot.status == SnapshotStatus::Ready {
                 let metadata_matches = snapshot.size == Some(copy.source.size)
-                    && snapshot.sha256.as_ref().is_some_and(|digest| {
-                        digest.as_bytes() == copy.source.sha256.as_slice()
-                    });
+                    && snapshot
+                        .sha256
+                        .as_ref()
+                        .is_some_and(|digest| digest.as_bytes() == copy.source.sha256.as_slice());
                 if !metadata_matches {
                     return Err(crate::sync::controller::UnlinkBlocked {
                         reason: "snapshot changed after its durable capture was recorded",
@@ -1531,7 +1820,8 @@ impl<R: RemoteOps> SyncEngine<R> {
             mode,
             || registry::unregister_connection(&self.config.user_sid, connection_id),
             || registry::registration_present(&self.config.user_sid, connection_id),
-        ).await
+        )
+        .await
     }
 
     /// Keep the OS registration boundary injectable for deterministic tests;
@@ -1576,10 +1866,12 @@ impl<R: RemoteOps> SyncEngine<R> {
             }
         }
         if !plan.blockers.is_empty() {
-            return Err(EngineError::UnlinkBlocked(crate::sync::controller::UnlinkBlocked {
-                reason: "unlink is blocked until the listed content is preserved",
-                files: plan.blockers.clone(),
-            }));
+            return Err(EngineError::UnlinkBlocked(
+                crate::sync::controller::UnlinkBlocked {
+                    reason: "unlink is blocked until the listed content is preserved",
+                    files: plan.blockers.clone(),
+                },
+            ));
         }
         if mode == UnlinkMode::RemoveUnavailable {
             // The lossy removal abandons bytes; it requires zero partial
@@ -1605,10 +1897,12 @@ impl<R: RemoteOps> SyncEngine<R> {
                 ));
             }
             if !reasons.is_empty() {
-                return Err(EngineError::UnlinkBlocked(crate::sync::controller::UnlinkBlocked {
-                    reason: "the lossy removal is blocked until unsynchronized content is preserved or resolved",
-                    files: reasons,
-                }));
+                return Err(EngineError::UnlinkBlocked(
+                    crate::sync::controller::UnlinkBlocked {
+                        reason: "the lossy removal is blocked until unsynchronized content is preserved or resolved",
+                        files: reasons,
+                    },
+                ));
             }
         }
         let mut unregister = Some(unregister);
@@ -1616,9 +1910,11 @@ impl<R: RemoteOps> SyncEngine<R> {
             unregister.take().expect("unregistration runs once")()?;
             let present = registration_present()?;
             if present {
-                return Err(EngineError::UnlinkBlocked(crate::sync::controller::UnlinkBlocked::new(
-                    "the Windows registration is still present after unregistration; durable state is retained for recovery",
-                )));
+                return Err(EngineError::UnlinkBlocked(
+                    crate::sync::controller::UnlinkBlocked::new(
+                        "the Windows registration is still present after unregistration; durable state is retained for recovery",
+                    ),
+                ));
             }
             Ok(())
         };
@@ -1632,7 +1928,8 @@ impl<R: RemoteOps> SyncEngine<R> {
             {
                 return Err(EngineError::PreviewChanged);
             }
-            self.preserve_missing_root_snapshots(&account, connection_id, record.account_key).await?;
+            self.preserve_missing_root_snapshots(&account, connection_id, record.account_key)
+                .await?;
             // `Unregister` is itself the authoritative absence transition;
             // querying the deleted folder's registration again can crash in
             // Windows, so the offline path never performs a second lookup.
@@ -1658,7 +1955,9 @@ impl<R: RemoteOps> SyncEngine<R> {
                 // files to normal files. Nothing is deleted.
                 runtime.preserve_all_for_unlink(plan).await?;
                 runtime.stop_observation().await;
-                runtime.revert_placeholders_to_normal(&std::collections::BTreeSet::new()).await?;
+                runtime
+                    .revert_placeholders_to_normal(&std::collections::BTreeSet::new())
+                    .await?;
                 runtime.live_residue(&[])?;
             }
             UnlinkMode::RemoveUnavailable => {
@@ -1667,10 +1966,12 @@ impl<R: RemoteOps> SyncEngine<R> {
                 // but is never left unpreserved before destructive work.
                 let preserved = runtime.preserve_dirty_before_removal().await?;
                 if !preserved.is_empty() {
-                    return Err(EngineError::UnlinkBlocked(crate::sync::controller::UnlinkBlocked {
-                        reason: "unsynchronized local changes were preserved to the recovery area and block abandonment; resolve them first",
-                        files: preserved,
-                    }));
+                    return Err(EngineError::UnlinkBlocked(
+                        crate::sync::controller::UnlinkBlocked {
+                            reason: "unsynchronized local changes were preserved to the recovery area and block abandonment; resolve them first",
+                            files: preserved,
+                        },
+                    ));
                 }
                 runtime.stop_observation().await;
                 // Convert resident files (and every managed entry outside the
@@ -1683,7 +1984,9 @@ impl<R: RemoteOps> SyncEngine<R> {
             }
             UnlinkMode::DisconnectKeepRegistration => unreachable!("handled above"),
         }
-        let entry = running.remove(&connection_id).ok_or(EngineError::UnknownConnection)?;
+        let entry = running
+            .remove(&connection_id)
+            .ok_or(EngineError::UnknownConnection)?;
         drop(running);
         match Self::stop_entry(entry).await {
             Ok(entry) => {
@@ -1702,7 +2005,9 @@ impl<R: RemoteOps> SyncEngine<R> {
         }
     }
 
-    async fn stop_entry(mut entry: Registered<R>) -> Result<Registered<R>, (EngineError, Registered<R>)> {
+    async fn stop_entry(
+        mut entry: Registered<R>,
+    ) -> Result<Registered<R>, (EngineError, Registered<R>)> {
         entry.cancel.cancel();
         let disconnected = entry.runtime.disconnect().await;
         if let Some(task) = entry.watch_task.take() {
@@ -1717,7 +2022,13 @@ impl<R: RemoteOps> SyncEngine<R> {
     /// Disconnects all accounts without closing the engine, preserving every
     /// registration and durable work item for a later sign-in.
     pub async fn disconnect_all(&self) -> Result<(), EngineError> {
-        let entries = self.running.lock().await.drain().map(|(_, entry)| entry).collect::<Vec<_>>();
+        let entries = self
+            .running
+            .lock()
+            .await
+            .drain()
+            .map(|(_, entry)| entry)
+            .collect::<Vec<_>>();
         let mut first_error = None;
         let mut failed = Vec::new();
         for entry in entries {
@@ -1790,7 +2101,8 @@ mod tests {
         fn next_event<'a>(
             &'a mut self,
             _cancel: &'a CancellationToken,
-        ) -> Pin<Box<dyn Future<Output = Result<Option<NativeEvent>, NativeError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Option<NativeEvent>, NativeError>> + Send + 'a>>
+        {
             let next = self.events.pop_front();
             Box::pin(async move { next.unwrap_or(Ok(None)) })
         }
@@ -1809,8 +2121,12 @@ mod tests {
             &self,
             _resume: Option<EventCursor>,
             _cancel: CancellationToken,
-        ) -> Pin<Box<dyn Future<Output = Result<Box<dyn crate::remote_watch::EventFeed>, NativeError>> + Send>>
-        {
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Box<dyn crate::remote_watch::EventFeed>, NativeError>>
+                    + Send,
+            >,
+        > {
             let script = self
                 .state
                 .feeds
@@ -1819,7 +2135,9 @@ mod tests {
                 .pop_front();
             Box::pin(async move {
                 match script {
-                    Some(events) => Ok(Box::new(FakeFeed { events: events.into() })
+                    Some(events) => Ok(Box::new(FakeFeed {
+                        events: events.into(),
+                    })
                         as Box<dyn crate::remote_watch::EventFeed>),
                     None => Err(NativeError::Transport),
                 }
@@ -1836,8 +2154,12 @@ mod tests {
             &self,
             _resume: Option<EventCursor>,
             _cancel: CancellationToken,
-        ) -> Pin<Box<dyn Future<Output = Result<Box<dyn crate::remote_watch::EventFeed>, NativeError>> + Send>>
-        {
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Box<dyn crate::remote_watch::EventFeed>, NativeError>>
+                    + Send,
+            >,
+        > {
             Box::pin(std::future::pending::<
                 Result<Box<dyn crate::remote_watch::EventFeed>, NativeError>,
             >())
@@ -1917,12 +2239,17 @@ mod tests {
             required_export_bytes: 4096,
             blockers: Vec::new(),
             all_resident: false,
-            abandon: vec![file(ItemId::new(), "docs\\a.bin", true), file(ItemId::new(), "docs\\empty", false)],
+            abandon: vec![
+                file(ItemId::new(), "docs\\a.bin", true),
+                file(ItemId::new(), "docs\\empty", false),
+            ],
         };
         let fingerprint = base.preview_fingerprint();
         assert_eq!(fingerprint.len(), 64, "lowercase hex SHA-256");
         assert!(
-            fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+            fingerprint
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
             "the fingerprint is lowercase hex: {fingerprint}"
         );
         assert_eq!(
@@ -1933,31 +2260,59 @@ mod tests {
 
         let mut changed_identity = base.clone();
         changed_identity.abandon[0].file_id = [2; 16];
-        assert_ne!(fingerprint, changed_identity.preview_fingerprint(), "the exact NTFS file identity is bound");
+        assert_ne!(
+            fingerprint,
+            changed_identity.preview_fingerprint(),
+            "the exact NTFS file identity is bound"
+        );
 
         let mut changed_version = base.clone();
         changed_version.abandon[0].version_id = Some(hfdrive_core::ids::VersionId::new());
-        assert_ne!(fingerprint, changed_version.preview_fingerprint(), "the immutable content version is bound");
+        assert_ne!(
+            fingerprint,
+            changed_version.preview_fingerprint(),
+            "the immutable content version is bound"
+        );
 
         let mut changed_path = base.clone();
         changed_path.abandon[0].path = PathBuf::from("docs\\b.bin");
-        assert_ne!(fingerprint, changed_path.preview_fingerprint(), "the reviewed path is bound");
+        assert_ne!(
+            fingerprint,
+            changed_path.preview_fingerprint(),
+            "the reviewed path is bound"
+        );
 
         let mut changed_count = base.clone();
         changed_count.online_only_files += 1;
-        assert_ne!(fingerprint, changed_count.preview_fingerprint(), "the counts are bound");
+        assert_ne!(
+            fingerprint,
+            changed_count.preview_fingerprint(),
+            "the counts are bound"
+        );
 
         let mut changed_mode = base.clone();
         changed_mode.mode = UnlinkMode::SafeRemove;
-        assert_ne!(fingerprint, changed_mode.preview_fingerprint(), "the reviewed mode is bound");
+        assert_ne!(
+            fingerprint,
+            changed_mode.preview_fingerprint(),
+            "the reviewed mode is bound"
+        );
 
         let mut changed_blocker = base.clone();
         changed_blocker.blockers.push("a new blocker".to_owned());
-        assert_ne!(fingerprint, changed_blocker.preview_fingerprint(), "the blockers are bound");
+        assert_ne!(
+            fingerprint,
+            changed_blocker.preview_fingerprint(),
+            "the blockers are bound"
+        );
 
         let mut reordered = base.clone();
         reordered.abandon.reverse();
-        assert_ne!(fingerprint, reordered.preview_fingerprint(), "the reviewed identity order is bound");
+        assert_ne!(
+            fingerprint,
+            reordered.preview_fingerprint(),
+            "the reviewed identity order is bound"
+        );
     }
 
     /// Abandonment consent is required exactly when a `RemoveUnavailable`
@@ -1989,9 +2344,15 @@ mod tests {
             "the lossy removal destroys bytes that exist only in managed storage"
         );
         plan.mode = UnlinkMode::SafeRemove;
-        assert!(!plan.requires_abandon_consent(), "safe removal never discards unavailable bytes");
+        assert!(
+            !plan.requires_abandon_consent(),
+            "safe removal never discards unavailable bytes"
+        );
         plan.mode = UnlinkMode::DisconnectKeepRegistration;
-        assert!(!plan.requires_abandon_consent(), "disconnect keeps every entry and reference");
+        assert!(
+            !plan.requires_abandon_consent(),
+            "disconnect keeps every entry and reference"
+        );
     }
 
     // ---- real temp StateStore fixtures --------------------------
@@ -2016,7 +2377,10 @@ mod tests {
             })
             .await
             .expect("test account");
-        let account = state.open_account(account_key).await.expect("test account handle");
+        let account = state
+            .open_account(account_key)
+            .await
+            .expect("test account handle");
         (directory, state, account)
     }
 
@@ -2030,7 +2394,7 @@ mod tests {
                 owner_kind: OwnerKind::Personal,
                 owner_namespace: Namespace::new("fixture-person".to_owned()).unwrap(),
             },
-            prefix: RemotePrefix::new(format!("hfdrive/{}", WorkspaceId::new())).unwrap(),
+            prefix: RemotePrefix::workspace(),
             workspace_id: WorkspaceId::new(),
         }
     }
@@ -2060,8 +2424,365 @@ mod tests {
             )
             .await
             .expect("test preview");
-        state.finalize_setup(setup.setup_id).await.expect("test registration");
+        state
+            .finalize_setup(setup.setup_id)
+            .await
+            .expect("test registration");
         setup.connection_id
+    }
+
+    // ---- activation admission at native installation -----------------
+
+    struct AdmissionConnectFixture {
+        directory: tempfile::TempDir,
+        root: PathBuf,
+        state: Arc<StateStore>,
+        account: AccountStore,
+        engine: Arc<SyncEngine<crate::sync::test_support::HeadOnlyRemote>>,
+        connection: ConnectionId,
+        workspace: WorkspaceId,
+        root_item: ItemId,
+        validated: hfdrive_windows::filesystem::validate::ValidatedRoot,
+        user_sid: String,
+    }
+
+    impl AdmissionConnectFixture {
+        async fn open(user_sid: &str) -> Self {
+            let crate::sync::test_support::TestConnection {
+                directory,
+                root,
+                state,
+                account,
+                connection,
+                workspace,
+                root_item,
+                plan_cache: _,
+            } = crate::sync::test_support::connection_fixture().await;
+            let state = Arc::new(state);
+            let engine = Arc::new(SyncEngine::new(
+                EngineConfig {
+                    state_dir: directory.path().join("state"),
+                    user_sid: user_sid.to_owned(),
+                    device_id: DeviceId::new(),
+                    version: "test".to_owned(),
+                },
+                state.clone(),
+                Arc::new(Scheduler::new(Default::default())),
+                CancellationToken::new(),
+            ));
+            let validated = engine
+                .admit(connection, &root, &drive_binding(account.account_key()))
+                .await
+                .expect("candidate root admission")
+                .validated;
+            Self {
+                directory,
+                root,
+                state,
+                account,
+                engine,
+                connection,
+                workspace,
+                root_item,
+                validated,
+                user_sid: user_sid.to_owned(),
+            }
+        }
+
+        fn config(&self) -> ConnectionConfig {
+            ConnectionConfig {
+                connection_id: self.connection,
+                workspace: self.workspace,
+                root_item_id: self.root_item,
+                device_id: DeviceId::new(),
+                root: self.root.clone(),
+                staging_dir: self.directory.path().join("admission-snapshots"),
+                recovery_dir: self.directory.path().join("admission-recovery"),
+                mode: ConnectionMode::Writable,
+                start_paused: true,
+            }
+        }
+
+        fn services(&self) -> ConnectionServices<crate::sync::test_support::HeadOnlyRemote> {
+            ConnectionServices {
+                remote: crate::sync::test_support::HeadOnlyRemote::default(),
+                root_item_id: self.root_item,
+            }
+        }
+
+        async fn installation_evidence(&self) -> (bool, bool, bool) {
+            let native =
+                registry::registration_present(&self.user_sid, self.connection).unwrap_or(true);
+            let persisted = registry::load_registration(&self.account, self.connection)
+                .await
+                .unwrap()
+                .is_some();
+            let runtime = self.engine.health(self.connection).await.is_ok();
+            (native, persisted, runtime)
+        }
+
+        async fn close(self) {
+            let Self {
+                directory,
+                state,
+                account,
+                engine,
+                connection,
+                user_sid,
+                ..
+            } = self;
+            let _ = engine.disconnect_all().await;
+            let unregistered = registry::unregister_connection(&user_sid, connection);
+            drop(account);
+            drop(engine);
+            Arc::try_unwrap(state)
+                .ok()
+                .expect("admission fixture still has a state owner")
+                .close()
+                .await
+                .unwrap();
+            if let Err(error) = unregistered {
+                let retained = directory.keep();
+                panic!(
+                    "failed to retire the admission fixture registration {error}: {}",
+                    retained.display()
+                );
+            }
+            directory.close().unwrap();
+        }
+    }
+
+    /// A→B while Connect waits for the running map rejects at the post-wait
+    /// admission fence. No native registration, durable registration record or
+    /// runtime for A can appear after the map is released.
+    #[tokio::test]
+    async fn activation_during_connect_map_wait_creates_no_registration_or_runtime() {
+        let fixture = AdmissionConnectFixture::open("S-1-5-21-connect-map-admission").await;
+        let running = fixture.engine.running.lock().await;
+        let admitted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let connect_admitted = admitted.clone();
+        let engine = fixture.engine.clone();
+        let config = fixture.config();
+        let services = fixture.services();
+        let validated = fixture.validated.clone();
+        let account = fixture.account.clone();
+        let mut connect = tokio::spawn(async move {
+            engine
+                .connect(config, services, &validated, account, move || {
+                    if connect_admitted.load(std::sync::atomic::Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        Err(EngineError::AccountChanged)
+                    }
+                })
+                .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut connect)
+                .await
+                .is_err(),
+            "Connect remains behind the held running map"
+        );
+        admitted.store(false, std::sync::atomic::Ordering::Release);
+        drop(running);
+        let result = tokio::time::timeout(Duration::from_secs(2), connect)
+            .await
+            .expect("the released Connect finishes")
+            .unwrap();
+        let evidence = fixture.installation_evidence().await;
+        let rejected = matches!(&result, Err(EngineError::AccountChanged));
+        fixture.close().await;
+        assert!(rejected, "the displaced Connect is refused");
+        assert_eq!(
+            evidence,
+            (false, false, false),
+            "the displaced Connect created no native/durable registration or runtime"
+        );
+    }
+
+    /// A→B after Reconnect has removed the old entry and started its drain is
+    /// checked again when that drain finishes. The old runtime stays drained
+    /// and no replacement A registration/runtime is installed.
+    #[tokio::test]
+    async fn activation_during_reconnect_drain_creates_no_registration_or_runtime() {
+        let fixture = AdmissionConnectFixture::open("S-1-5-21-reconnect-drain-admission").await;
+        let cancel = CancellationToken::new();
+        let (_notifications, receiver) = tokio::sync::mpsc::channel(1);
+        let runtime = ConnectionRuntime::start(
+            fixture.config(),
+            fixture.account.clone(),
+            crate::sync::test_support::HeadOnlyRemote::default(),
+            fixture.engine.scheduler.clone(),
+            fixture.engine.activity.clone(),
+            cancel.clone(),
+            receiver,
+        );
+        let (watch_release_tx, watch_release_rx) = tokio::sync::oneshot::channel();
+        let watch_task = tokio::spawn(async move {
+            let _ = watch_release_rx.await;
+        });
+        fixture.engine.running.lock().await.insert(
+            fixture.connection,
+            Registered {
+                runtime,
+                cancel,
+                watch_task: Some(watch_task),
+            },
+        );
+
+        let admitted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let reconnect_admitted = admitted.clone();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered = std::sync::Mutex::new(Some(entered_tx));
+        let engine = fixture.engine.clone();
+        let config = fixture.config();
+        let services = fixture.services();
+        let validated = fixture.validated.clone();
+        let account = fixture.account.clone();
+        let reconnect = tokio::spawn(async move {
+            engine
+                .reconnect(config, services, &validated, account, move || {
+                    if let Some(entered) = entered
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                    {
+                        let _ = entered.send(());
+                    }
+                    if reconnect_admitted.load(std::sync::atomic::Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        Err(EngineError::AccountChanged)
+                    }
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("Reconnect enters its admission fence")
+            .unwrap();
+        admitted.store(false, std::sync::atomic::Ordering::Release);
+        watch_release_tx.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), reconnect)
+            .await
+            .expect("the drained Reconnect finishes")
+            .unwrap();
+        let evidence = fixture.installation_evidence().await;
+        let rejected = matches!(&result, Err(EngineError::AccountChanged));
+        fixture.close().await;
+        assert!(rejected, "the displaced Reconnect is refused");
+        assert_eq!(
+            evidence,
+            (false, false, false),
+            "the drained Reconnect created no native/durable registration or replacement runtime"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_only_enqueues_the_remote_version_without_touching_explorer_content() {
+        let fixture = AdmissionConnectFixture::open("S-1-5-21-restore-enqueue").await;
+        let current_version = hfdrive_core::ids::VersionId::new();
+        let historical_version = hfdrive_core::ids::VersionId::new();
+        let item = ItemId::new();
+        let current_bytes = b"current Explorer bytes";
+        let historical_bytes = b"historical bytes";
+        fixture
+            .account
+            .upsert_item(hfdrive_state::ItemRecord {
+                connection_id: fixture.connection,
+                item_id: item,
+                parent_id: Some(fixture.root_item),
+                name: "history.txt".to_owned(),
+                name_key: "history.txt".to_owned(),
+                kind: hfdrive_state::ItemKind::File,
+                revision: OperationId::new(),
+                content_version_id: Some(current_version),
+                deleted: false,
+                metadata_json: serde_json::json!({ "size": current_bytes.len() }),
+            })
+            .await
+            .unwrap();
+        std::fs::write(fixture.root.join("history.txt"), current_bytes).unwrap();
+        let historical = crate::sync::test_support::version_content_metadata(
+            fixture.workspace,
+            historical_version,
+            historical_bytes,
+        );
+        let remote = crate::sync::test_support::HeadOnlyRemote {
+            records: vec![(
+                hfdrive_publication::MetadataRecord::Version(historical_version),
+                historical,
+            )],
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        let (_notifications, receiver) = tokio::sync::mpsc::channel(1);
+        let runtime = ConnectionRuntime::start(
+            fixture.config(),
+            fixture.account.clone(),
+            remote,
+            fixture.engine.scheduler.clone(),
+            fixture.engine.activity.clone(),
+            cancel.clone(),
+            receiver,
+        );
+        fixture.engine.running.lock().await.insert(
+            fixture.connection,
+            Registered {
+                runtime,
+                cancel,
+                watch_task: None,
+            },
+        );
+        let operation = OperationId::new();
+
+        let returned = fixture
+            .engine
+            .restore_item(fixture.connection, item, historical_version, operation)
+            .await
+            .unwrap();
+        assert_eq!(returned, operation);
+        assert_eq!(
+            std::fs::read(fixture.root.join("history.txt")).unwrap(),
+            current_bytes
+        );
+        assert_eq!(
+            fixture
+                .account
+                .item(fixture.connection, item)
+                .await
+                .unwrap()
+                .unwrap()
+                .content_version_id,
+            Some(current_version),
+            "restore does not adopt the historical registry identity before local apply"
+        );
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, operation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.state, hfdrive_state::OutboxState::Observed);
+        assert!(entry.object_ref.is_none());
+        match crate::sync::outbox::parse_intent(&entry).unwrap() {
+            crate::sync::outbox::SyncIntent::Restore {
+                restored_version_id,
+                version_id,
+                object,
+                ..
+            } => {
+                assert_eq!(restored_version_id, *historical_version.as_uuid());
+                assert_ne!(version_id, *historical_version.as_uuid());
+                assert_eq!(
+                    object.sha256,
+                    hfdrive_core::storage::Sha256Digest::of(historical_bytes)
+                );
+                assert_eq!(object.size, historical_bytes.len() as u64);
+            }
+            other => panic!("restore enqueued a different intent: {other:?}"),
+        }
+        fixture.close().await;
     }
 
     // ---- missing-root unlink over real durable state --------------------
@@ -2078,7 +2799,13 @@ mod tests {
     impl MissingRootFixture {
         async fn open() -> Self {
             let crate::sync::test_support::TestConnection {
-                directory, root, state, account, connection, root_item, ..
+                directory,
+                root,
+                state,
+                account,
+                connection,
+                root_item,
+                ..
             } = crate::sync::test_support::connection_fixture().await;
             // Only fixture setup removes this empty directory. Neither the
             // preview nor execution may recreate or otherwise touch the root.
@@ -2094,23 +2821,33 @@ mod tests {
                 Arc::new(Scheduler::new(Default::default())),
                 CancellationToken::new(),
             );
-            Self { directory, root, account, engine, connection, root_item }
+            Self {
+                directory,
+                root,
+                account,
+                engine,
+                connection,
+                root_item,
+            }
         }
 
         async fn file(&self) -> ItemId {
             let item = ItemId::new();
-            self.account.upsert_item(hfdrive_state::ItemRecord {
-                connection_id: self.connection,
-                item_id: item,
-                parent_id: Some(self.root_item),
-                name: "missing.bin".to_owned(),
-                name_key: "missing.bin".to_owned(),
-                kind: hfdrive_state::ItemKind::File,
-                revision: OperationId::new(),
-                content_version_id: Some(hfdrive_core::ids::VersionId::new()),
-                deleted: false,
-                metadata_json: serde_json::json!({}),
-            }).await.unwrap();
+            self.account
+                .upsert_item(hfdrive_state::ItemRecord {
+                    connection_id: self.connection,
+                    item_id: item,
+                    parent_id: Some(self.root_item),
+                    name: "missing.bin".to_owned(),
+                    name_key: "missing.bin".to_owned(),
+                    kind: hfdrive_state::ItemKind::File,
+                    revision: OperationId::new(),
+                    content_version_id: Some(hfdrive_core::ids::VersionId::new()),
+                    deleted: false,
+                    metadata_json: serde_json::json!({}),
+                })
+                .await
+                .unwrap();
             item
         }
 
@@ -2118,24 +2855,47 @@ mod tests {
             let snapshot_id = hfdrive_core::ids::SnapshotId::new();
             let path = self.directory.path().join("pending.snapshot");
             std::fs::write(&path, bytes).unwrap();
-            let snapshot = self.account.begin_snapshot(self.connection, snapshot_id, path).await.unwrap();
+            let snapshot = self
+                .account
+                .begin_snapshot(self.connection, snapshot_id, path)
+                .await
+                .unwrap();
             if ready {
-                self.account.complete_snapshot(
-                    self.connection,
-                    snapshot_id,
-                    bytes.len() as u64,
-                    hfdrive_core::storage::Sha256Digest::of(bytes),
-                ).await.unwrap()
+                self.account
+                    .complete_snapshot(
+                        self.connection,
+                        snapshot_id,
+                        bytes.len() as u64,
+                        hfdrive_core::storage::Sha256Digest::of(bytes),
+                    )
+                    .await
+                    .unwrap()
             } else {
                 snapshot
             }
         }
 
         async fn assert_retained(&self) {
-            assert!(self.account.get_connection(self.connection).await.unwrap().is_some());
-            assert!(self.engine.state.reconcile_connections().await.unwrap().iter()
-                .any(|record| record.connection_id == self.connection));
-            assert!(self.engine.running.lock().await.is_empty(), "no runtime is fabricated");
+            assert!(
+                self.account
+                    .get_connection(self.connection)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                self.engine
+                    .state
+                    .reconcile_connections()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|record| record.connection_id == self.connection)
+            );
+            assert!(
+                self.engine.running.lock().await.is_empty(),
+                "no runtime is fabricated"
+            );
             assert_eq!(
                 std::fs::symlink_metadata(&self.root).unwrap_err().kind(),
                 std::io::ErrorKind::NotFound,
@@ -2143,9 +2903,57 @@ mod tests {
             );
         }
 
+        async fn restart(self) -> Self {
+            let Self {
+                directory,
+                root,
+                account,
+                engine,
+                connection,
+                root_item,
+            } = self;
+            let account_key = account.account_key();
+            drop(account);
+            let state_dir = engine.config.state_dir.clone();
+            Arc::try_unwrap(engine.state)
+                .ok()
+                .expect("only the engine owns state")
+                .close()
+                .await
+                .unwrap();
+            let state =
+                hfdrive_state::StateStore::open(hfdrive_state::StatePaths::new(state_dir.clone()))
+                    .await
+                    .unwrap();
+            let account = state.open_account(account_key).await.unwrap();
+            let engine = SyncEngine::new(
+                EngineConfig {
+                    state_dir,
+                    user_sid: "S-1-5-21-missing-root-fixture".to_owned(),
+                    device_id: DeviceId::new(),
+                    version: "test".to_owned(),
+                },
+                Arc::new(state),
+                Arc::new(Scheduler::new(Default::default())),
+                CancellationToken::new(),
+            );
+            Self {
+                directory,
+                root,
+                account,
+                engine,
+                connection,
+                root_item,
+            }
+        }
+
         async fn close(self) {
-            Arc::try_unwrap(self.engine.state).ok().expect("only the engine owns state")
-                .close().await.unwrap();
+            Arc::try_unwrap(self.engine.state)
+                .ok()
+                .expect("only the engine owns state")
+                .close()
+                .await
+                .unwrap();
         }
     }
 
@@ -2154,38 +2962,93 @@ mod tests {
         let fixture = MissingRootFixture::open().await;
         fixture.file().await;
         let recovery = StatePaths::new(fixture.engine.config.state_dir.clone())
-            .account(fixture.account.account_key()).recovery();
+            .account(fixture.account.account_key())
+            .recovery();
         std::fs::create_dir_all(&recovery).unwrap();
         let recovered = recovery.join("retained.recovered");
         std::fs::write(&recovered, b"already recovered").unwrap();
-        let scan = fixture.account.scan_state(fixture.connection).await.unwrap();
-        let plan = fixture.engine.prepare_unlink(fixture.connection, UnlinkMode::SafeRemove).await.unwrap();
+        let scan = fixture
+            .account
+            .scan_state(fixture.connection)
+            .await
+            .unwrap();
+        let plan = fixture
+            .engine
+            .prepare_unlink(fixture.connection, UnlinkMode::SafeRemove)
+            .await
+            .unwrap();
         assert!(plan.blockers.is_empty());
-        assert!(plan.abandon.is_empty(), "missing catalog entries are not abandonment candidates");
-        assert!(!plan.all_resident, "absence does not prove residency or a complete scan");
-        assert_eq!((plan.online_only_files, plan.partial_files, plan.dirty_files, plan.conflict_files), (0, 0, 0, 0));
+        assert!(
+            plan.abandon.is_empty(),
+            "missing catalog entries are not abandonment candidates"
+        );
+        assert!(
+            !plan.all_resident,
+            "absence does not prove residency or a complete scan"
+        );
+        assert_eq!(
+            (
+                plan.online_only_files,
+                plan.partial_files,
+                plan.dirty_files,
+                plan.conflict_files
+            ),
+            (0, 0, 0, 0)
+        );
         assert_eq!(plan.required_export_bytes, 0);
-        assert_eq!(fixture.account.scan_state(fixture.connection).await.unwrap(), scan);
+        assert_eq!(
+            fixture
+                .account
+                .scan_state(fixture.connection)
+                .await
+                .unwrap(),
+            scan
+        );
 
         let registered = std::cell::Cell::new(true);
         let phases = std::cell::RefCell::new(Vec::new());
-        let outcome = fixture.engine.execute_unlink_with_registration(
-            fixture.connection, &plan, UnlinkMode::SafeRemove,
-            || {
-                phases.borrow_mut().push("unregister");
-                registered.set(false);
-                Ok(())
-            },
-            || panic!("offline removal must not query the deleted registration again"),
-        ).await.unwrap();
+        let outcome = fixture
+            .engine
+            .execute_unlink_with_registration(
+                fixture.connection,
+                &plan,
+                UnlinkMode::SafeRemove,
+                || {
+                    phases.borrow_mut().push("unregister");
+                    registered.set(false);
+                    Ok(())
+                },
+                || panic!("offline removal must not query the deleted registration again"),
+            )
+            .await
+            .unwrap();
         assert_eq!(outcome, UnlinkOutcome::Unlinked);
         assert_eq!(*phases.borrow(), ["unregister"]);
         assert!(!registered.get());
-        assert!(fixture.account.get_connection(fixture.connection).await.unwrap().is_none());
-        assert!(!fixture.engine.state.reconcile_connections().await.unwrap().iter()
-            .any(|record| record.connection_id == fixture.connection), "reconciliation never resurrects the row");
+        assert!(
+            fixture
+                .account
+                .get_connection(fixture.connection)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !fixture
+                .engine
+                .state
+                .reconcile_connections()
+                .await
+                .unwrap()
+                .iter()
+                .any(|record| record.connection_id == fixture.connection),
+            "reconciliation never resurrects the row"
+        );
         assert!(fixture.engine.running.lock().await.is_empty());
-        assert_eq!(std::fs::symlink_metadata(&fixture.root).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            std::fs::symlink_metadata(&fixture.root).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
         assert_eq!(std::fs::read(&recovered).unwrap(), b"already recovered");
         fixture.close().await;
     }
@@ -2194,24 +3057,117 @@ mod tests {
     async fn missing_root_removal_blocks_dirty_files() {
         let fixture = MissingRootFixture::open().await;
         let item = fixture.file().await;
-        fixture.account.bump_observation(fixture.connection, item, None).await.unwrap();
+        fixture
+            .account
+            .bump_observation(fixture.connection, item, None)
+            .await
+            .unwrap();
         let recovery = StatePaths::new(fixture.engine.config.state_dir.clone())
-            .account(fixture.account.account_key()).recovery();
+            .account(fixture.account.account_key())
+            .recovery();
         for mode in [UnlinkMode::SafeRemove, UnlinkMode::RemoveUnavailable] {
-            let plan = fixture.engine.prepare_unlink(fixture.connection, mode).await.unwrap();
+            let plan = fixture
+                .engine
+                .prepare_unlink(fixture.connection, mode)
+                .await
+                .unwrap();
             assert_eq!(plan.dirty_files, 1);
             assert!(plan.abandon.is_empty());
             assert!(!plan.all_resident);
-            assert!(plan.blockers.iter().any(|reason| reason.contains(&recovery.display().to_string())));
-            let result = fixture.engine.execute_unlink_with_registration(
-                fixture.connection, &plan, mode,
-                || panic!("dirty work must block before unregistration"),
-                || panic!("dirty work must block before registration lookup"),
-            ).await;
+            assert!(
+                plan.blockers
+                    .iter()
+                    .any(|reason| reason.contains(&recovery.display().to_string()))
+            );
+            let result = fixture
+                .engine
+                .execute_unlink_with_registration(
+                    fixture.connection,
+                    &plan,
+                    mode,
+                    || panic!("dirty work must block before unregistration"),
+                    || panic!("dirty work must block before registration lookup"),
+                )
+                .await;
             assert!(matches!(result, Err(EngineError::UnlinkBlocked(_))));
-            assert!(fixture.account.observation(fixture.connection, item).await.unwrap().unwrap().dirty);
+            assert!(
+                fixture
+                    .account
+                    .observation(fixture.connection, item)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .dirty
+            );
             fixture.assert_retained().await;
         }
+        fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn missing_root_restart_unlinks_absent_ordinary_registration() {
+        let mut fixture = MissingRootFixture::open().await;
+        let workspace = fixture
+            .account
+            .get_connection(fixture.connection)
+            .await
+            .unwrap()
+            .unwrap()
+            .binding
+            .workspace_id;
+        let snapshot_id = hfdrive_core::ids::SnapshotId::new();
+        let staging = StatePaths::new(fixture.engine.config.state_dir.clone())
+            .account(fixture.account.account_key())
+            .drive(workspace)
+            .snapshots();
+        let path = crate::sync::ordinary_agreement::staged_path(&staging, snapshot_id);
+        fixture
+            .account
+            .begin_snapshot(fixture.connection, snapshot_id, path.clone())
+            .await
+            .unwrap();
+        fixture
+            .account
+            .bind_snapshot_operation(fixture.connection, snapshot_id, OperationId::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+            "the crash follows registration but precedes file creation"
+        );
+
+        fixture = fixture.restart().await;
+        let plan = fixture
+            .engine
+            .prepare_unlink(fixture.connection, UnlinkMode::SafeRemove)
+            .await
+            .unwrap();
+        assert!(plan.blockers.is_empty());
+        assert_eq!(plan.required_export_bytes, 0);
+        let snapshot = fixture
+            .account
+            .snapshot(fixture.connection, snapshot_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            snapshot.status,
+            SnapshotStatus::Consumed | SnapshotStatus::Released
+        ));
+        let outcome = fixture
+            .engine
+            .execute_unlink_with_registration(
+                fixture.connection,
+                &plan,
+                UnlinkMode::SafeRemove,
+                || Ok(()),
+                || panic!("offline removal must not query the deleted registration again"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, UnlinkOutcome::Unlinked);
+        assert!(!path.exists());
         fixture.close().await;
     }
 
@@ -2225,29 +3181,50 @@ mod tests {
             for mode in [UnlinkMode::SafeRemove, UnlinkMode::RemoveUnavailable] {
                 let fixture = MissingRootFixture::open().await;
                 let snapshot = fixture.snapshot(ready, bytes).await;
-                let plan = fixture.engine.prepare_unlink(fixture.connection, mode).await.unwrap();
+                let plan = fixture
+                    .engine
+                    .prepare_unlink(fixture.connection, mode)
+                    .await
+                    .unwrap();
                 assert_eq!(plan.dirty_files, 0);
                 assert_eq!(plan.required_export_bytes, snapshot.size.unwrap_or(0));
                 assert!(plan.blockers.is_empty());
                 assert!(plan.abandon.is_empty());
-                let outcome = fixture.engine.execute_unlink_with_registration(
-                    fixture.connection, &plan, mode, || Ok(()), || Ok(false),
-                ).await.unwrap();
+                let outcome = fixture
+                    .engine
+                    .execute_unlink_with_registration(
+                        fixture.connection,
+                        &plan,
+                        mode,
+                        || Ok(()),
+                        || Ok(false),
+                    )
+                    .await
+                    .unwrap();
                 assert_eq!(outcome, UnlinkOutcome::Unlinked);
                 assert_eq!(std::fs::read(&snapshot.path).unwrap(), bytes);
                 let recovery = StatePaths::new(fixture.engine.config.state_dir.clone())
-                    .account(fixture.account.account_key()).recovery();
-                let copies = std::fs::read_dir(&recovery).unwrap()
+                    .account(fixture.account.account_key())
+                    .recovery();
+                let copies = std::fs::read_dir(&recovery)
+                    .unwrap()
                     .filter_map(|entry| entry.ok())
                     .map(|entry| entry.path())
-                    .filter(|path| path.extension().is_some_and(|extension| extension == "recovered"))
+                    .filter(|path| {
+                        path.extension()
+                            .is_some_and(|extension| extension == "recovered")
+                    })
                     .collect::<Vec<_>>();
                 assert_eq!(copies.len(), 1);
                 assert_eq!(std::fs::read(&copies[0]).unwrap(), bytes);
-                let sidecar = std::fs::read_dir(&recovery).unwrap()
+                let sidecar = std::fs::read_dir(&recovery)
+                    .unwrap()
                     .filter_map(|entry| entry.ok())
                     .map(|entry| entry.path())
-                    .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+                    .filter(|path| {
+                        path.extension()
+                            .is_some_and(|extension| extension == "json")
+                    })
                     .collect::<Vec<_>>();
                 assert_eq!(sidecar.len(), 1);
                 let record: crate::sync::recovery::RecoverySource =
@@ -2264,27 +3241,47 @@ mod tests {
     async fn missing_root_removal_blocks_unresolved_conflicts() {
         let fixture = MissingRootFixture::open().await;
         let item = fixture.file().await;
-        let conflict = fixture.account.record_conflict(hfdrive_state::ConflictRecord {
-            connection_id: fixture.connection,
-            conflict_id: hfdrive_core::ids::ConflictId::new(),
-            item_id: item,
-            competing_ops: vec![OperationId::new(), OperationId::new()],
-            revisions_json: serde_json::json!({}),
-            original_names: vec!["missing.bin".to_owned()],
-            resolution_state: hfdrive_state::ConflictResolution::Unresolved,
-            detected_at_ms: None,
-        }).await.unwrap();
+        let conflict = fixture
+            .account
+            .record_conflict(hfdrive_state::ConflictRecord {
+                connection_id: fixture.connection,
+                conflict_id: hfdrive_core::ids::ConflictId::new(),
+                item_id: item,
+                competing_ops: vec![OperationId::new(), OperationId::new()],
+                revisions_json: serde_json::json!({}),
+                original_names: vec!["missing.bin".to_owned()],
+                resolution_state: hfdrive_state::ConflictResolution::Unresolved,
+                detected_at_ms: None,
+            })
+            .await
+            .unwrap();
         for mode in [UnlinkMode::SafeRemove, UnlinkMode::RemoveUnavailable] {
-            let plan = fixture.engine.prepare_unlink(fixture.connection, mode).await.unwrap();
+            let plan = fixture
+                .engine
+                .prepare_unlink(fixture.connection, mode)
+                .await
+                .unwrap();
             assert_eq!(plan.conflict_files, 1);
             assert!(!plan.blockers.is_empty());
-            let result = fixture.engine.execute_unlink_with_registration(
-                fixture.connection, &plan, mode,
-                || panic!("conflicts must retain registration"),
-                || panic!("blocked removal must not inspect registration"),
-            ).await;
+            let result = fixture
+                .engine
+                .execute_unlink_with_registration(
+                    fixture.connection,
+                    &plan,
+                    mode,
+                    || panic!("conflicts must retain registration"),
+                    || panic!("blocked removal must not inspect registration"),
+                )
+                .await;
             assert!(matches!(result, Err(EngineError::UnlinkBlocked(_))));
-            assert_eq!(fixture.account.conflict(fixture.connection, conflict.conflict_id).await.unwrap(), Some(conflict.clone()));
+            assert_eq!(
+                fixture
+                    .account
+                    .conflict(fixture.connection, conflict.conflict_id)
+                    .await
+                    .unwrap(),
+                Some(conflict.clone())
+            );
             fixture.assert_retained().await;
         }
         fixture.close().await;
@@ -2294,22 +3291,55 @@ mod tests {
     async fn missing_root_disconnect_keeps_registration_and_durable_work() {
         let fixture = MissingRootFixture::open().await;
         let item = fixture.file().await;
-        fixture.account.bump_observation(fixture.connection, item, None).await.unwrap();
+        fixture
+            .account
+            .bump_observation(fixture.connection, item, None)
+            .await
+            .unwrap();
         let snapshot = fixture.snapshot(true, b"unsynchronized bytes").await;
-        let plan = fixture.engine.prepare_unlink(
-            fixture.connection, UnlinkMode::DisconnectKeepRegistration,
-        ).await.unwrap();
-        assert!(!plan.blockers.is_empty(), "disconnect is allowed even when removal is blocked");
-        let outcome = fixture.engine.execute_unlink_with_registration(
-            fixture.connection, &plan, UnlinkMode::DisconnectKeepRegistration,
-            || panic!("disconnect never unregisters"),
-            || panic!("disconnect needs no registration lookup"),
-        ).await.unwrap();
+        let plan = fixture
+            .engine
+            .prepare_unlink(fixture.connection, UnlinkMode::DisconnectKeepRegistration)
+            .await
+            .unwrap();
+        assert!(
+            !plan.blockers.is_empty(),
+            "disconnect is allowed even when removal is blocked"
+        );
+        let outcome = fixture
+            .engine
+            .execute_unlink_with_registration(
+                fixture.connection,
+                &plan,
+                UnlinkMode::DisconnectKeepRegistration,
+                || panic!("disconnect never unregisters"),
+                || panic!("disconnect needs no registration lookup"),
+            )
+            .await
+            .unwrap();
         assert_eq!(outcome, UnlinkOutcome::DisconnectedKeptRegistration);
         fixture.assert_retained().await;
-        assert!(fixture.account.observation(fixture.connection, item).await.unwrap().unwrap().dirty);
-        assert_eq!(fixture.account.snapshot(fixture.connection, snapshot.snapshot_id).await.unwrap(), Some(snapshot.clone()));
-        assert_eq!(std::fs::read(&snapshot.path).unwrap(), b"unsynchronized bytes");
+        assert!(
+            fixture
+                .account
+                .observation(fixture.connection, item)
+                .await
+                .unwrap()
+                .unwrap()
+                .dirty
+        );
+        assert_eq!(
+            fixture
+                .account
+                .snapshot(fixture.connection, snapshot.snapshot_id)
+                .await
+                .unwrap(),
+            Some(snapshot.clone())
+        );
+        assert_eq!(
+            std::fs::read(&snapshot.path).unwrap(),
+            b"unsynchronized bytes"
+        );
         fixture.close().await;
     }
 
@@ -2317,20 +3347,43 @@ mod tests {
     async fn missing_root_unlink_retains_state_when_unregistration_fails() {
         for unregister_fails in [true, false] {
             let fixture = MissingRootFixture::open().await;
-            let plan = fixture.engine.prepare_unlink(fixture.connection, UnlinkMode::SafeRemove).await.unwrap();
-            let result = fixture.engine.execute_unlink_with_registration(
-                fixture.connection, &plan, UnlinkMode::SafeRemove,
-                || {
-                    if unregister_fails { Err(AdmissionError::Registration) } else { Ok(()) }
-                },
-                || panic!("offline removal must not query the deleted registration again"),
-            ).await;
+            let plan = fixture
+                .engine
+                .prepare_unlink(fixture.connection, UnlinkMode::SafeRemove)
+                .await
+                .unwrap();
+            let result = fixture
+                .engine
+                .execute_unlink_with_registration(
+                    fixture.connection,
+                    &plan,
+                    UnlinkMode::SafeRemove,
+                    || {
+                        if unregister_fails {
+                            Err(AdmissionError::Registration)
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    || panic!("offline removal must not query the deleted registration again"),
+                )
+                .await;
             if unregister_fails {
-                assert!(matches!(result, Err(EngineError::Admission(AdmissionError::Registration))));
+                assert!(matches!(
+                    result,
+                    Err(EngineError::Admission(AdmissionError::Registration))
+                ));
                 fixture.assert_retained().await;
             } else {
                 assert_eq!(result.unwrap(), UnlinkOutcome::Unlinked);
-                assert!(fixture.account.get_connection(fixture.connection).await.unwrap().is_none());
+                assert!(
+                    fixture
+                        .account
+                        .get_connection(fixture.connection)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
             }
             fixture.close().await;
         }
@@ -2339,15 +3392,31 @@ mod tests {
     #[tokio::test]
     async fn missing_root_unlink_rejects_changed_preview() {
         let fixture = MissingRootFixture::open().await;
-        let plan = fixture.engine.prepare_unlink(fixture.connection, UnlinkMode::SafeRemove).await.unwrap();
+        let plan = fixture
+            .engine
+            .prepare_unlink(fixture.connection, UnlinkMode::SafeRemove)
+            .await
+            .unwrap();
         let item = fixture.file().await;
-        fixture.account.bump_observation(fixture.connection, item, None).await.unwrap();
-        for mode in [UnlinkMode::SafeRemove, UnlinkMode::DisconnectKeepRegistration] {
-            let result = fixture.engine.execute_unlink_with_registration(
-                fixture.connection, &plan, mode,
-                || panic!("changed previews must not unregister"),
-                || panic!("changed previews must not inspect registration"),
-            ).await;
+        fixture
+            .account
+            .bump_observation(fixture.connection, item, None)
+            .await
+            .unwrap();
+        for mode in [
+            UnlinkMode::SafeRemove,
+            UnlinkMode::DisconnectKeepRegistration,
+        ] {
+            let result = fixture
+                .engine
+                .execute_unlink_with_registration(
+                    fixture.connection,
+                    &plan,
+                    mode,
+                    || panic!("changed previews must not unregister"),
+                    || panic!("changed previews must not inspect registration"),
+                )
+                .await;
             assert!(matches!(result, Err(EngineError::PreviewChanged)));
             fixture.assert_retained().await;
         }
@@ -2356,17 +3425,32 @@ mod tests {
         let local = fixture.root.join("returned.txt");
         std::fs::write(&local, b"retain returned bytes").unwrap();
         assert!(matches!(
-            fixture.engine.prepare_unlink(fixture.connection, UnlinkMode::SafeRemove).await,
+            fixture
+                .engine
+                .prepare_unlink(fixture.connection, UnlinkMode::SafeRemove)
+                .await,
             Err(EngineError::Admission(AdmissionError::LocalRoot(_))),
         ));
-        let result = fixture.engine.execute_unlink_with_registration(
-            fixture.connection, &plan, UnlinkMode::SafeRemove,
-            || panic!("a reappeared root requires a fresh preview"),
-            || panic!("a reappeared root must not inspect registration"),
-        ).await;
+        let result = fixture
+            .engine
+            .execute_unlink_with_registration(
+                fixture.connection,
+                &plan,
+                UnlinkMode::SafeRemove,
+                || panic!("a reappeared root requires a fresh preview"),
+                || panic!("a reappeared root must not inspect registration"),
+            )
+            .await;
         assert!(matches!(result, Err(EngineError::PreviewChanged)));
         assert_eq!(std::fs::read(&local).unwrap(), b"retain returned bytes");
-        assert!(fixture.account.get_connection(fixture.connection).await.unwrap().is_some());
+        assert!(
+            fixture
+                .account
+                .get_connection(fixture.connection)
+                .await
+                .unwrap()
+                .is_some()
+        );
         assert!(fixture.engine.running.lock().await.is_empty());
         fixture.close().await;
     }
@@ -2398,7 +3482,9 @@ mod tests {
         let task = tokio::spawn(run_connection_watch(
             watch,
             control.clone(),
-            FakeEvents { state: shared.clone() },
+            FakeEvents {
+                state: shared.clone(),
+            },
             connection,
             account.clone(),
             updates_tx,
@@ -2419,7 +3505,9 @@ mod tests {
         // The notice stays outstanding: later triggers coalesce into it and no
         // further update is delivered until it is durably applied.
         assert!(
-            tokio::time::timeout(Duration::from_millis(200), updates_rx.recv()).await.is_err(),
+            tokio::time::timeout(Duration::from_millis(200), updates_rx.recv())
+                .await
+                .is_err(),
             "an unacknowledged notice keeps coalescing; no fake recovery is reported"
         );
         assert!(
@@ -2430,7 +3518,10 @@ mod tests {
             !watch_cancel.is_cancelled(),
             "the watch keeps observing; there is no failure-restart that kills its own scope"
         );
-        assert!(!task.is_finished(), "the watch worker survives its persistence failure");
+        assert!(
+            !task.is_finished(),
+            "the watch worker survives its persistence failure"
+        );
         connection_cancel.cancel();
         task.await.unwrap();
     }
@@ -2473,15 +3564,17 @@ mod tests {
     async fn poll_notices_preserve_the_durable_cursor_and_reset_clears_it() {
         let (_directory, state, account) = open_state().await;
         let root = std::env::temp_dir().join("hfdrive-engine-watch-root");
-        let connection =
-            registered_connection(&state, account.account_key(), &root).await;
+        let connection = registered_connection(&state, account.account_key(), &root).await;
         // Seed the durable resume position and clear its pending flag so the
         // reset's effect is observable on its own.
         let seeded = account
             .record_head_invalidation(connection, Some("c0".to_owned()))
             .await
             .expect("seed cursor");
-        account.ack_head_refresh(connection, seeded.head_refresh_generation).await.expect("clear pending flag");
+        account
+            .ack_head_refresh(connection, seeded.head_refresh_generation)
+            .await
+            .expect("clear pending flag");
 
         let shared = Arc::new(FakeFeedState::default());
         // One empty feed (immediate EOF) then dead opens: only the independent
@@ -2494,7 +3587,9 @@ mod tests {
         let task = tokio::spawn(run_connection_watch(
             watch,
             control,
-            FakeEvents { state: shared.clone() },
+            FakeEvents {
+                state: shared.clone(),
+            },
             connection,
             account.clone(),
             updates_tx,
@@ -2516,7 +3611,11 @@ mod tests {
                 break;
             }
         }
-        let scan = account.scan_state(connection).await.expect("scan state").expect("cursor row");
+        let scan = account
+            .scan_state(connection)
+            .await
+            .expect("scan state")
+            .expect("cursor row");
         assert_eq!(
             scan.cursor.as_deref(),
             Some("c0"),
@@ -2545,12 +3644,19 @@ mod tests {
                 break;
             }
         }
-        let scan = account.scan_state(connection).await.expect("scan state").expect("cursor row");
+        let scan = account
+            .scan_state(connection)
+            .await
+            .expect("scan state")
+            .expect("cursor row");
         assert!(
             scan.cursor.is_none(),
             "a feed reset clears the replayed resume position; the authoritative HEAD is re-read"
         );
-        assert!(scan.pending_head_refresh, "the reset's authoritative re-read is durably pending");
+        assert!(
+            scan.pending_head_refresh,
+            "the reset's authoritative re-read is durably pending"
+        );
 
         connection_cancel.cancel();
         task.await.unwrap();
@@ -2593,34 +3699,52 @@ mod tests {
         let action_id = action.action_id;
         fixture.account.record_local_action(action).await.unwrap();
 
-        let remote = HeadOnlyRemote { head: None, ..Default::default() };
+        let remote = HeadOnlyRemote {
+            head: None,
+            ..Default::default()
+        };
         let reads = remote.head_reads.clone();
         let cancel = CancellationToken::new();
         let (_notifications, receiver) = tokio::sync::mpsc::channel(1);
         let runtime = ConnectionRuntime::start(
             ConnectionConfig {
-                connection_id: fixture.connection, workspace: fixture.workspace,
-                root_item_id: fixture.root_item, device_id: DeviceId::new(),
-                root: fixture.root.clone(), staging_dir: fixture.directory.path().join("snapshots"),
+                connection_id: fixture.connection,
+                workspace: fixture.workspace,
+                root_item_id: fixture.root_item,
+                device_id: DeviceId::new(),
+                root: fixture.root.clone(),
+                staging_dir: fixture.directory.path().join("snapshots"),
                 recovery_dir: fixture.directory.path().join("recovery"),
-                mode: hfdrive_state::ConnectionMode::Writable, start_paused: true,
+                mode: hfdrive_state::ConnectionMode::Writable,
+                start_paused: true,
             },
-            fixture.account.clone(), remote,
+            fixture.account.clone(),
+            remote,
             Arc::new(Scheduler::new(Default::default())),
             Arc::new(crate::sync::activity::ActivityRegistry::new()),
-            cancel.clone(), receiver,
+            cancel.clone(),
+            receiver,
         );
         let requeued = run_startup_recovery(&runtime, &fixture.account, fixture.connection)
             .await
             .expect("a classified boundary succeeds");
-        assert_eq!(requeued, 1, "the interrupted action is requeued as fresh local work");
-        let recorded = fixture.account.local_action(fixture.connection, action_id).await.unwrap().unwrap();
+        assert_eq!(
+            requeued, 1,
+            "the interrupted action is requeued as fresh local work"
+        );
+        let recorded = fixture
+            .account
+            .local_action(fixture.connection, action_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             recorded.state,
             hfdrive_state::LocalActionState::Requeued,
             "the classification is durable before the boundary reports success"
         );
-        let pause_intent = fixture.account
+        let pause_intent = fixture
+            .account
             .settings(format!("connection/{}/paused", fixture.connection))
             .await
             .unwrap();
@@ -2630,16 +3754,32 @@ mod tests {
         );
         // The boundary itself never resumes remote scheduling.
         runtime.drive().await;
-        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0, "no remote work ran unreleased");
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "no remote work ran unreleased"
+        );
         // The probe is sensitive: an explicit resume reconstructs the durable
         // replacement. Its unbound content intentionally blocks a remote HEAD
         // read until the upload pass has captured and bound the payload.
         let replacement = OperationId::from_uuid(*action_id.as_uuid()).unwrap();
-        assert!(fixture.account.outbox_entry(fixture.connection, replacement).await.unwrap().is_none());
+        assert!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, replacement)
+                .await
+                .unwrap()
+                .is_none()
+        );
         runtime.resume();
         runtime.drive().await;
         assert!(
-            fixture.account.outbox_entry(fixture.connection, replacement).await.unwrap().is_some(),
+            fixture
+                .account
+                .outbox_entry(fixture.connection, replacement)
+                .await
+                .unwrap()
+                .is_some(),
             "an explicit resume releases replacement scheduling"
         );
         cancel.cancel();
@@ -2674,23 +3814,34 @@ mod tests {
         // state must remain writable so its fail-closed pause intent lands in
         // the connection's real account database (as it does when recovery
         // fails while the state worker is healthy).
-        let recovery_state = hfdrive_state::StateStore::open(StatePaths::new(state_dir)).await.unwrap();
+        let recovery_state = hfdrive_state::StateStore::open(StatePaths::new(state_dir))
+            .await
+            .unwrap();
         let recovery_account = recovery_state.open_account(account_key).await.unwrap();
 
         let cancel = CancellationToken::new();
         let (_notifications, receiver) = tokio::sync::mpsc::channel(1);
         let runtime = ConnectionRuntime::start(
             ConnectionConfig {
-                connection_id: fixture.connection, workspace: fixture.workspace,
-                root_item_id: fixture.root_item, device_id: DeviceId::new(),
-                root: fixture.root.clone(), staging_dir: fixture.directory.path().join("snapshots"),
+                connection_id: fixture.connection,
+                workspace: fixture.workspace,
+                root_item_id: fixture.root_item,
+                device_id: DeviceId::new(),
+                root: fixture.root.clone(),
+                staging_dir: fixture.directory.path().join("snapshots"),
                 recovery_dir: fixture.directory.path().join("recovery"),
-                mode: hfdrive_state::ConnectionMode::Writable, start_paused: true,
+                mode: hfdrive_state::ConnectionMode::Writable,
+                start_paused: true,
             },
-            runtime_account, HeadOnlyRemote { head: None, ..Default::default() },
+            runtime_account,
+            HeadOnlyRemote {
+                head: None,
+                ..Default::default()
+            },
             Arc::new(Scheduler::new(Default::default())),
             Arc::new(crate::sync::activity::ActivityRegistry::new()),
-            cancel.clone(), receiver,
+            cancel.clone(),
+            receiver,
         );
         // Prove the failure forces the pause even from a resumed state: the
         // engine resumes only after a successful boundary, so the failure
@@ -2713,7 +3864,10 @@ mod tests {
             serde_json::Value::Bool(true),
             "the durable pause intent is fail-closed"
         );
-        let recorded = recovery_account.local_action(fixture.connection, action_id).await.unwrap()
+        let recorded = recovery_account
+            .local_action(fixture.connection, action_id)
+            .await
+            .unwrap()
             .expect("the interrupted action is still journaled");
         assert_eq!(
             recorded.state,
@@ -2725,14 +3879,131 @@ mod tests {
         recovery_state.close().await.unwrap();
     }
 
+    /// A registry entry is never a successful resume: only a runtime that is
+    /// live and actually driving its root resumes, so a stale entry (here: a
+    /// runtime installed without a CFAPI pump) is reported as unknown instead
+    /// of being resumed in place — no caller may clear the durable pause
+    /// intent of a target that is not running.
+    #[tokio::test]
+    async fn a_stale_registry_entry_is_never_a_successful_resume() {
+        use crate::sync::test_support::{HeadOnlyRemote, connection_fixture};
+        let fixture = connection_fixture().await;
+        let state = Arc::new(fixture.state);
+        let engine = Arc::new(SyncEngine::new(
+            EngineConfig {
+                state_dir: fixture.directory.path().join("state"),
+                user_sid: "S-1-5-21-stale-resume-fixture".to_owned(),
+                device_id: DeviceId::new(),
+                version: "test".to_owned(),
+            },
+            state.clone(),
+            Arc::new(Scheduler::new(Default::default())),
+            CancellationToken::new(),
+        ));
+        let cancel = CancellationToken::new();
+        let (_notifications, receiver) = tokio::sync::mpsc::channel(1);
+        let runtime = ConnectionRuntime::start(
+            ConnectionConfig {
+                connection_id: fixture.connection,
+                workspace: fixture.workspace,
+                root_item_id: fixture.root_item,
+                device_id: DeviceId::new(),
+                root: fixture.root.clone(),
+                staging_dir: fixture.directory.path().join("snapshots"),
+                recovery_dir: fixture.directory.path().join("recovery"),
+                mode: hfdrive_state::ConnectionMode::Writable,
+                start_paused: true,
+            },
+            fixture.account.clone(),
+            HeadOnlyRemote {
+                head: None,
+                ..Default::default()
+            },
+            Arc::new(Scheduler::new(Default::default())),
+            Arc::new(crate::sync::activity::ActivityRegistry::new()),
+            cancel.clone(),
+            receiver,
+        );
+        // The stale registry entry: installed without a pump, so the runtime
+        // does not drive the root.
+        engine
+            .insert_runtime_for_test(runtime.clone(), cancel.clone())
+            .await;
+
+        let refused = engine.resume(fixture.connection).await;
+        assert!(
+            matches!(refused, Err(EngineError::UnknownConnection)),
+            "a stale registry entry is never accepted as a successful resume"
+        );
+        assert!(
+            engine.health(fixture.connection).await.unwrap().paused,
+            "the refused resume releases no pause"
+        );
+
+        // The same entry backed by a live pump reaches the post-pump account
+        // fence. A switch observed there rejects before the synchronous
+        // unpause, rather than waking A and rolling it back afterwards.
+        runtime.attach_pump_for_test().await;
+        let running = engine.running.lock().await;
+        let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let resume_active = active.clone();
+        let resume_engine = engine.clone();
+        let resume = tokio::spawn(async move {
+            resume_engine
+                .resume_guarded(fixture.connection, move || {
+                    if resume_active.load(std::sync::atomic::Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        Err(EngineError::AccountChanged)
+                    }
+                })
+                .await
+        });
+        tokio::task::yield_now().await;
+        active.store(false, std::sync::atomic::Ordering::Release);
+        drop(running);
+        let switched = resume.await.unwrap();
+        assert!(matches!(switched, Err(EngineError::AccountChanged)));
+        assert!(engine.health(fixture.connection).await.unwrap().paused);
+        engine.resume(fixture.connection).await.unwrap();
+        assert!(!engine.health(fixture.connection).await.unwrap().paused);
+
+        // Repair's initial quiesce has the same post-map-wait reservation
+        // fence. A switch while the map is held leaves the running runtime
+        // completely untouched instead of pausing it before commit admission.
+        let running = engine.running.lock().await;
+        let quiesce_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let quiesce_check = quiesce_active.clone();
+        let quiesce_engine = engine.clone();
+        let quiesce = tokio::spawn(async move {
+            quiesce_engine
+                .quiesce_guarded(fixture.connection, move || {
+                    if quiesce_check.load(std::sync::atomic::Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        Err(EngineError::AccountChanged)
+                    }
+                })
+                .await
+        });
+        tokio::task::yield_now().await;
+        quiesce_active.store(false, std::sync::atomic::Ordering::Release);
+        drop(running);
+        assert!(matches!(
+            quiesce.await.unwrap(),
+            Err(EngineError::AccountChanged)
+        ));
+        assert!(!engine.health(fixture.connection).await.unwrap().paused);
+
+        cancel.cancel();
+        runtime.disconnect().await.unwrap();
+        drop(engine);
+        Arc::try_unwrap(state).ok().unwrap().close().await.unwrap();
+    }
+
     // ---- pure unlink planning and guarded deletion rules ----------------
 
-    fn unlink_file(
-        item_id: ItemId,
-        path: &str,
-        size: u64,
-        mtime: i64,
-    ) -> UnlinkFile {
+    fn unlink_file(item_id: ItemId, path: &str, size: u64, mtime: i64) -> UnlinkFile {
         UnlinkFile {
             item_id,
             path: PathBuf::from(path),
@@ -2770,7 +4041,11 @@ mod tests {
             abandon: plan.abandon.clone(),
             ..UnlinkPlan::default()
         };
-        assert_eq!(again.preview_fingerprint(), fingerprint, "identical plans fingerprint identically");
+        assert_eq!(
+            again.preview_fingerprint(),
+            fingerprint,
+            "identical plans fingerprint identically"
+        );
         // Any changed reviewed identity rotates the fingerprint.
         let changed_size = UnlinkPlan {
             connection_id: plan.connection_id,
@@ -2782,7 +4057,11 @@ mod tests {
             ],
             ..UnlinkPlan::default()
         };
-        assert_ne!(changed_size.preview_fingerprint(), fingerprint, "a changed size rotates consent");
+        assert_ne!(
+            changed_size.preview_fingerprint(),
+            fingerprint,
+            "a changed size rotates consent"
+        );
         // The set is order-insensitive only because the producer sorts it;
         // the fingerprint covers every entry, so one added entry changes it.
         let extra = UnlinkPlan {
@@ -2796,11 +4075,19 @@ mod tests {
             ],
             ..UnlinkPlan::default()
         };
-        assert_ne!(extra.preview_fingerprint(), fingerprint, "an extra reviewed entry rotates consent");
+        assert_ne!(
+            extra.preview_fingerprint(),
+            fingerprint,
+            "an extra reviewed entry rotates consent"
+        );
         // The mode is part of the reviewed plan: the same files under another
         // mode are a different review.
         plan.mode = UnlinkMode::SafeRemove;
-        assert_ne!(plan.preview_fingerprint(), fingerprint, "a changed mode rotates consent");
+        assert_ne!(
+            plan.preview_fingerprint(),
+            fingerprint,
+            "a changed mode rotates consent"
+        );
     }
 
     /// The guarded-deletion rule: only clean zero-residency entries with the
@@ -2830,37 +4117,59 @@ mod tests {
         drifted.size += 1;
         assert_eq!(
             abandon_delete_verdict(Some(drifted), &reviewed, true),
-            AbandonVerdict::Preserve("the entry changed since the reviewed preview; prepare a fresh preview")
+            AbandonVerdict::Preserve(
+                "the entry changed since the reviewed preview; prepare a fresh preview"
+            )
         );
         let mut drifted = matching;
         drifted.last_write_time_100ns += 1;
         assert_eq!(
             abandon_delete_verdict(Some(drifted), &reviewed, true),
-            AbandonVerdict::Preserve("the entry changed since the reviewed preview; prepare a fresh preview")
+            AbandonVerdict::Preserve(
+                "the entry changed since the reviewed preview; prepare a fresh preview"
+            )
         );
         let mut drifted = matching;
         drifted.file_id[0] ^= 1;
         assert_eq!(
             abandon_delete_verdict(Some(drifted), &reviewed, true),
-            AbandonVerdict::Preserve("the entry changed since the reviewed preview; prepare a fresh preview")
+            AbandonVerdict::Preserve(
+                "the entry changed since the reviewed preview; prepare a fresh preview"
+            )
         );
         let mut drifted = matching;
         drifted.volume_serial_number += 1;
         assert_eq!(
             abandon_delete_verdict(Some(drifted), &reviewed, true),
-            AbandonVerdict::Preserve("the entry changed since the reviewed preview; prepare a fresh preview")
+            AbandonVerdict::Preserve(
+                "the entry changed since the reviewed preview; prepare a fresh preview"
+            )
         );
         // Resident bytes, partial state, dirty state or an unresolved
         // conflict all block: nothing locally valuable is ever discarded.
         for facts in [
-            AbandonLiveFacts { resident_bytes: 1, ..matching },
-            AbandonLiveFacts { partial: true, ..matching },
-            AbandonLiveFacts { dirty: true, ..matching },
-            AbandonLiveFacts { conflicted: true, ..matching },
+            AbandonLiveFacts {
+                resident_bytes: 1,
+                ..matching
+            },
+            AbandonLiveFacts {
+                partial: true,
+                ..matching
+            },
+            AbandonLiveFacts {
+                dirty: true,
+                ..matching
+            },
+            AbandonLiveFacts {
+                conflicted: true,
+                ..matching
+            },
         ] {
             assert_eq!(
                 abandon_delete_verdict(Some(facts), &reviewed, true),
-                AbandonVerdict::Preserve("the entry is no longer clean and zero-residency at execution time; it is preserved untouched"),
+                AbandonVerdict::Preserve(
+                    "the entry is no longer clean and zero-residency at execution time; it is preserved untouched"
+                ),
                 "unavailable, partial, dirty or conflicted content is never deleted"
             );
         }
@@ -2877,7 +4186,10 @@ mod tests {
         );
         // A missing entry is idempotent exactly while the current prepare
         // still matches the reviewed plan.
-        assert_eq!(abandon_delete_verdict(None, &reviewed, true), AbandonVerdict::AlreadyGone);
+        assert_eq!(
+            abandon_delete_verdict(None, &reviewed, true),
+            AbandonVerdict::AlreadyGone
+        );
         assert_eq!(
             abandon_delete_verdict(None, &reviewed, false),
             AbandonVerdict::Preserve(
@@ -2968,7 +4280,10 @@ mod tests {
 
         async fn shutdown(self) {
             self.cancel.cancel();
-            self.runtime.disconnect().await.expect("fixture runtime disconnects");
+            self.runtime
+                .disconnect()
+                .await
+                .expect("fixture runtime disconnects");
             drop(self.directory);
         }
     }
@@ -3078,7 +4393,10 @@ mod tests {
             &intent,
         )
         .expect("local rename intent");
-        account.record_outbox(entry).await.expect("local rename work");
+        account
+            .record_outbox(entry)
+            .await
+            .expect("local rename work");
     }
 
     /// KeepLocal on a directory rename conflict: the selected **live**
@@ -3101,10 +4419,19 @@ mod tests {
             "docs-local",
         )
         .await;
-        let conflict =
-            directory_rename_conflict(fixture.connection, directory, local_op, remote_op, fixture.root_item);
+        let conflict = directory_rename_conflict(
+            fixture.connection,
+            directory,
+            local_op,
+            remote_op,
+            fixture.root_item,
+        );
         let conflict_id = conflict.conflict_id;
-        fixture.account.record_conflict(conflict).await.expect("conflict record");
+        fixture
+            .account
+            .record_conflict(conflict)
+            .await
+            .expect("conflict record");
 
         let resolution_op = OperationId::new();
         let resolved = fixture
@@ -3117,17 +4444,31 @@ mod tests {
             )
             .await
             .expect("keep_local resolution");
-        assert_eq!(resolved.resolution_state, hfdrive_state::ConflictResolution::KeepLocal);
+        assert_eq!(
+            resolved.resolution_state,
+            hfdrive_state::ConflictResolution::KeepLocal
+        );
 
         // The resolution intent is a move to the selected side's exact
         // parent/name — never a delete tombstone.
-        let entries = fixture.account.list_outbox(fixture.connection, None, 100).await.expect("outbox");
+        let entries = fixture
+            .account
+            .list_outbox(fixture.connection, None, 100)
+            .await
+            .expect("outbox");
         let resolution = entries
             .iter()
             .find(|entry| entry.operation_id == resolution_op)
             .expect("the resolution operation is durable");
+        assert!(crate::sync::outbox::is_directory_conflict_resolution(
+            resolution
+        ));
         match crate::sync::outbox::parse_intent(resolution).expect("parseable intent") {
-            crate::sync::outbox::SyncIntent::Move { item_id, parent_id, name } => {
+            crate::sync::outbox::SyncIntent::Move {
+                item_id,
+                parent_id,
+                name,
+            } => {
                 assert_eq!(item_id, *directory.as_uuid());
                 assert_eq!(parent_id, *fixture.root_item.as_uuid());
                 assert_eq!(name, "docs-local");
@@ -3143,10 +4484,20 @@ mod tests {
         );
 
         // The selected directory and its descendants survive in the registry.
-        let item = fixture.account.item(fixture.connection, directory).await.expect("directory row").expect("live");
+        let item = fixture
+            .account
+            .item(fixture.connection, directory)
+            .await
+            .expect("directory row")
+            .expect("live");
         assert!(!item.deleted);
         assert_eq!(item.kind, hfdrive_state::ItemKind::Directory);
-        let child_row = fixture.account.item(fixture.connection, child).await.expect("child row").expect("live");
+        let child_row = fixture
+            .account
+            .item(fixture.connection, child)
+            .await
+            .expect("child row")
+            .expect("live");
         assert!(!child_row.deleted);
         assert_eq!(child_row.parent_id, Some(directory));
         assert_eq!(child_row.name, "note.txt");
@@ -3173,10 +4524,19 @@ mod tests {
             "docs-local",
         )
         .await;
-        let conflict =
-            directory_rename_conflict(fixture.connection, directory, local_op, remote_op, fixture.root_item);
+        let conflict = directory_rename_conflict(
+            fixture.connection,
+            directory,
+            local_op,
+            remote_op,
+            fixture.root_item,
+        );
         let conflict_id = conflict.conflict_id;
-        fixture.account.record_conflict(conflict).await.expect("conflict record");
+        fixture
+            .account
+            .record_conflict(conflict)
+            .await
+            .expect("conflict record");
 
         let resolution_op = OperationId::new();
         let resolved = fixture
@@ -3189,15 +4549,29 @@ mod tests {
             )
             .await
             .expect("keep_remote resolution");
-        assert_eq!(resolved.resolution_state, hfdrive_state::ConflictResolution::KeepRemote);
+        assert_eq!(
+            resolved.resolution_state,
+            hfdrive_state::ConflictResolution::KeepRemote
+        );
 
-        let entries = fixture.account.list_outbox(fixture.connection, None, 100).await.expect("outbox");
+        let entries = fixture
+            .account
+            .list_outbox(fixture.connection, None, 100)
+            .await
+            .expect("outbox");
         let resolution = entries
             .iter()
             .find(|entry| entry.operation_id == resolution_op)
             .expect("the resolution operation is durable");
+        assert!(crate::sync::outbox::is_directory_conflict_resolution(
+            resolution
+        ));
         match crate::sync::outbox::parse_intent(resolution).expect("parseable intent") {
-            crate::sync::outbox::SyncIntent::Move { item_id, parent_id, name } => {
+            crate::sync::outbox::SyncIntent::Move {
+                item_id,
+                parent_id,
+                name,
+            } => {
                 assert_eq!(item_id, *directory.as_uuid());
                 assert_eq!(parent_id, *fixture.root_item.as_uuid());
                 assert_eq!(name, "docs-remote");
@@ -3212,9 +4586,19 @@ mod tests {
             "no delete tombstone is emitted when a live directory side is kept"
         );
 
-        let item = fixture.account.item(fixture.connection, directory).await.expect("directory row").expect("live");
+        let item = fixture
+            .account
+            .item(fixture.connection, directory)
+            .await
+            .expect("directory row")
+            .expect("live");
         assert!(!item.deleted);
-        let child_row = fixture.account.item(fixture.connection, child).await.expect("child row").expect("live");
+        let child_row = fixture
+            .account
+            .item(fixture.connection, child)
+            .await
+            .expect("child row")
+            .expect("live");
         assert!(!child_row.deleted);
         assert_eq!(child_row.parent_id, Some(directory));
         fixture.shutdown().await;
@@ -3253,10 +4637,19 @@ mod tests {
             "docs-local",
         )
         .await;
-        let conflict =
-            directory_rename_conflict(fixture.connection, directory, local_op, remote_op, fixture.root_item);
+        let conflict = directory_rename_conflict(
+            fixture.connection,
+            directory,
+            local_op,
+            remote_op,
+            fixture.root_item,
+        );
         let conflict_id = conflict.conflict_id;
-        fixture.account.record_conflict(conflict).await.expect("conflict record");
+        fixture
+            .account
+            .record_conflict(conflict)
+            .await
+            .expect("conflict record");
 
         let resolution_op = OperationId::new();
         fixture
@@ -3269,7 +4662,11 @@ mod tests {
             )
             .await
             .expect("keep_local resolution");
-        let entries = fixture.account.list_outbox(fixture.connection, None, 100).await.expect("outbox");
+        let entries = fixture
+            .account
+            .list_outbox(fixture.connection, None, 100)
+            .await
+            .expect("outbox");
         let resolution = entries
             .iter()
             .find(|entry| entry.operation_id == resolution_op)
