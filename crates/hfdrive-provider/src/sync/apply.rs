@@ -20,14 +20,12 @@
 use std::path::{Path, PathBuf};
 
 use hfdrive_core::ids::{ActionId, ItemId, VersionId, WorkspaceId};
-use hfdrive_state::{
-    AccountStore, CompletionOutcome, ConflictResolution, LocalActionState,
-};
+use hfdrive_state::{AccountStore, CompletionOutcome, ConflictResolution, LocalActionState};
+use hfdrive_windows::cfapi::identity::PlaceholderIdentity;
 use hfdrive_windows::cfapi::ops::{
     FreeSpaceEvidence, GuardOutcome, MetadataSpec, PinOutcome, PinRequest, PlaceholderCreate,
     PlaceholderRequestOutcome, UpdateSpec,
 };
-use hfdrive_windows::cfapi::identity::PlaceholderIdentity;
 use hfdrive_windows::filesystem::FsError;
 use hfdrive_windows::filesystem::volume::{FileState, placeholder_state};
 
@@ -228,21 +226,19 @@ pub fn classify_creation(
     occupant: impl FnOnce() -> Occupant,
 ) -> CreationOutcome {
     match outcome {
-        PlaceholderRequestOutcome::Created { .. } => {
-            CreationOutcome::Created { echo_path: echo.to_path_buf() }
-        }
+        PlaceholderRequestOutcome::Created { .. } => CreationOutcome::Created {
+            echo_path: echo.to_path_buf(),
+        },
         PlaceholderRequestOutcome::AlreadyExists { .. } => match occupant() {
             Occupant::Owned => CreationOutcome::AlreadyCreated,
             Occupant::Foreign => CreationOutcome::Occupied(
                 "the creation target is occupied by a different local object",
             ),
-            Occupant::Unverifiable => CreationOutcome::Occupied(
-                "the creation target's occupant cannot be verified",
-            ),
+            Occupant::Unverifiable => {
+                CreationOutcome::Occupied("the creation target's occupant cannot be verified")
+            }
         },
-        PlaceholderRequestOutcome::Failed { code } => {
-            CreationOutcome::EntryFailed { code: *code }
-        }
+        PlaceholderRequestOutcome::Failed { code } => CreationOutcome::EntryFailed { code: *code },
     }
 }
 
@@ -253,7 +249,9 @@ pub fn classify_creation(
 pub fn rename_intermediate(to: &Path, action_id: ActionId) -> PathBuf {
     to.with_file_name(format!(
         "{}.hfdrive-rename-{}",
-        to.file_name().and_then(|name| name.to_str()).unwrap_or("item"),
+        to.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("item"),
         action_id
     ))
 }
@@ -265,9 +263,12 @@ pub(crate) fn case_rename_intermediate(action: &hfdrive_state::LocalAction) -> O
         return None;
     }
     let (source, target) = (action.source_path.as_ref()?, action.target_path.as_ref()?);
-    (source != target && hfdrive_windows::filesystem::names::windows_case_equivalent(
-        &source.to_string_lossy(), &target.to_string_lossy(),
-    )).then(|| rename_intermediate(target, action.action_id))
+    (source != target
+        && hfdrive_windows::filesystem::names::windows_case_equivalent(
+            &source.to_string_lossy(),
+            &target.to_string_lossy(),
+        ))
+    .then(|| rename_intermediate(target, action.action_id))
 }
 
 /// Bind the committed version and mark it in-sync only for the captured local
@@ -323,12 +324,10 @@ pub fn update_placeholder(
 pub const RENAME_UNPROVEN: &str =
     "the rename source does not match its journaled identity; it stays pending";
 /// A rename whose destination is occupied by another local object.
-pub const RENAME_OCCUPIED: &str =
-    "the rename destination is occupied by a different local object";
+pub const RENAME_OCCUPIED: &str = "the rename destination is occupied by a different local object";
 /// A rename whose source cannot be inspected right now (locked, denied, an
 /// unreadable path) — never "already moved".
-pub const RENAME_SOURCE_UNREADABLE: &str =
-    "the rename source cannot be inspected right now";
+pub const RENAME_SOURCE_UNREADABLE: &str = "the rename source cannot be inspected right now";
 /// A delete whose expected placeholder identity cannot be proven.
 pub const DELETE_UNPROVEN: &str =
     "the delete target does not match its journaled identity; it stays pending";
@@ -341,7 +340,12 @@ pub const DELETE_NOT_OURS: &str =
 /// its destination already (the move landed before an interruption).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenameOutcome {
-    Applied { echo_path: PathBuf },
+    Applied {
+        echo_path: PathBuf,
+        /// The exact moved object's state, read through the write-excluding
+        /// rename handle before that handle is released.
+        post_rename: FileState,
+    },
     AlreadyMoved { echo_path: PathBuf },
 }
 
@@ -432,7 +436,9 @@ pub fn rename_local(
                 }
                 // The move already landed: proof is the NTFS identity plus
                 // the journaled generation, never mere destination existence.
-                return Ok(RenameOutcome::AlreadyMoved { echo_path: to.to_path_buf() });
+                return Ok(RenameOutcome::AlreadyMoved {
+                    echo_path: to.to_path_buf(),
+                });
             }
             Probe::Unreadable => return Err(RENAME_OCCUPIED),
             Probe::Missing => {}
@@ -451,18 +457,26 @@ pub fn rename_local(
             to,
             true,
         )?;
-        rename_same_handle(&root.join(intermediate), &to_abs, expected, generation, to, false)
+        rename_same_handle(
+            &root.join(intermediate),
+            &to_abs,
+            expected,
+            generation,
+            to,
+            false,
+        )
     } else {
         rename_same_handle(&from_abs, &to_abs, expected, generation, to, true)
     }
 }
 
 /// Rename one object through the **same handle** that proves it: the object
-/// is opened denying delete sharing, its NTFS identity, size, mtime and USN
-/// are revalidated through that open, and only then is the rename issued on
-/// it. The path is never re-resolved between the check and the mutation, so
-/// a replacement object B at the source path can never be moved by A's
-/// journaled rename.
+/// is opened denying write and delete sharing, its NTFS identity, size, mtime
+/// and USN are revalidated through that open, and only then is the rename
+/// issued on it. The path is never re-resolved between the check and the
+/// mutation, so a replacement object B at the source path can never be moved
+/// by A's journaled rename. The handle remains open while the post-move USN
+/// is captured for a combined update.
 ///
 /// `strict_usn` selects the proof the revalidation uses:
 ///
@@ -486,7 +500,11 @@ fn rename_same_handle(
     // **before** the same-handle open: a test replaces the object here, so
     // the handle-based revalidation below sees B and refuses.
     seams::before_mutation(from_abs);
-    let handle = hfdrive_windows::filesystem::volume::open_rename(from_abs)
+    // The guarded-delete open has the same DELETE authority needed for a
+    // rename but also denies write sharing. Keep it open through the
+    // post-move state read so no writer can donate its USN to the paired
+    // placeholder update.
+    let handle = hfdrive_windows::filesystem::volume::open_delete(from_abs)
         .map_err(|_| "the rename source could not be opened")?;
     let live = hfdrive_windows::filesystem::volume::state_on_handle(&handle)
         .map_err(|_| RENAME_SOURCE_UNREADABLE)?;
@@ -502,7 +520,13 @@ fn rename_same_handle(
     }
     hfdrive_windows::filesystem::volume::rename_to(&handle, to_abs)
         .map_err(|_| "the rename could not be applied to the verified object")?;
-    Ok(RenameOutcome::Applied { echo_path: echo.to_path_buf() })
+    seams::after_rename(to_abs);
+    let post_rename = hfdrive_windows::filesystem::volume::state_on_handle(&handle)
+        .map_err(|_| "the post-rename object could not be inspected")?;
+    Ok(RenameOutcome::Applied {
+        echo_path: echo.to_path_buf(),
+        post_rename,
+    })
 }
 
 /// Deterministic interleaving seam for the same-handle destructive-action
@@ -522,6 +546,8 @@ pub(crate) mod seams {
 
     thread_local! {
         static BEFORE_MUTATION: RefCell<Option<Box<dyn FnMut(&Path)>>> = RefCell::new(None);
+        static AFTER_RENAME: RefCell<Option<Box<dyn FnMut(&Path)>>> = RefCell::new(None);
+        static PROOF_IDENTITIES: RefCell<Vec<(std::path::PathBuf, hfdrive_windows::cfapi::identity::PlaceholderIdentity)>> = RefCell::new(Vec::new());
     }
 
     /// Runs (and clears) the pre-mutation hook: it observes the verified
@@ -537,6 +563,40 @@ pub(crate) mod seams {
     pub(crate) fn install_before_mutation(hook: Box<dyn FnMut(&Path)>) {
         BEFORE_MUTATION.with(|slot| *slot.borrow_mut() = Some(hook));
     }
+
+    /// Runs after the rename and before the still-open handle supplies its
+    /// post-move state. A writer must fail sharing violation at this boundary.
+    pub(crate) fn after_rename(path: &Path) {
+        if let Some(mut hook) = AFTER_RENAME.with(|slot| slot.borrow_mut().take()) {
+            hook(path);
+        }
+    }
+
+    pub(crate) fn install_after_rename(hook: Box<dyn FnMut(&Path)>) {
+        AFTER_RENAME.with(|slot| *slot.borrow_mut() = Some(hook));
+    }
+
+    pub(crate) fn install_proof_identity(
+        path: &Path,
+        identity: hfdrive_windows::cfapi::identity::PlaceholderIdentity,
+    ) {
+        PROOF_IDENTITIES.with(|slot| {
+            let mut identities = slot.borrow_mut();
+            identities.retain(|(registered, _)| registered != path);
+            identities.push((path.to_path_buf(), identity));
+        });
+    }
+
+    pub(super) fn proof_identity(
+        path: &Path,
+    ) -> Option<hfdrive_windows::cfapi::identity::PlaceholderIdentity> {
+        PROOF_IDENTITIES.with(|slot| {
+            slot.borrow()
+                .iter()
+                .find(|(registered, _)| registered == path)
+                .map(|(_, identity)| *identity)
+        })
+    }
 }
 
 #[cfg(not(test))]
@@ -545,6 +605,16 @@ mod seams {
 
     #[inline]
     pub(super) fn before_mutation(_path: &Path) {}
+
+    #[inline]
+    pub(super) fn after_rename(_path: &Path) {}
+
+    #[inline]
+    pub(super) fn proof_identity(
+        _path: &Path,
+    ) -> Option<hfdrive_windows::cfapi::identity::PlaceholderIdentity> {
+        None
+    }
 }
 
 /// Closes a rename whose source is proven absent. Only the exact journaled
@@ -562,7 +632,9 @@ fn moved_object_outcome(
     let to_abs = root.join(to);
     if let Probe::Present(live) = probe(&to_abs) {
         return if relocated_object(&live, expected, generation) {
-            Ok(RenameOutcome::AlreadyMoved { echo_path: to.to_path_buf() })
+            Ok(RenameOutcome::AlreadyMoved {
+                echo_path: to.to_path_buf(),
+            })
         } else {
             Err(RENAME_UNPROVEN)
         };
@@ -655,7 +727,9 @@ pub fn delete_local(
         return Err(DELETE_UNPROVEN);
     }
     match hfdrive_windows::filesystem::volume::mark_deleted(&handle) {
-        Ok(()) => Ok(ApplyOutcome::Applied { echo_path: relative.to_path_buf() }),
+        Ok(()) => Ok(ApplyOutcome::Applied {
+            echo_path: relative.to_path_buf(),
+        }),
         // Not-Found during removal is proven absence of the target object.
         Err(FsError::NotFound { .. }) => Ok(ApplyOutcome::AlreadySatisfied),
         Err(_) => Ok(ApplyOutcome::Retry("local removal is in use or denied")),
@@ -682,23 +756,26 @@ pub fn preserve_dirty(
     std::fs::create_dir_all(recovery_dir).map_err(|_| "recovery area unavailable")?;
     let label = action_id.to_string();
     let display = source.to_string_lossy().into_owned();
-    let preserved = crate::sync::recovery::preserve_item_bytes(source, recovery_dir, &label, &display)
-        .map_err(|error| match error {
-            crate::sync::recovery::RecoveryError::AreaUnavailable => "recovery area unavailable",
-            crate::sync::recovery::RecoveryError::SourceGone => "the source file is gone",
-            crate::sync::recovery::RecoveryError::SourceChanged => {
-                "the source changed while being preserved"
-            }
-            crate::sync::recovery::RecoveryError::Unreadable => {
-                "the source could not be read for preservation"
-            }
-            crate::sync::recovery::RecoveryError::WriteFailed => {
-                "preserving dirty bytes failed"
-            }
-            crate::sync::recovery::RecoveryError::DigestMismatch => {
-                "the recovery copy does not match the source bytes"
-            }
-        })?;
+    let preserved =
+        crate::sync::recovery::preserve_item_bytes(source, recovery_dir, &label, &display)
+            .map_err(|error| match error {
+                crate::sync::recovery::RecoveryError::AreaUnavailable => {
+                    "recovery area unavailable"
+                }
+                crate::sync::recovery::RecoveryError::SourceGone => "the source file is gone",
+                crate::sync::recovery::RecoveryError::SourceChanged => {
+                    "the source changed while being preserved"
+                }
+                crate::sync::recovery::RecoveryError::Unreadable => {
+                    "the source could not be read for preservation"
+                }
+                crate::sync::recovery::RecoveryError::WriteFailed => {
+                    "preserving dirty bytes failed"
+                }
+                crate::sync::recovery::RecoveryError::DigestMismatch => {
+                    "the recovery copy does not match the source bytes"
+                }
+            })?;
     // A skip (empty file, directory, verifiably gone source) has nothing to
     // preserve: `Ok(None)` is not a preservation proof, and the destructive
     // caller may proceed knowing there was nothing to lose.
@@ -713,7 +790,9 @@ pub fn set_pin(path: &Path, request: PinRequest) -> Result<PinOutcome, &'static 
 /// Frees local space only with complete evidence: committed, clean, unpinned,
 /// conflict-free content with no staged snapshot dependency.
 pub fn free_space(path: &Path, evidence: &FreeSpaceEvidence) -> Result<GuardOutcome, &'static str> {
-    evidence.verify().map_err(|_| "free-space evidence incomplete")?;
+    evidence
+        .verify()
+        .map_err(|_| "free-space evidence incomplete")?;
     hfdrive_windows::cfapi::ops::dehydrate(path, evidence).map_err(|_| "dehydration failed")
 }
 
@@ -767,23 +846,57 @@ pub async fn complete_action(
     let observed_usn = if action.expected_generation == Some(0)
         && action.kind != hfdrive_state::LocalActionKind::DeletePlaceholder
     {
-        let path = action.target_path.as_ref().or(action.source_path.as_ref())
+        let path = action
+            .target_path
+            .as_ref()
+            .or(action.source_path.as_ref())
             .ok_or_else(|| hfdrive_state::StateError::InvalidState {
-                entity: "local_action", id: action.action_id.to_string(),
+                entity: "local_action",
+                id: action.action_id.to_string(),
                 detail: "materialized action has no target path".to_owned(),
             })?;
         let live = hfdrive_windows::filesystem::volume::query_file_state(&root.join(path))
-            .map_err(|_| hfdrive_state::StateError::Io(std::io::Error::other(
-                "materialized action target could not be inspected",
-            )))?;
+            .map_err(|_| {
+                hfdrive_state::StateError::Io(std::io::Error::other(
+                    "materialized action target could not be inspected",
+                ))
+            })?;
         live.usn.and_then(|usn| u64::try_from(usn).ok())
     } else {
         None
     };
-    state.complete_local_action(
-        action.connection_id, action.action_id, completion, observed_usn,
-    ).await?;
+    state
+        .complete_local_action(
+            action.connection_id,
+            action.action_id,
+            completion,
+            observed_usn,
+        )
+        .await?;
     echo.note_applied(action, root);
+    Ok(())
+}
+
+/// Retires the journal row of a refused action whose replacement local work
+/// has completed. The refused action itself never applied, so retirement
+/// records no materialization evidence and registers no watcher echo: the
+/// replacement's own completion owns its fallout. The row stays `Requeued` as
+/// retained recovery history, outside echo matching and blocking no later
+/// work; the write clears the failure recorded when the action was refused.
+/// Sampling the live file here would claim a user edit made between the
+/// replacement's completion and this retirement as provider evidence and
+/// discard it.
+pub async fn retire_replaced_action(
+    state: &AccountStore,
+    action: &hfdrive_state::LocalAction,
+) -> Result<(), hfdrive_state::StateError> {
+    state
+        .set_local_action_state(
+            action.connection_id,
+            action.action_id,
+            LocalActionState::Requeued,
+        )
+        .await?;
     Ok(())
 }
 
@@ -847,13 +960,40 @@ pub fn target_proof(
     identity: Option<&PlaceholderIdentity>,
     require_placeholder: bool,
 ) -> TargetProof {
+    target_proof_with_previous(
+        path,
+        expected,
+        generation,
+        workspace,
+        identity,
+        None,
+        require_placeholder,
+    )
+}
+
+/// Proves a rename destination across the two identities its combined update
+/// can install. Between the rename and update the placeholder still carries
+/// `previous_identity` (including the original item of a conflict copy); once
+/// the update lands it carries `identity`. Both phases still require the exact
+/// journaled NTFS object, so accepting the installed identity never weakens
+/// the same-object proof.
+pub fn target_proof_with_previous(
+    path: &Path,
+    expected: Option<&ExpectedLocal>,
+    generation: u64,
+    workspace: Option<WorkspaceId>,
+    identity: Option<&PlaceholderIdentity>,
+    previous_identity: Option<&PlaceholderIdentity>,
+    require_placeholder: bool,
+) -> TargetProof {
     let live = match probe(path) {
         Probe::Present(live) => live,
         Probe::Missing => return TargetProof::Missing,
         Probe::Unreadable => return TargetProof::Unreadable,
     };
-    let placeholder =
-        placeholder_state(live.identity.attributes, live.identity.reparse_tag).is_placeholder();
+    let simulated_identity = seams::proof_identity(path);
+    let placeholder = simulated_identity.is_some()
+        || placeholder_state(live.identity.attributes, live.identity.reparse_tag).is_placeholder();
     if require_placeholder && !placeholder {
         return TargetProof::ForeignObject;
     }
@@ -863,13 +1003,23 @@ pub fn target_proof(
             return TargetProof::ForeignObject;
         }
     }
-    // A placeholder at the target must carry the exact expected HFDR identity.
+    // A placeholder at the target must carry one of the exact HFDR identities
+    // this journaled phase can actually have installed.
     if placeholder {
         let Some((workspace, identity)) = workspace.zip(identity) else {
             return TargetProof::ForeignObject;
         };
-        if occupant_at(path, workspace, identity) != Occupant::Owned {
-            return TargetProof::ForeignObject;
+        let actual = match simulated_identity {
+            Some(actual) => Some(actual),
+            None => hfdrive_windows::cfapi::ops::read_placeholder_identity(path, Some(workspace))
+                .ok()
+                .flatten(),
+        };
+        match actual {
+            Some(actual)
+                if actual == *identity
+                    || previous_identity.is_some_and(|previous| actual == *previous) => {}
+            _ => return TargetProof::ForeignObject,
         }
     } else if expected.is_none() {
         // An ordinary object has no inline identity to compare: an expected
@@ -991,7 +1141,9 @@ pub async fn resolve_conflict_resolution(
     conflict_id: hfdrive_core::ids::ConflictId,
     resolution: ConflictResolution,
 ) -> Result<hfdrive_state::ConflictRecord, hfdrive_state::StateError> {
-    state.resolve_conflict(connection, conflict_id, resolution).await
+    state
+        .resolve_conflict(connection, conflict_id, resolution)
+        .await
 }
 
 /// Builds a placeholder identity record for a file item's current version.
@@ -1121,13 +1273,19 @@ mod tests {
             ItemId::new(),
             VersionId::new(),
         );
-        assert_eq!(mark_published_in_sync(&path, &identity, &evidence, 2, 1).unwrap(), None);
+        assert_eq!(
+            mark_published_in_sync(&path, &identity, &evidence, 2, 1).unwrap(),
+            None
+        );
         assert_eq!(std::fs::read(&path).unwrap(), b"newer local bytes");
         let after = hfdrive_windows::filesystem::volume::query_file_state(&path).unwrap();
-        assert!(!hfdrive_windows::filesystem::volume::placeholder_state(
-            after.identity.attributes,
-            after.identity.reparse_tag,
-        ).is_placeholder());
+        assert!(
+            !hfdrive_windows::filesystem::volume::placeholder_state(
+                after.identity.attributes,
+                after.identity.reparse_tag,
+            )
+            .is_placeholder()
+        );
     }
 
     #[test]
@@ -1174,7 +1332,10 @@ mod tests {
             RecoveryDecision::Requeue
         );
         // A delete with unsynchronized bytes must preserve them first.
-        let dirty = FileState { size: 42, ..live(Some(6)) };
+        let dirty = FileState {
+            size: 42,
+            ..live(Some(6))
+        };
         assert_eq!(
             classify_recovered(
                 LocalActionKind::DeletePlaceholder,
@@ -1211,7 +1372,9 @@ mod tests {
                 consulted.set(consulted.get() + 1);
                 Occupant::Foreign
             }),
-            CreationOutcome::Created { echo_path: echo.to_path_buf() }
+            CreationOutcome::Created {
+                echo_path: echo.to_path_buf()
+            }
         );
         assert_eq!(consulted.get(), 0, "a created entry never probes the path");
 
@@ -1233,18 +1396,20 @@ mod tests {
         );
         assert_eq!(
             classify_creation(echo, &exists, || Occupant::Unverifiable),
-            CreationOutcome::Occupied(
-                "the creation target's occupant cannot be verified"
-            )
+            CreationOutcome::Occupied("the creation target's occupant cannot be verified")
         );
 
         // A per-entry failure is a real failure with its OS code, never
         // "created" and never a silent success — and it never probes either.
         assert_eq!(
-            classify_creation(echo, &PlaceholderRequestOutcome::Failed { code: -123 }, || {
-                consulted.set(consulted.get() + 1);
-                Occupant::Owned
-            }),
+            classify_creation(
+                echo,
+                &PlaceholderRequestOutcome::Failed { code: -123 },
+                || {
+                    consulted.set(consulted.get() + 1);
+                    Occupant::Owned
+                }
+            ),
             CreationOutcome::EntryFailed { code: -123 }
         );
         assert_eq!(consulted.get(), 0, "a failed entry never probes the path");
@@ -1296,7 +1461,10 @@ mod tests {
             TargetProof::ForeignObject,
             "a different generation at the target is a replacement, not the moved object"
         );
-        let other_object = ExpectedLocal { file_id: [9; 16], ..expected.clone() };
+        let other_object = ExpectedLocal {
+            file_id: [9; 16],
+            ..expected.clone()
+        };
         assert_eq!(
             target_proof(&path, Some(&other_object), 4, None, None, false),
             TargetProof::ForeignObject
@@ -1304,10 +1472,7 @@ mod tests {
 
         // A required placeholder that is a plain file is foreign.
         let item = ItemId::new();
-        let identity = PlaceholderIdentity::directory(
-            hfdrive_core::ids::WorkspaceId::new(),
-            item,
-        );
+        let identity = PlaceholderIdentity::directory(hfdrive_core::ids::WorkspaceId::new(), item);
         assert_eq!(
             target_proof(
                 &path,
@@ -1391,14 +1556,31 @@ mod tests {
             usn: live.usn,
         };
         assert_eq!(
-            target_proof(&path, Some(&expected), 4, Some(workspace), Some(&identity), false),
+            target_proof(
+                &path,
+                Some(&expected),
+                4,
+                Some(workspace),
+                Some(&identity),
+                false
+            ),
             TargetProof::JournaledObject,
             "a proven journaled ordinary object is still the action's result"
         );
         // A foreign object at the target stays foreign under the same proof.
-        let other = ExpectedLocal { file_id: [9; 16], ..expected.clone() };
+        let other = ExpectedLocal {
+            file_id: [9; 16],
+            ..expected.clone()
+        };
         assert_eq!(
-            target_proof(&path, Some(&other), 4, Some(workspace), Some(&identity), false),
+            target_proof(
+                &path,
+                Some(&other),
+                4,
+                Some(workspace),
+                Some(&identity),
+                false
+            ),
             TargetProof::ForeignObject
         );
 
@@ -1423,11 +1605,23 @@ mod tests {
         // reconciliation. Only the proven journaled object closes the action.
         for kind in [LocalActionKind::CreatePlaceholder, LocalActionKind::Rename] {
             assert_eq!(
-                classify_recovered(kind, Some(&expected), &missing, 2, TargetProof::ForeignObject),
+                classify_recovered(
+                    kind,
+                    Some(&expected),
+                    &missing,
+                    2,
+                    TargetProof::ForeignObject
+                ),
                 RecoveryDecision::Requeue
             );
             assert_eq!(
-                classify_recovered(kind, Some(&expected), &missing, 2, TargetProof::JournaledObject),
+                classify_recovered(
+                    kind,
+                    Some(&expected),
+                    &missing,
+                    2,
+                    TargetProof::JournaledObject
+                ),
                 RecoveryDecision::Done
             );
         }
@@ -1509,7 +1703,10 @@ mod tests {
         assert_eq!(std::fs::read(root.join(to)).unwrap(), b"destination B");
 
         // A drifted journaled expectation refuses the move entirely.
-        let drifted = ExpectedLocal { usn: live.usn.map(|usn| usn + 1), ..expected.clone() };
+        let drifted = ExpectedLocal {
+            usn: live.usn.map(|usn| usn + 1),
+            ..expected.clone()
+        };
         let free = Path::new("free.txt");
         assert_eq!(
             rename_local(root, from, free, false, &intermediate, Some(&drifted), 2),
@@ -1535,6 +1732,63 @@ mod tests {
     }
 
     #[test]
+    fn post_rename_proof_holds_the_destination_against_writers() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("old.txt"), b"original bytes").unwrap();
+        let live = hfdrive_windows::filesystem::volume::query_file_state(&root.join("old.txt"))
+            .unwrap();
+        let expected = ExpectedLocal {
+            file_id: live.identity.file_id,
+            volume_serial_number: live.identity.volume_serial_number,
+            generation: 2,
+            usn: live.usn,
+        };
+        let called = std::rc::Rc::new(std::cell::Cell::new(false));
+        let in_hook = called.clone();
+        seams::install_after_rename(Box::new(move |destination| {
+            in_hook.set(true);
+            assert!(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(destination)
+                    .is_err(),
+                "the rename handle excludes a write before its post-move proof"
+            );
+        }));
+
+        let outcome = rename_local(
+            root,
+            Path::new("old.txt"),
+            Path::new("new.txt"),
+            false,
+            Path::new("unused-intermediate"),
+            Some(&expected),
+            2,
+        )
+        .unwrap();
+
+        assert!(called.get());
+        let RenameOutcome::Applied { post_rename, .. } = outcome else {
+            panic!("the verified rename must apply");
+        };
+        assert_eq!(post_rename.identity.file_id, live.identity.file_id);
+        assert!(post_rename.usn.is_some());
+        assert_ne!(post_rename.usn, live.usn);
+        assert_eq!(
+            hfdrive_windows::filesystem::volume::query_file_state(&root.join("new.txt"))
+                .unwrap()
+                .identity
+                .file_id,
+            live.identity.file_id
+        );
+        assert_eq!(
+            std::fs::read(root.join("new.txt")).unwrap(),
+            b"original bytes"
+        );
+    }
+
+    #[test]
     fn a_case_only_rename_fixes_the_spelling_through_the_journaled_intermediate() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
@@ -1553,17 +1807,25 @@ mod tests {
         // On case-insensitive NTFS the destination aliases the live source,
         // so this must fix the spelling — not report the move as already done
         // and not refuse it as "occupied by itself".
-        let outcome = rename_local(root, from, to, true, &intermediate, Some(&expected), 2).unwrap();
-        assert_eq!(outcome, RenameOutcome::Applied { echo_path: to.to_path_buf() });
+        let outcome =
+            rename_local(root, from, to, true, &intermediate, Some(&expected), 2).unwrap();
+        assert!(matches!(
+            outcome,
+            RenameOutcome::Applied { echo_path, .. } if echo_path == to
+        ));
         assert_eq!(std::fs::read(root.join(to)).unwrap(), b"spelling bytes");
-        assert!(!root.join(&intermediate).exists(), "the intermediate is consumed");
+        assert!(
+            !root.join(&intermediate).exists(),
+            "the intermediate is consumed"
+        );
 
         // A half-done case-only move waiting at the journaled intermediate is
         // finished rather than left under the intermediate name.
         let from2 = Path::new("second.txt");
         let to2 = Path::new("Second.txt");
         std::fs::write(root.join(&intermediate), b"half-moved bytes").unwrap();
-        let half = hfdrive_windows::filesystem::volume::query_file_state(&root.join(&intermediate)).unwrap();
+        let half = hfdrive_windows::filesystem::volume::query_file_state(&root.join(&intermediate))
+            .unwrap();
         let half_expected = ExpectedLocal {
             file_id: half.identity.file_id,
             volume_serial_number: half.identity.volume_serial_number,
@@ -1580,7 +1842,10 @@ mod tests {
             3,
         )
         .unwrap();
-        assert_eq!(outcome, RenameOutcome::Applied { echo_path: to2.to_path_buf() });
+        assert!(matches!(
+            outcome,
+            RenameOutcome::Applied { echo_path, .. } if echo_path == to2
+        ));
         assert_eq!(std::fs::read(root.join(to2)).unwrap(), b"half-moved bytes");
     }
 
@@ -1594,9 +1859,15 @@ mod tests {
             no_snapshot_dependency: true,
         };
         assert!(full.verify().is_ok());
-        let dirty = FreeSpaceEvidence { clean: false, ..full };
+        let dirty = FreeSpaceEvidence {
+            clean: false,
+            ..full
+        };
         assert!(dirty.verify().is_err());
-        let pending = FreeSpaceEvidence { no_snapshot_dependency: false, ..full };
+        let pending = FreeSpaceEvidence {
+            no_snapshot_dependency: false,
+            ..full
+        };
         assert!(pending.verify().is_err());
     }
 
@@ -1604,9 +1875,7 @@ mod tests {
     async fn free_space_dependency_scopes_to_the_item_and_allows_completed_work() {
         use hfdrive_core::ids::{OperationId, SnapshotId, UploadId};
         use hfdrive_core::storage::{ObjectRef, PayloadKey, XetFileId};
-        use hfdrive_state::{
-            ItemKind, ItemRecord, OutboxEntry, OutboxTransition, SnapshotStatus,
-        };
+        use hfdrive_state::{ItemKind, ItemRecord, OutboxEntry, OutboxTransition, SnapshotStatus};
 
         let fixture = crate::sync::test_support::connection_fixture().await;
         let state = &fixture.account;
@@ -1642,9 +1911,17 @@ mod tests {
             let snapshot_id = SnapshotId::new();
             let path = staging.join(format!("{name}.snap"));
             std::fs::write(&path, b"payload").unwrap();
-            state.begin_snapshot(connection, snapshot_id, path).await.unwrap();
             state
-                .complete_snapshot(connection, snapshot_id, 7, hfdrive_core::storage::Sha256Digest::of(b"payload"))
+                .begin_snapshot(connection, snapshot_id, path)
+                .await
+                .unwrap();
+            state
+                .complete_snapshot(
+                    connection,
+                    snapshot_id,
+                    7,
+                    hfdrive_core::storage::Sha256Digest::of(b"payload"),
+                )
                 .await
                 .unwrap();
             snapshots.push(snapshot_id);
@@ -1655,25 +1932,50 @@ mod tests {
         let intent = |item_id: ItemId| serde_json::json!({"kind": "content", "item_id": item_id.to_string()});
         let own_operation = OperationId::new();
         state
-            .record_outbox(OutboxEntry::observed(connection, own_operation, Some(item), 1, intent(item)))
+            .record_outbox(OutboxEntry::observed(
+                connection,
+                own_operation,
+                Some(item),
+                1,
+                intent(item),
+            ))
             .await
             .unwrap();
         state
-            .transition_outbox(connection, own_operation, OutboxTransition::SnapshotReady { snapshot_id: own_snapshot })
+            .transition_outbox(
+                connection,
+                own_operation,
+                OutboxTransition::SnapshotReady {
+                    snapshot_id: own_snapshot,
+                },
+            )
             .await
             .unwrap();
         let other_operation = OperationId::new();
         state
-            .record_outbox(OutboxEntry::observed(connection, other_operation, Some(other), 1, intent(other)))
+            .record_outbox(OutboxEntry::observed(
+                connection,
+                other_operation,
+                Some(other),
+                1,
+                intent(other),
+            ))
             .await
             .unwrap();
         state
-            .transition_outbox(connection, other_operation, OutboxTransition::SnapshotReady { snapshot_id: other_snapshot })
+            .transition_outbox(
+                connection,
+                other_operation,
+                OutboxTransition::SnapshotReady {
+                    snapshot_id: other_snapshot,
+                },
+            )
             .await
             .unwrap();
 
         // The item's own unfinished staged capture blocks freeing it.
-        let evidence = free_space_evidence(state, connection, item, Some(version), false, false).await;
+        let evidence =
+            free_space_evidence(state, connection, item, Some(version), false, false).await;
         assert!(
             !evidence.no_snapshot_dependency,
             "the item's own staged capture with unfinished work must block"
@@ -1681,11 +1983,18 @@ mod tests {
         // The unrelated retained capture never shows up as this item's
         // dependency, and an unreferenced capture blocks nobody.
         assert_eq!(
-            state.snapshot_dependencies(connection, item).await.unwrap().len(),
+            state
+                .snapshot_dependencies(connection, item)
+                .await
+                .unwrap()
+                .len(),
             1,
             "only this item's own staged capture counts"
         );
-        let other_dependencies = state.snapshot_dependencies(connection, other).await.unwrap();
+        let other_dependencies = state
+            .snapshot_dependencies(connection, other)
+            .await
+            .unwrap();
         assert_eq!(other_dependencies.len(), 1);
         assert_eq!(other_dependencies[0].snapshot_id, other_snapshot);
         for id in [item, other] {
@@ -1702,7 +2011,8 @@ mod tests {
 
         // Freeing the *other* item (not requested here) is unaffected by this
         // item's work: its only dependency is its own, still unfinished.
-        let other_evidence = free_space_evidence(state, connection, other, Some(version), false, false).await;
+        let other_evidence =
+            free_space_evidence(state, connection, other, Some(version), false, false).await;
         assert!(!other_evidence.no_snapshot_dependency);
 
         // Once the item's work completes, only *its* dependency is gone: the
@@ -1735,28 +2045,48 @@ mod tests {
             )
             .await
             .unwrap();
-        state.transition_outbox(connection, own_operation, OutboxTransition::Published).await.unwrap();
         state
-            .transition_outbox(connection, own_operation, OutboxTransition::LocalApplyPending)
+            .transition_outbox(connection, own_operation, OutboxTransition::Published)
             .await
             .unwrap();
-        let outcome = state.complete_outbox(connection, own_operation).await.unwrap();
+        state
+            .transition_outbox(
+                connection,
+                own_operation,
+                OutboxTransition::LocalApplyPending,
+            )
+            .await
+            .unwrap();
+        let outcome = state
+            .complete_outbox(connection, own_operation)
+            .await
+            .unwrap();
         assert!(
-            matches!(outcome, hfdrive_state::CompletionOutcome::Completed { generation: 1 }),
+            matches!(
+                outcome,
+                hfdrive_state::CompletionOutcome::Completed { generation: 1 }
+            ),
             "found {outcome:?}"
         );
         assert_eq!(
-            state.snapshot(connection, own_snapshot).await.unwrap().unwrap().status,
+            state
+                .snapshot(connection, own_snapshot)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             SnapshotStatus::Consumed,
             "the finished consumer's capture retires"
         );
 
-        let evidence = free_space_evidence(state, connection, item, Some(version), false, false).await;
+        let evidence =
+            free_space_evidence(state, connection, item, Some(version), false, false).await;
         assert!(
             evidence.verify().is_ok(),
             "a completed item frees local space: {evidence:?}"
         );
-        let other_evidence = free_space_evidence(state, connection, other, Some(version), false, false).await;
+        let other_evidence =
+            free_space_evidence(state, connection, other, Some(version), false, false).await;
         assert!(
             !other_evidence.no_snapshot_dependency,
             "the unrelated item's own unfinished work still blocks only it"
@@ -1891,8 +2221,12 @@ mod tests {
         };
         let intermediate = rename_intermediate(&to.to_path_buf(), ActionId::new());
 
-        let outcome = rename_local(root, from, to, false, &intermediate, Some(&expected), 2).unwrap();
-        assert_eq!(outcome, RenameOutcome::Applied { echo_path: to.to_path_buf() });
+        let outcome =
+            rename_local(root, from, to, false, &intermediate, Some(&expected), 2).unwrap();
+        assert!(matches!(
+            outcome,
+            RenameOutcome::Applied { echo_path, .. } if echo_path == to
+        ));
         assert!(!source.exists());
         assert_eq!(std::fs::read(root.join(to)).unwrap(), b"journaled A");
     }
@@ -1915,7 +2249,12 @@ mod tests {
         };
 
         let outcome = delete_local(root, relative, Some(&expected), 3, None).unwrap();
-        assert_eq!(outcome, ApplyOutcome::Applied { echo_path: relative.to_path_buf() });
+        assert_eq!(
+            outcome,
+            ApplyOutcome::Applied {
+                echo_path: relative.to_path_buf()
+            }
+        );
         assert!(!path.exists());
     }
 }

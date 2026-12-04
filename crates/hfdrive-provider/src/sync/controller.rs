@@ -24,11 +24,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
-use hfdrive_core::ids::{ConnectionId, DeviceId, ItemId, OperationId, UploadId, VersionId, WorkspaceId};
-use hfdrive_core::reconcile::ReconcileMode;
-use hfdrive_state::{
-    AccountStore, LocalActionState, ObservationFlags, OutboxEntry, OutboxState,
+use hfdrive_core::ids::{
+    ConnectionId, DeviceId, ItemId, OperationId, UploadId, VersionId, WorkspaceId,
 };
+use hfdrive_core::reconcile::ReconcileMode;
+use hfdrive_state::{AccountStore, LocalActionState, ObservationFlags, OutboxEntry, OutboxState};
 use hfdrive_windows::filesystem::volume::{FileState, query_file_state};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -39,8 +39,8 @@ use crate::sync::observe::{
     classify_observation, resolve_item,
 };
 use crate::sync::outbox::{
-    IntentKind, PendingContent, PhaseStep, SyncIntent, display_timestamp, intent_entry,
-    next_step, parse_intent,
+    IntentKind, PendingContent, PhaseStep, SyncIntent, display_timestamp, intent_entry, next_step,
+    parse_intent,
 };
 use crate::sync::plan::PlanCache;
 use crate::sync::publish::{PublishError, RoundContext, RoundOutcome, run_round, upload_entry};
@@ -113,6 +113,13 @@ pub struct ConnectionHealth {
     pub pending_files: u32,
     pub dirty_files: u32,
     pub conflict_files: u32,
+    /// The remote ordinary inventory walk has not covered the whole tree: a
+    /// listing page was never observed. It stays in the projection until a
+    /// complete ordinary pass succeeds — zero known drift over pages the
+    /// listing never returned never proves a synced tree — and
+    /// [`ConnectionHealth::last_error`] always names it meanwhile, so the
+    /// status layer never projects `UpToDate` from an incomplete inventory.
+    pub ordinary_incomplete: bool,
     pub last_error: Option<String>,
     /// The remote observation worker (SSE/poll) recorded a failure. The
     /// connection's own drive loop and CFAPI runtime are unaffected; remote
@@ -200,10 +207,12 @@ pub struct ConnectionRuntime<R: RemoteOps> {
     /// and deletion inference. Acquired before the echo/pending-removal locks.
     selection: tokio::sync::Mutex<()>,
     #[cfg(test)]
-    scan_deletion_gate: std::sync::Mutex<Option<(
-        tokio::sync::oneshot::Sender<()>,
-        tokio::sync::oneshot::Receiver<()>,
-    )>>,
+    scan_deletion_gate: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     /// Held across each drive round so quiescence can await exactly the
     /// in-flight dispatch instead of guessing at pause timing.
     dispatch: tokio::sync::Mutex<()>,
@@ -218,7 +227,8 @@ pub struct ConnectionRuntime<R: RemoteOps> {
     worker: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     disconnect_failure: tokio::sync::Mutex<Option<DisconnectError>>,
     observer: tokio::sync::Mutex<Option<LocalObserver>>,
-    observation_tx: tokio::sync::Mutex<Option<mpsc::Sender<crate::sync::observe::ObservationBatch>>>,
+    observation_tx:
+        tokio::sync::Mutex<Option<mpsc::Sender<crate::sync::observe::ObservationBatch>>>,
     local_ready: AtomicBool,
     scan_requested: AtomicBool,
     persistence_failed: AtomicBool,
@@ -269,7 +279,10 @@ pub struct UnlinkBlocked {
 
 impl UnlinkBlocked {
     pub fn new(reason: &'static str) -> Self {
-        Self { reason, files: Vec::new() }
+        Self {
+            reason,
+            files: Vec::new(),
+        }
     }
 }
 
@@ -279,10 +292,7 @@ impl UnlinkBlocked {
 /// then a missing pump handle (never attached or already detached), then the
 /// handle's own evidence: a cancelled token or a task that ran to completion
 /// is not an active runtime. Local data is preserved in every state.
-fn pump_liveness(
-    connection_cancel: &CancellationToken,
-    pump: Option<&PumpHandle>,
-) -> RuntimeState {
+fn pump_liveness(connection_cancel: &CancellationToken, pump: Option<&PumpHandle>) -> RuntimeState {
     if connection_cancel.is_cancelled() {
         return RuntimeState::Cancelled;
     }
@@ -353,16 +363,21 @@ impl<R: RemoteOps> crate::sync::cfapi_pump::PumpHost<R> for ConnectionRuntime<R>
         self.config.workspace
     }
 
-    fn observe(&self, observations: Vec<crate::sync::observe::RawObservation>) -> impl Future<Output = Result<(), ()>> + Send {
+    fn observe(
+        &self,
+        observations: Vec<crate::sync::observe::RawObservation>,
+    ) -> impl Future<Output = Result<(), ()>> + Send {
         // The single classification funnel: watcher batches and CFAPI
         // notifications both run through `ingest_observations`, which shares
         // the runtime's echo table and persists generations and intents
         // before any effect.
         async move {
-            let observed = self.ingest_observations(crate::sync::observe::ObservationBatch {
-                observations,
-                rescan_required: false,
-            }).await;
+            let observed = self
+                .ingest_observations(crate::sync::observe::ObservationBatch {
+                    observations,
+                    rescan_required: false,
+                })
+                .await;
             if observed.is_err() {
                 self.persistence_failed.store(true, Ordering::Release);
             }
@@ -392,8 +407,12 @@ impl<R: RemoteOps> crate::sync::cfapi_pump::PumpHost<R> for ConnectionRuntime<R>
                     crate::sync::recovery::RecoveryError::SourceChanged => {
                         "the source changed while being preserved"
                     }
-                    crate::sync::recovery::RecoveryError::Unreadable => "preserving dirty bytes failed",
-                    crate::sync::recovery::RecoveryError::WriteFailed => "preserving dirty bytes failed",
+                    crate::sync::recovery::RecoveryError::Unreadable => {
+                        "preserving dirty bytes failed"
+                    }
+                    crate::sync::recovery::RecoveryError::WriteFailed => {
+                        "preserving dirty bytes failed"
+                    }
                     crate::sync::recovery::RecoveryError::DigestMismatch => {
                         "the recovery copy does not match the source bytes"
                     }
@@ -406,9 +425,7 @@ impl<R: RemoteOps> crate::sync::cfapi_pump::PumpHost<R> for ConnectionRuntime<R>
         let connection = self.config.connection_id;
         let root_item_id = self.config.root_item_id;
         let components = components.to_vec();
-        async move {
-            resolve_item(&state, connection, root_item_id, &components).await
-        }
+        async move { resolve_item(&state, connection, root_item_id, &components).await }
     }
 
     fn children(
@@ -456,7 +473,8 @@ impl<R: RemoteOps> crate::sync::cfapi_pump::PumpHost<R> for ConnectionRuntime<R>
             let current_in_sync = hfdrive_windows::filesystem::volume::placeholder_state(
                 live.identity.attributes,
                 live.identity.reparse_tag,
-            ).is_in_sync();
+            )
+            .is_in_sync();
             dirty_or_stale(&observation, current_in_sync, live.usn)
         }
     }
@@ -541,9 +559,8 @@ fn parse_rfc3339_whole_seconds(value: &str) -> Option<i64> {
     if value.len() != 20 || !hfdrive_core::format::is_canonical_timestamp(value) {
         return None;
     }
-    let digits = |range: std::ops::Range<usize>| -> Option<i64> {
-        value.get(range)?.parse::<i64>().ok()
-    };
+    let digits =
+        |range: std::ops::Range<usize>| -> Option<i64> { value.get(range)?.parse::<i64>().ok() };
     let year = digits(0..4)?;
     let month = digits(5..7)?;
     let day = digits(8..10)?;
@@ -551,7 +568,11 @@ fn parse_rfc3339_whole_seconds(value: &str) -> Option<i64> {
     let minute = digits(14..16)?;
     let second = digits(17..19)?;
     // Days from 1970-01-01, civil calendar (Howard Hinnant's algorithm).
-    let (y, m) = if month <= 2 { (year - 1, month + 12) } else { (year, month) };
+    let (y, m) = if month <= 2 {
+        (year - 1, month + 12)
+    } else {
+        (year, month)
+    };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
     let doy = (153 * (m - 3) + 2) / 5 + day - 1;
@@ -663,21 +684,32 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                 if !wake {
                     continue;
                 }
-                let observing = worker.observer.lock().await.as_ref().is_some_and(LocalObserver::is_running);
-                if observing && (worker.scan_requested.swap(false, Ordering::AcqRel)
-                    || tokio::time::Instant::now() >= next_scan)
+                let observing = worker
+                    .observer
+                    .lock()
+                    .await
+                    .as_ref()
+                    .is_some_and(LocalObserver::is_running);
+                if observing
+                    && (worker.scan_requested.swap(false, Ordering::AcqRel)
+                        || tokio::time::Instant::now() >= next_scan)
                 {
                     worker.scan_local().await;
                     next_scan = tokio::time::Instant::now() + crate::sync::observe::SCAN_INTERVAL;
                 }
-                if !worker.local_ready.load(Ordering::Acquire) { continue; }
+                if !worker.local_ready.load(Ordering::Acquire) {
+                    continue;
+                }
                 if *worker.paused.borrow() {
                     continue;
                 }
                 worker.drive().await;
             }
         });
-        *runtime.worker.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(worker_task);
+        *runtime
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(worker_task);
         runtime
     }
 
@@ -701,7 +733,10 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
     /// immutable version, `FETCH_PLACEHOLDERS` from the durable registry, and
     /// rename/delete notifications are persisted before acknowledgement.
     pub async fn attach(self: &Arc<Self>, connected: crate::sync::registry::ConnectedRoot) {
-        let crate::sync::registry::ConnectedRoot { connection, streams } = connected;
+        let crate::sync::registry::ConnectedRoot {
+            connection,
+            streams,
+        } = connected;
         let token = self.cancel.child_token();
         let host = self.clone();
         let pump_cancel = token.clone();
@@ -712,15 +747,59 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
         self.start_observer().await;
     }
 
+    /// Supplies only the liveness evidence needed by control-plane tests;
+    /// no sync root, observer, or remote operation is installed.
+    #[cfg(test)]
+    pub(crate) async fn attach_pump_for_test(self: &Arc<Self>) {
+        let token = self.cancel.child_token();
+        let cancelled = token.clone();
+        let task = tokio::spawn(async move {
+            cancelled.cancelled().await;
+            crate::sync::cfapi_pump::PumpOutcome {
+                disconnect: Ok(()),
+                worker_panicked: false,
+            }
+        });
+        *self.pump.lock().await = Some(PumpHandle { token, task });
+    }
+
+    /// Freezes the worker-produced health snapshot at the current pause value
+    /// while leaving the pump live. A following resume must read the channel,
+    /// not this deliberately stale snapshot.
+    #[cfg(test)]
+    pub(crate) fn freeze_health_for_test(&self) {
+        if let Some(worker) = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            worker.abort();
+        }
+        let mut health = self.health.borrow().clone();
+        health.paused = *self.paused.borrow();
+        self.health.send_replace(health);
+    }
+
     async fn start_observer(&self) {
-        let Some(sender) = self.observation_tx.lock().await.take() else { return; };
+        let Some(sender) = self.observation_tx.lock().await.take() else {
+            return;
+        };
         match LocalObserver::start(
-            ObserverConfig { root: self.config.root.clone(), coalesce: crate::sync::observe::COALESCE_WINDOW },
+            ObserverConfig {
+                root: self.config.root.clone(),
+                coalesce: crate::sync::observe::COALESCE_WINDOW,
+            },
             self.cancel.child_token(),
             sender,
-        ).await {
-            Ok(observer) => { *self.observer.lock().await = Some(observer); }
-            Err(_) => self.local_failure("Local file observation could not start; local files are preserved"),
+        )
+        .await
+        {
+            Ok(observer) => {
+                *self.observer.lock().await = Some(observer);
+            }
+            Err(_) => self
+                .local_failure("Local file observation could not start; local files are preserved"),
         }
     }
 
@@ -760,7 +839,11 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
         } else {
             Ok(())
         };
-        let worker = self.worker.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         let worker_result = if let Some(task) = worker {
             match task.await {
                 Ok(()) => Ok(()),
@@ -792,22 +875,27 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
         let source = self.config.root.join(relative_path);
         let label = relative_path.to_string_lossy().replace(['\\', '/'], "_");
         let display = relative_path.to_string_lossy().into_owned();
-        crate::sync::recovery::preserve_item_bytes(&source, &self.config.recovery_dir, &label, &display)
-            .map(|_| ())
-            .map_err(|error| match error {
-                crate::sync::recovery::RecoveryError::AreaUnavailable => "recovery area unavailable",
-                crate::sync::recovery::RecoveryError::SourceGone => "the source file is gone",
-                crate::sync::recovery::RecoveryError::SourceChanged => {
-                    "the source changed while being preserved"
-                }
-                crate::sync::recovery::RecoveryError::Unreadable => {
-                    "the source could not be read for preservation"
-                }
-                crate::sync::recovery::RecoveryError::WriteFailed => "exporting dirty bytes failed",
-                crate::sync::recovery::RecoveryError::DigestMismatch => {
-                    "the recovery copy does not match the source bytes"
-                }
-            })
+        crate::sync::recovery::preserve_item_bytes(
+            &source,
+            &self.config.recovery_dir,
+            &label,
+            &display,
+        )
+        .map(|_| ())
+        .map_err(|error| match error {
+            crate::sync::recovery::RecoveryError::AreaUnavailable => "recovery area unavailable",
+            crate::sync::recovery::RecoveryError::SourceGone => "the source file is gone",
+            crate::sync::recovery::RecoveryError::SourceChanged => {
+                "the source changed while being preserved"
+            }
+            crate::sync::recovery::RecoveryError::Unreadable => {
+                "the source could not be read for preservation"
+            }
+            crate::sync::recovery::RecoveryError::WriteFailed => "exporting dirty bytes failed",
+            crate::sync::recovery::RecoveryError::DigestMismatch => {
+                "the recovery copy does not match the source bytes"
+            }
+        })
     }
 
     /// True when the recovery area exists or can be created: without it no
@@ -842,11 +930,16 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             if item.deleted {
                 continue;
             }
-            let Some(path) = registry_path(&self.state, self.config.connection_id, item.item_id).await
+            let Some(path) =
+                registry_path(&self.state, self.config.connection_id, item.item_id).await
             else {
                 return Err(UnlinkBlocked::new("durable state is unavailable"));
             };
-            let dirty = match self.state.observation(self.config.connection_id, item.item_id).await {
+            let dirty = match self
+                .state
+                .observation(self.config.connection_id, item.item_id)
+                .await
+            {
                 Ok(Some(observation)) => observation.dirty,
                 Ok(None) => false,
                 Err(_) => return Err(UnlinkBlocked::new("durable state is unavailable")),
@@ -928,7 +1021,8 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
         // Deepest entries first: children before their directories.
         let mut order: Vec<&crate::sync::engine::UnlinkFile> = plan.abandon.iter().collect();
         order.sort_by(|a, b| {
-            b.path.components()
+            b.path
+                .components()
                 .count()
                 .cmp(&a.path.components().count())
                 .then_with(|| a.path.cmp(&b.path))
@@ -950,7 +1044,9 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                     match crate::sync::engine::abandon_delete_verdict(None, file, plan_current) {
                         crate::sync::engine::AbandonVerdict::AlreadyGone => continue,
                         crate::sync::engine::AbandonVerdict::Proceed => {
-                            return Err(blocked("the entry vanished before deletion; prepare a fresh preview"));
+                            return Err(blocked(
+                                "the entry vanished before deletion; prepare a fresh preview",
+                            ));
                         }
                         crate::sync::engine::AbandonVerdict::Preserve(reason) => {
                             return Err(blocked(reason));
@@ -971,13 +1067,23 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             let partial_state = live.size > 0
                 && live.identity.may_not_be_materialized()
                 && placeholder.is_partially_on_disk();
-            let dirty = match self.state.observation(self.config.connection_id, file.item_id).await {
+            let dirty = match self
+                .state
+                .observation(self.config.connection_id, file.item_id)
+                .await
+            {
                 Ok(Some(observation)) => observation.dirty,
                 Ok(None) => false,
                 Err(_) => return Err(blocked("durable state is unavailable")),
             };
-            if !crate::sync::engine::abandonable(partial_state, dirty, conflicted.contains(&file.item_id)) {
-                return Err(blocked("the entry is no longer clean and zero-residency at execution time; it is preserved untouched"));
+            if !crate::sync::engine::abandonable(
+                partial_state,
+                dirty,
+                conflicted.contains(&file.item_id),
+            ) {
+                return Err(blocked(
+                    "the entry is no longer clean and zero-residency at execution time; it is preserved untouched",
+                ));
             }
             // 3. HFDR ownership and registry agreement — required before any
             //    reversion or abandonment; NTFS identity alone is not enough.
@@ -988,10 +1094,14 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                 Ok(Some(identity))
                     if identity.item == file.item_id && identity.version == file.version_id => {}
                 Ok(Some(_)) | Ok(None) => {
-                    return Err(blocked("the entry is no longer this connection's placeholder; it is preserved untouched"));
+                    return Err(blocked(
+                        "the entry is no longer this connection's placeholder; it is preserved untouched",
+                    ));
                 }
                 Err(_) => {
-                    return Err(blocked("the entry cannot be verified as this connection's placeholder; it is preserved untouched"));
+                    return Err(blocked(
+                        "the entry cannot be verified as this connection's placeholder; it is preserved untouched",
+                    ));
                 }
             }
             // 4. Real range evidence, never recall attributes alone: zero
@@ -999,7 +1109,10 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             //    and partial residency is the same range fact.
             let resident = hfdrive_windows::cfapi::ops::resident_bytes(&absolute, live.size)
                 .map_err(|_| blocked("the entry's residency cannot be inspected"))?;
-            let partial = live.size > 0 && placeholder.is_placeholder() && resident > 0 && resident < live.size;
+            let partial = live.size > 0
+                && placeholder.is_placeholder()
+                && resident > 0
+                && resident < live.size;
             // 5. The pure guarded-deletion rule: identity/size/mtime match,
             //    clean (not partial/dirty/conflicted) and `resident == 0`.
             let facts = crate::sync::engine::AbandonLiveFacts {
@@ -1015,7 +1128,9 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             match crate::sync::engine::abandon_delete_verdict(Some(facts), file, plan_current) {
                 crate::sync::engine::AbandonVerdict::Proceed => {}
                 crate::sync::engine::AbandonVerdict::AlreadyGone => continue,
-                crate::sync::engine::AbandonVerdict::Preserve(reason) => return Err(blocked(reason)),
+                crate::sync::engine::AbandonVerdict::Preserve(reason) => {
+                    return Err(blocked(reason));
+                }
             }
             // 6. Verify and delete the exact same open object. The handle
             // denies write/delete sharing, and every identity/HFDR/residency
@@ -1031,23 +1146,32 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                     file.item_id,
                 ),
             };
-            match hfdrive_windows::cfapi::ops::delete_owned_placeholder(&absolute, &live, &identity) {
+            match hfdrive_windows::cfapi::ops::delete_owned_placeholder(&absolute, &live, &identity)
+            {
                 Ok(hfdrive_windows::cfapi::ops::GuardOutcome::Applied { .. }) => {}
                 Ok(hfdrive_windows::cfapi::ops::GuardOutcome::Mismatch(_)) => {
-                    return Err(blocked("the entry changed before deletion; it is preserved for inspection"));
+                    return Err(blocked(
+                        "the entry changed before deletion; it is preserved for inspection",
+                    ));
                 }
-                Err(_) if matches!(
-                    absolute.symlink_metadata(),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
-                ) => {
+                Err(_)
+                    if matches!(
+                        absolute.symlink_metadata(),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                    ) =>
+                {
                     // The entry vanished before its handle could be opened:
                     // idempotent only while the reviewed plan is current.
                     if !plan_current {
-                        return Err(blocked("the entry vanished and the reviewed plan is no longer current; prepare a fresh preview"));
+                        return Err(blocked(
+                            "the entry vanished and the reviewed plan is no longer current; prepare a fresh preview",
+                        ));
                     }
                 }
                 Err(_) => {
-                    return Err(blocked("the entry could not be removed; it is preserved for inspection"));
+                    return Err(blocked(
+                        "the entry could not be removed; it is preserved for inspection",
+                    ));
                 }
             }
         }
@@ -1083,12 +1207,21 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             }
             VisitFlow::Continue
         };
-        let report = scan_metadata(&self.config.root, &ScanBudget::default(), &cancel, &mut visit)
-            .map_err(|_| UnlinkBlocked::new("the live residue scan could not walk the root"))?;
+        let report = scan_metadata(
+            &self.config.root,
+            &ScanBudget::default(),
+            &cancel,
+            &mut visit,
+        )
+        .map_err(|_| UnlinkBlocked::new("the live residue scan could not walk the root"))?;
         if !report.complete {
             return Err(UnlinkBlocked {
                 reason: "the live residue scan could not prove the root is clean; unregistration is withheld",
-                files: report.denied.iter().map(|path| path.to_string_lossy().into_owned()).collect(),
+                files: report
+                    .denied
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect(),
             });
         }
         if !residue.is_empty() {
@@ -1133,12 +1266,20 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             if item.deleted {
                 continue;
             }
-            let Some(path) = registry_path(&self.state, self.config.connection_id, item.item_id).await
+            let Some(path) =
+                registry_path(&self.state, self.config.connection_id, item.item_id).await
             else {
-                blocked.push(format!("item {} has no resolvable local path", item.item_id));
+                blocked.push(format!(
+                    "item {} has no resolvable local path",
+                    item.item_id
+                ));
                 continue;
             };
-            let dirty = match self.state.observation(self.config.connection_id, item.item_id).await {
+            let dirty = match self
+                .state
+                .observation(self.config.connection_id, item.item_id)
+                .await
+            {
                 Ok(Some(observation)) => observation.dirty,
                 Ok(None) => false,
                 Err(_) => {
@@ -1177,12 +1318,18 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             .await
             .map_err(|_| UnlinkBlocked::new("durable state is unavailable"))?
         {
-            if item.deleted {
+            if item.deleted || item.kind != hfdrive_state::ItemKind::File {
+                // Directory placeholders (including the root) have no file
+                // bytes to hydrate; conversion handles them separately below.
                 continue;
             }
-            let Some(path) = registry_path(&self.state, self.config.connection_id, item.item_id).await
+            let Some(path) =
+                registry_path(&self.state, self.config.connection_id, item.item_id).await
             else {
-                online_only.push(format!("item {} has no resolvable local path", item.item_id));
+                online_only.push(format!(
+                    "item {} has no resolvable local path",
+                    item.item_id
+                ));
                 continue;
             };
             let absolute = self.config.root.join(&path);
@@ -1200,7 +1347,9 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                 let range = hfdrive_core::storage::ByteRange::new(0, live.size, live.size)
                     .map_err(|_| UnlinkBlocked::new("placeholder size exceeds the range bound"))?;
                 let hydrated = hfdrive_windows::cfapi::ops::hydrate_range(&absolute, range)
-                    .and_then(|_| hfdrive_windows::cfapi::ops::resident_bytes(&absolute, live.size));
+                    .and_then(|_| {
+                        hfdrive_windows::cfapi::ops::resident_bytes(&absolute, live.size)
+                    });
                 // Residency is proven from real on-disk ranges, never recall
                 // attributes: every byte must be resident for the entry to
                 // count as hydrated.
@@ -1273,12 +1422,19 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             // The registered root has Windows' own cloud reparse metadata,
             // not an HF Drive child identity. Unregister clears it after the
             // residue scan has proved that all descendants are safe.
-            if item.deleted || item.item_id == self.config.root_item_id || skip.contains(&item.item_id) {
+            if item.deleted
+                || item.item_id == self.config.root_item_id
+                || skip.contains(&item.item_id)
+            {
                 continue;
             }
-            let Some(path) = registry_path(&self.state, self.config.connection_id, item.item_id).await
+            let Some(path) =
+                registry_path(&self.state, self.config.connection_id, item.item_id).await
             else {
-                unverified.push(format!("item {} has no resolvable local path", item.item_id));
+                unverified.push(format!(
+                    "item {} has no resolvable local path",
+                    item.item_id
+                ));
                 continue;
             };
             let absolute = self.config.root.join(&path);
@@ -1332,8 +1488,9 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                     hfdrive_windows::cfapi::ops::GuardMismatch::UsnUnknown,
                 )) => {
                     // Two causes, deliberately distinguished.
-                    let journal_usn =
-                        hfdrive_windows::filesystem::usn::file_usn_of(&absolute).ok().flatten();
+                    let journal_usn = hfdrive_windows::filesystem::usn::file_usn_of(&absolute)
+                        .ok()
+                        .flatten();
                     if live.usn.is_none() && journal_usn.is_none() {
                         // (b) No USN journal on this volume: the strict
                         // guard can never match here. Actionable block, not
@@ -1355,7 +1512,7 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                             Ok(_) => {
                                 blocked.push(path.to_string_lossy().into_owned());
                                 Some(())
-                            },
+                            }
                             Err(_) => {
                                 blocked.push(path.to_string_lossy().into_owned());
                                 Some(())
@@ -1412,7 +1569,7 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             .active_round
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
+            .take();
         if let Some(token) = active {
             token.cancel();
         }
@@ -1422,8 +1579,20 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
     /// the whole round, so at most one round is ever installed here; a `pause`
     /// that already took and cancelled it simply finds the slot empty.
     fn clear_active_round(&self, _cancel: &CancellationToken) {
-        let mut slot = self.active_round.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut slot = self
+            .active_round
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *slot = None;
+    }
+
+    /// Waits for the round already cancelled by [`Self::pause`] without
+    /// changing the pause flag again. A visibility observer uses this split so
+    /// its release permit covers only the synchronous pause, never a database
+    /// wait or an in-flight round; a newer accepted release may resume while
+    /// this wait is still finishing.
+    pub(crate) async fn wait_quiesced(&self) {
+        let _round = self.dispatch.lock().await;
     }
 
     /// Quiesces dispatch in memory: pauses remote scheduling and waits for the
@@ -1432,7 +1601,7 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
     /// is running or can start until `resume`.
     pub async fn quiesce(&self) {
         self.pause();
-        let _round = self.dispatch.lock().await;
+        self.wait_quiesced().await;
     }
 
     /// Resumes remote scheduling; the next drive revalidates capabilities.
@@ -1479,11 +1648,28 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
     /// root. Local data is preserved in every state.
     pub async fn health(&self) -> ConnectionHealth {
         let mut health = self.health.borrow().clone();
+        // The pause channel changes synchronously in pause/resume. The worker's
+        // health snapshot is only refreshed after a drive round and must never
+        // make an immediate resume look paused again.
+        health.paused = *self.paused.borrow();
         health.runtime = self.runtime_state().await;
         if health.runtime.is_active()
-            && self.observer.lock().await.as_ref().is_none_or(|observer| !observer.is_running())
+            && self
+                .observer
+                .lock()
+                .await
+                .as_ref()
+                .is_none_or(|observer| !observer.is_running())
+            && health.last_error.as_deref().is_none_or(|message| {
+                message == "Local filesystem discovery is starting"
+                    || message == "Local file observation is unavailable; reconnect the drive"
+            })
         {
-            health.last_error = Some("Local file observation is unavailable; reconnect the drive".to_owned());
+            // A pump without an observer has a primary work error even before
+            // its first drive round. Never replace a more specific recorded
+            // persistence, capture or publication failure with this generic one.
+            health.last_error =
+                Some("Local file observation is unavailable; reconnect the drive".to_owned());
         }
         health
     }
@@ -1531,8 +1717,12 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
 
     /// Classifies one watcher/CFAPI batch and persists generations and intents
     /// before any effect. Watcher overflow voids deletion evidence.
-    pub async fn ingest_observations(&self, batch: crate::sync::observe::ObservationBatch) -> Result<(), ()> {
-        self.ingest_observations_from(batch, ObservationSource::Notification).await
+    pub async fn ingest_observations(
+        &self,
+        batch: crate::sync::observe::ObservationBatch,
+    ) -> Result<(), ()> {
+        self.ingest_observations_from(batch, ObservationSource::Notification)
+            .await
     }
 
     async fn ingest_observations_from(
@@ -1544,7 +1734,10 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
         let result: Result<(), ()> = async {
             if batch.rescan_required {
                 self.scan_requested.store(true, Ordering::Release);
-                self.state.invalidate_scan(self.config.connection_id).await.map_err(|_| ())?;
+                self.state
+                    .invalidate_scan(self.config.connection_id)
+                    .await
+                    .map_err(|_| ())?;
             }
             let mut echo = self.echo.lock().await;
             for observation in batch.observations {
@@ -1568,41 +1761,73 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                     Classification::Echo { .. }
                     | Classification::Excluded
                     | Classification::Ignored => {}
-                    Classification::Materialized { item_id, observed_usn } => {
-                        self.state.record_materialized(self.config.connection_id, item_id, observed_usn)
-                            .await.map_err(|_| ())?;
+                    Classification::Materialized {
+                        item_id,
+                        observed_usn,
+                    } => {
+                        self.state
+                            .record_materialized(self.config.connection_id, item_id, observed_usn)
+                            .await
+                            .map_err(|_| ())?;
                     }
                     Classification::RescanRequired => {
                         self.scan_requested.store(true, Ordering::Release);
-                        self.state.invalidate_scan(self.config.connection_id).await.map_err(|_| ())?;
+                        self.state
+                            .invalidate_scan(self.config.connection_id)
+                            .await
+                            .map_err(|_| ())?;
                     }
                     Classification::Created {
                         item_id,
                         is_directory,
                         state,
                     } => {
-                        self.persist_change(item_id, &observation.relative_path, Some(is_directory), &state, true)
-                            .await?;
+                        self.persist_change(
+                            item_id,
+                            &observation.relative_path,
+                            Some(is_directory),
+                            &state,
+                            true,
+                        )
+                        .await?;
                     }
                     Classification::ContentChanged { item_id, state } => {
-                        self.persist_change(item_id, &observation.relative_path, None, &state, false)
-                            .await?;
+                        self.persist_change(
+                            item_id,
+                            &observation.relative_path,
+                            None,
+                            &state,
+                            false,
+                        )
+                        .await?;
                     }
                     Classification::Moved { item_id, state } => {
-                        self.persist_move(item_id, &observation.relative_path, &state).await?;
+                        self.persist_move(item_id, &observation.relative_path, &state)
+                            .await?;
                     }
                     Classification::Removed { item_id } => {
-                        self.pending_removals.lock().await.park(item_id, observation.relative_path.clone(), now_ms());
+                        self.pending_removals.lock().await.park(
+                            item_id,
+                            observation.relative_path.clone(),
+                            now_ms(),
+                        );
                         self.scan_requested.store(true, Ordering::Release);
-                        self.state.invalidate_scan(self.config.connection_id).await.map_err(|_| ())?;
+                        self.state
+                            .invalidate_scan(self.config.connection_id)
+                            .await
+                            .map_err(|_| ())?;
                     }
                     Classification::UntrackedRemoval => {
-                        self.state.invalidate_scan(self.config.connection_id).await.map_err(|_| ())?;
+                        self.state
+                            .invalidate_scan(self.config.connection_id)
+                            .await
+                            .map_err(|_| ())?;
                     }
                 }
             }
             Ok(())
-        }.await;
+        }
+        .await;
         if result.is_err() {
             self.persistence_failed.store(true, Ordering::Release);
             self.local_failure("Local changes could not be recorded; local files are preserved");
@@ -1619,7 +1844,9 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
         state: &FileState,
         is_create: bool,
     ) -> Result<(), ()> {
-        let Some(parent) = self.resolve_parent(relative_path).await else { return Err(()); };
+        let Some(parent) = self.resolve_parent(relative_path).await else {
+            return Err(());
+        };
         let name = file_name(relative_path);
         let modified_at = display_timestamp(state.last_write_time_100ns);
         let content = (!is_directory.unwrap_or(false)).then(|| PendingContent {
@@ -1649,29 +1876,56 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                 }),
             }
         };
-        let item = if let SyncIntent::Create { name, .. } = &intent { Some(hfdrive_state::ItemRecord {
-            connection_id: self.config.connection_id,
-            item_id,
-            parent_id: Some(ItemId::from_uuid(parent).expect("resolved parent is a non-nil item")),
-            name: name.clone(),
-            name_key: String::from_utf8(hfdrive_core::names::collision_key(name)).expect("collision keys are UTF-8"),
-            kind: if is_directory == Some(true) { hfdrive_state::ItemKind::Directory } else { hfdrive_state::ItemKind::File },
-            revision: OperationId::new(),
-            content_version_id: None,
-            deleted: false,
-            metadata_json: serde_json::json!({ "size": state.size, "modified_at": display_timestamp(state.last_write_time_100ns) }),
-        }) } else { None };
-        self.persist_intent(intent, item, state.usn.and_then(|usn| u64::try_from(usn).ok())).await
+        let item = if let SyncIntent::Create { name, .. } = &intent {
+            Some(hfdrive_state::ItemRecord {
+                connection_id: self.config.connection_id,
+                item_id,
+                parent_id: Some(
+                    ItemId::from_uuid(parent).expect("resolved parent is a non-nil item"),
+                ),
+                name: name.clone(),
+                name_key: String::from_utf8(hfdrive_core::names::collision_key(name))
+                    .expect("collision keys are UTF-8"),
+                kind: if is_directory == Some(true) {
+                    hfdrive_state::ItemKind::Directory
+                } else {
+                    hfdrive_state::ItemKind::File
+                },
+                revision: OperationId::new(),
+                content_version_id: None,
+                deleted: false,
+                metadata_json: serde_json::json!({ "size": state.size, "modified_at": display_timestamp(state.last_write_time_100ns) }),
+            })
+        } else {
+            None
+        };
+        self.persist_intent(
+            intent,
+            item,
+            state.usn.and_then(|usn| u64::try_from(usn).ok()),
+        )
+        .await
     }
 
     /// Persists a move/rename with its resolved parent.
-    async fn persist_move(&self, item_id: ItemId, relative_path: &std::path::Path, _state: &FileState) -> Result<(), ()> {
-        let Some(parent) = self.resolve_parent(relative_path).await else { return Err(()); };
-        self.persist_intent(SyncIntent::Move {
-            item_id: *item_id.as_uuid(),
-            parent_id: parent,
-            name: file_name(relative_path),
-        }, None, _state.usn.and_then(|usn| u64::try_from(usn).ok()))
+    async fn persist_move(
+        &self,
+        item_id: ItemId,
+        relative_path: &std::path::Path,
+        _state: &FileState,
+    ) -> Result<(), ()> {
+        let Some(parent) = self.resolve_parent(relative_path).await else {
+            return Err(());
+        };
+        self.persist_intent(
+            SyncIntent::Move {
+                item_id: *item_id.as_uuid(),
+                parent_id: parent,
+                name: file_name(relative_path),
+            },
+            None,
+            _state.usn.and_then(|usn| u64::try_from(usn).ok()),
+        )
         .await
     }
 
@@ -1709,13 +1963,28 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
         usn: Option<u64>,
     ) -> Result<(), ()> {
         let result = async {
-            let base = self.state.baseline(self.config.connection_id).await?.applied_commit;
+            let base = self
+                .state
+                .baseline(self.config.connection_id)
+                .await?
+                .applied_commit;
             let entry = intent_entry(
-                self.config.connection_id, OperationId::new(), Some(intent.item_id()),
-                base, None, 0, &intent,
-            ).map_err(|_| hfdrive_state::StateError::Io(std::io::Error::other("invalid local intent")))?;
+                self.config.connection_id,
+                OperationId::new(),
+                Some(intent.item_id()),
+                base,
+                None,
+                0,
+                &intent,
+            )
+            .map_err(|_| {
+                hfdrive_state::StateError::Io(std::io::Error::other("invalid local intent"))
+            })?;
             self.state.record_observed_work(item, entry, usn).await
-        }.await.map(|_| ()).map_err(|_| ());
+        }
+        .await
+        .map(|_| ())
+        .map_err(|_| ());
         if result.is_err() {
             self.persistence_failed.store(true, Ordering::Release);
             self.local_failure("Local changes could not be recorded; local files are preserved");
@@ -1732,20 +2001,34 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
 
     async fn scan_local(&self) {
         let result: Result<(), &'static str> = async {
-            let previous = self.state.scan_state(self.config.connection_id).await
+            let previous = self
+                .state
+                .scan_state(self.config.connection_id)
+                .await
                 .map_err(|_| "Local scan state is unavailable")?
                 .ok_or("Local scan state is missing")?;
-            let known = self.state.list_all_items(self.config.connection_id, false).await
+            let known = self
+                .state
+                .list_all_items(self.config.connection_id, false)
+                .await
                 .map_err(|_| "Local item registry is unavailable")?;
-            self.state.begin_scan(self.config.connection_id, previous.volume_id, previous.journal_id).await
+            self.state
+                .begin_scan(
+                    self.config.connection_id,
+                    previous.volume_id,
+                    previous.journal_id,
+                )
+                .await
                 .map_err(|_| "Local discovery could not be recorded")?;
-            if let Some(observer) = self.observer.lock().await.as_ref() { observer.begin_scan(); }
+            if let Some(observer) = self.observer.lock().await.as_ref() {
+                observer.begin_scan();
+            }
             let root = self.config.root.clone();
             let cancelled = Arc::new(AtomicBool::new(false));
             let scan_cancel = cancelled.clone();
-            let mut scan = tokio::task::spawn_blocking(move ||
+            let mut scan = tokio::task::spawn_blocking(move || {
                 crate::sync::observe::enumerate_metadata(&root, &scan_cancel)
-            );
+            });
             let (entries, report) = tokio::select! {
                 result = &mut scan => result.map_err(|_| "Local discovery task failed")?
                     .map_err(|_| "Local discovery failed; local files are preserved")?,
@@ -1755,22 +2038,43 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                     return Err("Local discovery was cancelled");
                 }
             };
-            let observations = entries.iter().map(|entry| crate::sync::observe::RawObservation {
-                relative_path: entry.relative_path.clone(),
-                action: hfdrive_windows::filesystem::WatchAction::Modified,
-            }).collect();
-            self.ingest_observations_from(crate::sync::observe::ObservationBatch {
-                observations, rescan_required: false,
-            }, ObservationSource::Scan).await.map_err(|()| "Local changes could not be recorded")?;
-            if !report.complete || report.overflow || self.persistence_failed.load(Ordering::Acquire) {
+            let observations = entries
+                .iter()
+                .map(|entry| crate::sync::observe::RawObservation {
+                    relative_path: entry.relative_path.clone(),
+                    action: hfdrive_windows::filesystem::WatchAction::Modified,
+                })
+                .collect();
+            self.ingest_observations_from(
+                crate::sync::observe::ObservationBatch {
+                    observations,
+                    rescan_required: false,
+                },
+                ObservationSource::Scan,
+            )
+            .await
+            .map_err(|()| "Local changes could not be recorded")?;
+            if !report.complete
+                || report.overflow
+                || self.persistence_failed.load(Ordering::Acquire)
+            {
                 return Err("Local discovery is incomplete; no deletions were inferred");
             }
-            let lost = self.observer.lock().await.as_ref()
+            let lost = self
+                .observer
+                .lock()
+                .await
+                .as_ref()
                 .is_none_or(|observer| !observer.is_running() || observer.overflowed());
             if lost || self.cancel.is_cancelled() {
-                return Err("Local observation changed during discovery; no deletions were inferred");
+                return Err(
+                    "Local observation changed during discovery; no deletions were inferred",
+                );
             }
-            let completed = self.state.complete_scan(self.config.connection_id, None).await
+            let completed = self
+                .state
+                .complete_scan(self.config.connection_id, None)
+                .await
                 .map_err(|_| "Local discovery completion could not be recorded")?;
             if !completed.may_infer_deletion() {
                 return Err("Local discovery was invalidated; no deletions were inferred");
@@ -1778,18 +2082,35 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             // Earlier scan ingestion has released its selection guard. Keep
             // this separate guard through every evidence read and intent write.
             let _selection = self.selection.lock().await;
-            let explicit: std::collections::HashSet<_> =
-                self.pending_removals.lock().await.release(true).into_iter().collect();
-            let seen: std::collections::HashSet<_> = entries.iter().map(|entry| entry.relative_path.as_path()).collect();
-            let by_id: std::collections::HashMap<_, _> = known.iter().map(|item| (item.item_id, item)).collect();
+            let explicit: std::collections::HashSet<_> = self
+                .pending_removals
+                .lock()
+                .await
+                .release(true)
+                .into_iter()
+                .collect();
+            let seen: std::collections::HashSet<_> = entries
+                .iter()
+                .map(|entry| entry.relative_path.as_path())
+                .collect();
+            let by_id: std::collections::HashMap<_, _> =
+                known.iter().map(|item| (item.item_id, item)).collect();
             for item in &known {
-                if item.item_id == self.config.root_item_id { continue; }
-                let observation = self.state.observation(self.config.connection_id, item.item_id).await
+                if item.item_id == self.config.root_item_id {
+                    continue;
+                }
+                let observation = self
+                    .state
+                    .observation(self.config.connection_id, item.item_id)
+                    .await
                     .map_err(|_| "Local observation state is unavailable")?;
                 #[cfg(test)]
                 {
-                    let gate = self.scan_deletion_gate.lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+                    let gate = self
+                        .scan_deletion_gate
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take();
                     if let Some((reached, resume)) = gate {
                         let _ = reached.send(());
                         let _ = resume.await;
@@ -1797,47 +2118,93 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                 }
                 // Selection journals generation zero without proving local
                 // presence. Its absence must materialize, never tombstone.
-                if observation.as_ref().is_some_and(|observation| observation.generation == 0)
+                if observation
+                    .as_ref()
+                    .is_some_and(|observation| observation.generation == 0)
                     || (!explicit.contains(&item.item_id) && observation.is_none())
-                { continue; }
+                {
+                    continue;
+                }
                 let mut names = Vec::new();
                 let mut current = item;
                 while let Some(parent) = current.parent_id {
                     names.push(current.name.as_str());
-                    if names.len() > 512 { return Err("Local item ancestry is invalid"); }
-                    current = by_id.get(&parent).copied().ok_or("Local item ancestry is incomplete")?;
+                    if names.len() > 512 {
+                        return Err("Local item ancestry is invalid");
+                    }
+                    current = by_id
+                        .get(&parent)
+                        .copied()
+                        .ok_or("Local item ancestry is incomplete")?;
                 }
                 let path: PathBuf = names.into_iter().rev().collect();
-                if seen.contains(path.as_path()) { continue; }
+                if seen.contains(path.as_path()) {
+                    continue;
+                }
                 match std::fs::symlink_metadata(self.config.root.join(&path)) {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         let echo = self.echo.lock().await;
-                        if matches!(classify_observation(
-                            &self.state, self.config.connection_id, self.config.root_item_id,
-                            &self.config.root, &echo, &path,
-                            hfdrive_windows::filesystem::WatchAction::Removed, now_ms(),
-                        ).await, Classification::Echo { .. } | Classification::Excluded) {
+                        if matches!(
+                            classify_observation(
+                                &self.state,
+                                self.config.connection_id,
+                                self.config.root_item_id,
+                                &self.config.root,
+                                &echo,
+                                &path,
+                                hfdrive_windows::filesystem::WatchAction::Removed,
+                                now_ms(),
+                            )
+                            .await,
+                            Classification::Echo { .. } | Classification::Excluded
+                        ) {
                             continue;
                         }
                         drop(echo);
-                        if self.observer.lock().await.as_ref().is_none_or(LocalObserver::overflowed) {
+                        if self
+                            .observer
+                            .lock()
+                            .await
+                            .as_ref()
+                            .is_none_or(LocalObserver::overflowed)
+                        {
                             return Err("Local observation was lost; deletion inference stopped");
                         }
-                        self.persist_intent(SyncIntent::Delete { item_id: *item.item_id.as_uuid() }, None, None)
-                            .await.map_err(|()| "Local changes could not be recorded")?;
+                        self.persist_intent(
+                            SyncIntent::Delete {
+                                item_id: *item.item_id.as_uuid(),
+                            },
+                            None,
+                            None,
+                        )
+                        .await
+                        .map_err(|()| "Local changes could not be recorded")?;
                     }
-                    Err(_) => return Err("A local item could not be inspected; no deletion was inferred"),
+                    Err(_) => {
+                        return Err(
+                            "A local item could not be inspected; no deletion was inferred",
+                        );
+                    }
                     Ok(_) => {}
                 }
             }
-            if self.persistence_failed.load(Ordering::Acquire) { return Err("Local changes could not be recorded"); }
+            if self.persistence_failed.load(Ordering::Acquire) {
+                return Err("Local changes could not be recorded");
+            }
             Ok(())
-        }.await;
+        }
+        .await;
         match result {
             Ok(()) => {
                 self.local_ready.store(true, Ordering::Release);
                 let mut health = self.health.borrow().clone();
-                health.last_error = None;
+                // A completed local scan proves nothing about the remote: an
+                // incomplete ordinary inventory keeps its work error — and
+                // the projection out of `UpToDate` — until a complete
+                // ordinary pass succeeds.
+                if !health.ordinary_incomplete {
+                    health.last_error = None;
+                }
                 self.health.send_replace(health);
             }
             Err(message) => {
@@ -1862,7 +2229,11 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
         if *self.paused.borrow() {
             return;
         }
-        let work = match self.state.reconciliation_work(self.config.connection_id, now_ms()).await {
+        let work = match self
+            .state
+            .reconciliation_work(self.config.connection_id, now_ms())
+            .await
+        {
             Ok(work) => work,
             Err(error) => {
                 let mut health = self.health.borrow().clone();
@@ -1878,8 +2249,10 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
         let cancel = self.cancel.child_token();
         // The round's token is published before any dispatch so `pause` can
         // cancel the work already running, not just the next round.
-        *self.active_round.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some(cancel.clone());
+        *self
+            .active_round
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cancel.clone());
         let ctx = self.round_context(&cancel);
         if self.writable() {
             self.upload_pass(&ctx).await;
@@ -1891,16 +2264,41 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             return;
         }
         match run_round(&ctx, self.writable()).await {
-            Ok(outcome) => match self.state.ack_head_refresh(
-                self.config.connection_id, work.head_refresh_generation,
-            ).await {
-                Ok(_) => self.publish_health(&outcome),
-                Err(error) => {
-                    let mut health = self.health.borrow().clone();
-                    health.last_error = Some(error.to_string());
-                    self.health.send_replace(health);
+            Ok(outcome) => {
+                // Fallback scheduling: an ordinary inventory walk that did
+                // not cover the whole tree re-requests reconciliation so the
+                // next tick re-walks it. Absence in the partial listing never
+                // deleted anything; the drift stays pending meanwhile.
+                if outcome.ordinary_incomplete
+                    || (!outcome.ordinary_inventory_observed
+                        && self.health.borrow().ordinary_incomplete)
+                {
+                    self.reconcile_requested.store(true, Ordering::Release);
                 }
-            },
+                if outcome.head_observed {
+                    match self
+                        .state
+                        .ack_head_refresh(self.config.connection_id, work.head_refresh_generation)
+                        .await
+                    {
+                        Ok(_) => {
+                            if outcome.ordinary_inventory_observed {
+                                self.publish_health(&outcome);
+                            }
+                        }
+                        Err(error) => {
+                            let mut health = self.health.borrow().clone();
+                            health.last_error = Some(error.to_string());
+                            self.health.send_replace(health);
+                        }
+                    }
+                }
+                // A round that returned before HEAD observation is not a
+                // completed refresh: leave both its invalidation and a
+                // standing incomplete-inventory projection untouched. An
+                // observed absent HEAD acknowledges the invalidation without
+                // pretending that an ordinary inventory walk ran.
+            }
             Err(error) => {
                 let mut health = self.health.borrow().clone();
                 health.last_error = Some(error.to_string());
@@ -1924,10 +2322,52 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
         self.health.send_replace(health);
     }
 
-    fn publish_health(&self, _outcome: &RoundOutcome) {
+    /// The standing projection message of an incomplete ordinary inventory:
+    /// the walk never covered the whole tree, so the pages the listing never
+    /// returned may hold unknown changes and the walk is retried.
+    const ORDINARY_INVENTORY_INCOMPLETE: &str = "the ordinary inventory walk is incomplete: \
+        pages the listing never returned may hold unknown changes and the walk retries";
+
+    fn publish_health(&self, outcome: &RoundOutcome) {
         let mut health = self.health.borrow().clone();
-        health.last_error = None;
         health.writable = self.writable();
+        // An inventory walk that did not cover the whole tree stays in the
+        // projection until a complete pass succeeds: a first page holding
+        // only control objects steps no candidate and increments no drift,
+        // yet the pages it never returned are unknown. Zero known drift over
+        // partial pages is never a synced tree.
+        health.ordinary_incomplete = outcome.ordinary_incomplete;
+        if outcome.ordinary_drift > 0
+            || !outcome.ordinary_issues.is_empty()
+            || health.ordinary_incomplete
+        {
+            // Ordinary drift, exact-path issues and an incomplete inventory
+            // never project up to date and schedule the next retry until they
+            // are settled. The message names the exact paths involved; the
+            // counts stay in the durable pending work.
+            let mut message = String::new();
+            if health.ordinary_incomplete {
+                message.push_str(Self::ORDINARY_INVENTORY_INCOMPLETE);
+            }
+            if outcome.ordinary_drift > 0 || !outcome.ordinary_issues.is_empty() {
+                if !message.is_empty() {
+                    message.push_str("; ");
+                }
+                message.push_str(&format!(
+                    "ordinary synchronization has {} unresolved change(s) and {} exact-path issue(s) pending",
+                    outcome.ordinary_drift,
+                    outcome.ordinary_issues.len()
+                ));
+            }
+            for issue in outcome.ordinary_issues.iter().take(3) {
+                message.push_str("; ");
+                message.push_str(issue);
+            }
+            health.last_error = Some(message);
+            self.reconcile_requested.store(true, Ordering::Release);
+        } else {
+            health.last_error = None;
+        }
         self.health.send_replace(health);
     }
 
@@ -1944,18 +2384,32 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
     /// authoritative per dispatch, so a pause landing during the pass stops
     /// the next queued upload from starting (work already dispatched drains).
     async fn upload_pass(&self, ctx: &RoundContext<'_, R>) {
-        let Ok(entries) = self
+        let Ok(mut entries) = self
             .state
             .list_active_outbox(self.config.connection_id, u32::MAX)
             .await
         else {
             return;
         };
+        if crate::sync::publish::recover_ready_captures(ctx, &mut entries)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let superseded = crate::sync::plan::superseded_uncaptured(&entries);
         let eligible = entries
             .into_iter()
             .filter(|entry| {
-                matches!(entry.state, OutboxState::Observed | OutboxState::SnapshotReady)
-                    && matches!(next_step(entry, now_ms()), PhaseStep::Capture | PhaseStep::Upload)
+                !superseded.contains(&entry.operation_id)
+                    && matches!(
+                        entry.state,
+                        OutboxState::Observed | OutboxState::SnapshotReady
+                    )
+                    && matches!(
+                        next_step(entry, now_ms()),
+                        PhaseStep::Capture | PhaseStep::Upload
+                    )
             })
             .collect::<Vec<_>>();
         let mut in_flight = FuturesUnordered::new();
@@ -1968,11 +2422,15 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                 // The window overlaps work; the provider-wide permit is the
                 // actual upload bound shared with other drives and imports.
                 in_flight.push(async move {
-                    let _upload = match ctx.scheduler.acquire_upload(
-                        crate::scheduler::WorkClass::LocalEdit,
-                        *ctx.connection.as_uuid(),
-                        ctx.cancel,
-                    ).await {
+                    let _upload = match ctx
+                        .scheduler
+                        .acquire_upload(
+                            crate::scheduler::WorkClass::LocalEdit,
+                            *ctx.connection.as_uuid(),
+                            ctx.cancel,
+                        )
+                        .await
+                    {
                         Ok(permit) => permit,
                         Err(crate::scheduler::ScheduleError::Cancelled) => return,
                         Err(error) => {
@@ -1980,7 +2438,8 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                                 entry.operation_id,
                                 crate::sync::work_errors::schedule_code(&error),
                                 "upload admission refused; durable work remains queued",
-                            ).await;
+                            )
+                            .await;
                             return;
                         }
                     };
@@ -2011,7 +2470,11 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
     /// Any query failure fails closed.
     async fn apply_pass(&self, ctx: &RoundContext<'_, R>) {
         let _ = crate::sync::publish::execute_pending_actions(ctx).await;
-        let Ok(actions) = self.state.list_local_actions(self.config.connection_id, None).await else {
+        let Ok(actions) = self
+            .state
+            .list_local_actions(self.config.connection_id, None)
+            .await
+        else {
             return;
         };
         let mut blocking_items = std::collections::BTreeSet::new();
@@ -2026,9 +2489,19 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                     let Ok(operation) = OperationId::from_uuid(*action.action_id.as_uuid()) else {
                         return;
                     };
-                    match self.state.outbox_entry(self.config.connection_id, operation).await {
-                        Ok(Some(entry)) if entry.item_id == Some(item) && entry.state == OutboxState::Complete => {}
-                        Ok(_) => { replacements.insert(operation, item); }
+                    match self
+                        .state
+                        .outbox_entry(self.config.connection_id, operation)
+                        .await
+                    {
+                        Ok(Some(entry)) if entry.state == OutboxState::Complete => {}
+                        Ok(_) => {
+                            // The action UUID is the replacement operation ID.
+                            // A refused create can preserve its occupant under
+                            // a fresh item ID, so completion must not require
+                            // the replacement entry to name the original item.
+                            replacements.insert(operation, item);
+                        }
                         Err(_) => return,
                     }
                 }
@@ -2037,17 +2510,42 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
         }
         let Ok(entries) = self
             .state
-            .list_outbox(self.config.connection_id, Some(OutboxState::LocalApplyPending), 256)
+            .list_outbox(
+                self.config.connection_id,
+                Some(OutboxState::LocalApplyPending),
+                256,
+            )
             .await
         else {
             return;
         };
+        let Ok(baseline) = self.state.baseline(self.config.connection_id).await else {
+            return;
+        };
+        let mut ancestry_verdicts = crate::sync::publish::AncestryVerdicts::new();
         for entry in entries {
+            // A successful candidate settlement is only a recovery cursor.
+            // The row may close after the applied base proves that candidate;
+            // otherwise a failed follow-up HEAD would discard the observed
+            // location/content needed to reconstruct deferred peer actions.
+            if crate::sync::publish::candidate_recovery_pending(
+                ctx,
+                &baseline,
+                &entry,
+                &mut ancestry_verdicts,
+            )
+            .await
+            .unwrap_or(true)
+            {
+                continue;
+            }
             let blocking = match entry.item_id {
-                Some(item_id) => blocking_items.contains(&item_id)
-                    || replacements.iter().any(|(operation, item)| {
-                        *item == item_id && *operation != entry.operation_id
-                    }),
+                Some(item_id) => {
+                    blocking_items.contains(&item_id)
+                        || replacements.iter().any(|(operation, item)| {
+                            *item == item_id && *operation != entry.operation_id
+                        })
+                }
                 None => false,
             };
             if blocking {
@@ -2066,7 +2564,9 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                     // intent; superseded uploads never clear it.
                     self.schedule_followup(&entry).await;
                 }
-                Ok(_) => { replacements.remove(&entry.operation_id); }
+                Ok(_) => {
+                    replacements.remove(&entry.operation_id);
+                }
                 Err(error) => {
                     // A real local-apply/close failure is recorded after the
                     // attempt (state advances above cleared stale errors), so
@@ -2090,23 +2590,32 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
     /// Schedules the follow-up intent for a generation that arrived while the
     /// entry's upload was in flight.
     async fn schedule_followup(&self, entry: &OutboxEntry) {
-        let Some(item_id) = entry.item_id else { return; };
+        let Some(item_id) = entry.item_id else {
+            return;
+        };
         let Ok(Some(item)) = self.state.item(self.config.connection_id, item_id).await else {
             return;
         };
         let path = registry_path(&self.state, self.config.connection_id, item_id)
             .await
             .unwrap_or_else(|| PathBuf::from(&item.name));
-        let Ok(state) = query_file_state(&self.config.root.join(&path)) else { return; };
-        let _ = self.persist_intent(SyncIntent::Content {
-            item_id: *item_id.as_uuid(),
-            content: PendingContent {
-                upload_id: UploadId::new().as_uuid().clone(),
-                version_id: VersionId::new().as_uuid().clone(),
-                modified_at: display_timestamp(state.last_write_time_100ns),
-            },
-        }, None, state.usn.and_then(|usn| u64::try_from(usn).ok()))
-        .await;
+        let Ok(state) = query_file_state(&self.config.root.join(&path)) else {
+            return;
+        };
+        let _ = self
+            .persist_intent(
+                SyncIntent::Content {
+                    item_id: *item_id.as_uuid(),
+                    content: PendingContent {
+                        upload_id: UploadId::new().as_uuid().clone(),
+                        version_id: VersionId::new().as_uuid().clone(),
+                        modified_at: display_timestamp(state.last_write_time_100ns),
+                    },
+                },
+                None,
+                state.usn.and_then(|usn| u64::try_from(usn).ok()),
+            )
+            .await;
     }
 
     // -----------------------------------------------------------------------
@@ -2189,7 +2698,8 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
     /// any flag changes; neither exclusion nor inclusion publishes deletions.
     pub async fn set_excluded(&self, item_id: ItemId, excluded: bool) -> Result<(), PublishError> {
         let _selection = self.selection.lock().await;
-        if !self.state
+        if !self
+            .state
             .set_subtree_excluded(self.config.connection_id, item_id, excluded)
             .await?
         {
@@ -2232,17 +2742,17 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
     /// filesystem at startup (recovery boundary) and returns how many were
     /// requeued as fresh local work.
     pub async fn recover_actions(&self) -> Result<usize, PublishError> {
-        let actions = self
+        let mut actions: std::collections::VecDeque<_> = self
             .state
             .pending_local_actions(self.config.connection_id)
-            .await?;
+            .await?
+            .into_iter()
+            .collect();
+        crate::sync::plan::order_replay_dependencies(&mut actions);
         let mut requeued = 0;
         for action in actions {
-            let live = match action
-                .source_path
-                .as_ref()
-                .or(action.target_path.as_ref())
-            {
+            let mut probed_path = action.source_path.as_ref().or(action.target_path.as_ref());
+            let live = match probed_path {
                 Some(path) => recovery_live_state(query_file_state(&self.config.root.join(path)))?,
                 None => crate::sync::apply::Probe::Missing,
             };
@@ -2251,17 +2761,30 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             // proven source absence; classify_recovered still checks every
             // identity/generation/USN guard before permitting a retry.
             let live = if live == crate::sync::apply::Probe::Missing
-                && action.kind == hfdrive_state::LocalActionKind::UpdatePlaceholder
-            {
-                match action.target_path.as_ref().filter(|target| Some(*target) != action.source_path.as_ref()) {
-                    Some(target) => recovery_live_state(query_file_state(&self.config.root.join(target)))?,
+                && matches!(
+                    action.kind,
+                    hfdrive_state::LocalActionKind::UpdatePlaceholder
+                        | hfdrive_state::LocalActionKind::DeletePlaceholder
+                ) {
+                match action
+                    .target_path
+                    .as_ref()
+                    .filter(|target| Some(*target) != action.source_path.as_ref())
+                {
+                    Some(target) => {
+                        probed_path = Some(target);
+                        recovery_live_state(query_file_state(&self.config.root.join(target)))?
+                    }
                     None => live,
                 }
             } else {
                 live
             };
             let expected = match (
-                action.expected_file_id.as_deref().and_then(parse_hex_file_id),
+                action
+                    .expected_file_id
+                    .as_deref()
+                    .and_then(parse_hex_file_id),
                 action.expected_generation,
             ) {
                 (Some(file_id), Some(generation)) => Some(crate::sync::apply::ExpectedLocal {
@@ -2274,33 +2797,86 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                         | crate::sync::apply::Probe::Unreadable => 0,
                     },
                     generation,
-                    usn: action.expected_usn.and_then(|value| i64::try_from(value).ok()),
+                    usn: action
+                        .expected_usn
+                        .and_then(|value| i64::try_from(value).ok()),
                 }),
                 _ => None,
             };
             let generation = match action.item_id {
-                Some(item_id) => self.state.observation(self.config.connection_id, item_id).await?
+                Some(item_id) => self
+                    .state
+                    .observation(self.config.connection_id, item_id)
+                    .await?
                     .map(|observation| observation.generation),
                 None => None,
-            }.or(action.expected_generation).unwrap_or(0);
-            let identity = action.item_id.map(|item_id| crate::sync::apply::journaled_identity(
-                self.config.workspace,
-                item_id,
-                action.new_version.or(action.old_version),
-            ));
+            }
+            .or(action.expected_generation)
+            .unwrap_or(0);
+            let identity = action.item_id.map(|item_id| {
+                crate::sync::apply::journaled_identity(
+                    self.config.workspace,
+                    item_id,
+                    action.new_version.or(action.old_version),
+                )
+            });
+            let previous_identity = if action.kind == hfdrive_state::LocalActionKind::Rename {
+                match action.old_version {
+                    Some(version) => self
+                        .state
+                        .item_for_version(self.config.connection_id, version)
+                        .await?
+                        .map(|item| {
+                            crate::sync::apply::journaled_identity(
+                                self.config.workspace,
+                                item.item_id,
+                                Some(version),
+                            )
+                        }),
+                    None => None,
+                }
+            } else {
+                None
+            };
             let target = match (&action.target_path, action.kind) {
-                (Some(path), hfdrive_state::LocalActionKind::CreatePlaceholder
-                    | hfdrive_state::LocalActionKind::Rename) => {
+                (Some(path), hfdrive_state::LocalActionKind::CreatePlaceholder) => {
                     crate::sync::apply::target_proof(
                         &self.config.root.join(path),
                         expected.as_ref(),
                         generation,
                         identity.as_ref().map(|_| self.config.workspace),
                         identity.as_ref(),
-                        action.kind == hfdrive_state::LocalActionKind::CreatePlaceholder,
+                        true,
+                    )
+                }
+                (Some(path), hfdrive_state::LocalActionKind::Rename) => {
+                    crate::sync::apply::target_proof_with_previous(
+                        &self.config.root.join(path),
+                        expected.as_ref(),
+                        generation,
+                        identity.as_ref().map(|_| self.config.workspace),
+                        identity.as_ref(),
+                        previous_identity.as_ref(),
+                        false,
                     )
                 }
                 _ => crate::sync::apply::TargetProof::Missing,
+            };
+            let installed_update = if action.kind == hfdrive_state::LocalActionKind::UpdatePlaceholder
+                && action.new_version.is_some()
+            {
+                action.target_path.as_ref().map(|path| {
+                    crate::sync::apply::target_proof(
+                        &self.config.root.join(path),
+                        expected.as_ref(),
+                        generation,
+                        identity.as_ref().map(|_| self.config.workspace),
+                        identity.as_ref(),
+                        true,
+                    )
+                })
+            } else {
+                None
             };
             // A first hop that reached the journaled intermediate is not a
             // local deletion. Keep it Pending so the guarded executor can
@@ -2308,49 +2884,127 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             let intermediate = if live == crate::sync::apply::Probe::Missing
                 && target == crate::sync::apply::TargetProof::Missing
             {
-                crate::sync::apply::case_rename_intermediate(&action).map(|path|
-                    crate::sync::apply::target_proof(
-                        &self.config.root.join(path), expected.as_ref(), generation,
-                        identity.as_ref().map(|_| self.config.workspace), identity.as_ref(), false,
-                    ))
+                crate::sync::apply::case_rename_intermediate(&action).map(|path| {
+                    crate::sync::apply::target_proof_with_previous(
+                        &self.config.root.join(path),
+                        expected.as_ref(),
+                        generation,
+                        identity.as_ref().map(|_| self.config.workspace),
+                        identity.as_ref(),
+                        previous_identity.as_ref(),
+                        false,
+                    )
+                })
             } else {
                 None
             };
-            let decision = if matches!(intermediate, Some(
-                crate::sync::apply::TargetProof::JournaledObject
-                | crate::sync::apply::TargetProof::Unreadable
-            )) {
+            let combined_rename = action.kind == hfdrive_state::LocalActionKind::Rename
+                && action.new_version.is_some()
+                && action.old_version != action.new_version;
+            let landed_combined_rename = combined_rename
+                && (target == crate::sync::apply::TargetProof::JournaledObject
+                    || matches!(
+                        intermediate,
+                        Some(crate::sync::apply::TargetProof::JournaledObject)
+                    ));
+            let post_move_proven = if landed_combined_rename {
+                let update_id = crate::sync::plan::post_rename_update_id(action.action_id)?;
+                match self
+                    .state
+                    .local_action(self.config.connection_id, update_id)
+                    .await?
+                {
+                    Some(update) => {
+                        update.expected_usn.is_some()
+                            || matches!(
+                                update.state,
+                                LocalActionState::Applied | LocalActionState::Recovered
+                            )
+                    }
+                    None => false,
+                }
+            } else {
+                true
+            };
+            let decision = if installed_update
+                == Some(crate::sync::apply::TargetProof::JournaledObject)
+            {
+                // CfUpdatePlaceholder installed the selected identity before
+                // completion was durable. Its post-update USN cannot match the
+                // journaled pre-update value; identity plus the same NTFS
+                // object and generation is the exact completion receipt.
+                crate::sync::apply::RecoveryDecision::Done
+            } else if landed_combined_rename && !post_move_proven {
+                // A landed rename without its durable post-move USN cannot
+                // distinguish the move from a later destination edit. Retry
+                // only an untouched source; otherwise preserve the actual
+                // destination as fresh local work instead of accepting it.
+                let source_unchanged = match (&live, expected.as_ref()) {
+                    (crate::sync::apply::Probe::Present(state), Some(expected)) => {
+                        crate::sync::apply::verify_expected(expected, state, generation)
+                    }
+                    _ => false,
+                };
+                if source_unchanged {
+                    crate::sync::apply::RecoveryDecision::Retry
+                } else {
+                    crate::sync::apply::RecoveryDecision::Requeue
+                }
+            } else if matches!(
+                intermediate,
+                Some(
+                    crate::sync::apply::TargetProof::JournaledObject
+                        | crate::sync::apply::TargetProof::Unreadable
+                )
+            ) {
                 crate::sync::apply::RecoveryDecision::Retry
             } else {
                 crate::sync::apply::classify_recovered(
-                    action.kind, expected.as_ref(), &live, generation, target,
+                    action.kind,
+                    expected.as_ref(),
+                    &live,
+                    generation,
+                    target,
                 )
             };
             match decision {
                 crate::sync::apply::RecoveryDecision::Done => {
                     let mut echo = self.echo.lock().await;
                     crate::sync::apply::complete_action(
-                        &self.state, &action, &self.config.root, LocalActionState::Recovered, &mut echo,
-                    ).await?;
+                        &self.state,
+                        &action,
+                        &self.config.root,
+                        LocalActionState::Recovered,
+                        &mut echo,
+                    )
+                    .await?;
                 }
                 crate::sync::apply::RecoveryDecision::Retry => {
-                    self.state.set_local_action_state(
-                        self.config.connection_id, action.action_id, LocalActionState::Pending,
-                    ).await?;
+                    self.state
+                        .set_local_action_state(
+                            self.config.connection_id,
+                            action.action_id,
+                            LocalActionState::Pending,
+                        )
+                        .await?;
                 }
                 crate::sync::apply::RecoveryDecision::PreserveFirst => {
-                    let source = action.source_path.as_ref().ok_or(
-                        PublishError::LocalApply("recovery action has no source path to preserve"),
-                    )?;
+                    let source = probed_path.ok_or(PublishError::LocalApply(
+                        "recovery action has no source path to preserve",
+                    ))?;
                     crate::sync::apply::preserve_dirty(
                         &self.config.root.join(source),
                         &self.config.recovery_dir,
                         action.action_id,
                     )
                     .map_err(PublishError::LocalApply)?;
-                    self.state.set_local_action_state(
-                        self.config.connection_id, action.action_id, LocalActionState::Pending,
-                    ).await?;
+                    self.state
+                        .set_local_action_state(
+                            self.config.connection_id,
+                            action.action_id,
+                            LocalActionState::Pending,
+                        )
+                        .await?;
                 }
                 crate::sync::apply::RecoveryDecision::Requeue => {
                     self.state
@@ -2451,24 +3105,42 @@ mod tests {
             while !runtime.local_ready.load(Ordering::Acquire) {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
     async fn selective_sync_inclusion_waits_for_stale_scan_evidence() {
         let fixture = crate::sync::test_support::connection_fixture().await;
         let item = local_item(&fixture, "excluded.txt").await;
-        fixture.account.bump_observation(fixture.connection, item, Some(31)).await.unwrap();
-        fixture.account.set_observation_flags(fixture.connection, item, ObservationFlags {
-            dirty: Some(false), ..Default::default()
-        }).await.unwrap();
+        fixture
+            .account
+            .bump_observation(fixture.connection, item, Some(31))
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_observation_flags(
+                fixture.connection,
+                item,
+                ObservationFlags {
+                    dirty: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         let (runtime, _) = unlink_runtime(&fixture);
         runtime.set_excluded(item, true).await.unwrap();
         let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
         *runtime.scan_deletion_gate.lock().unwrap() = Some((reached_tx, resume_rx));
         runtime.start_observer().await;
-        tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx).await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx)
+            .await
+            .unwrap()
+            .unwrap();
 
         // The completed scan has read the old nonzero generation, but has
         // not yet classified absence. Inclusion cannot reset that evidence
@@ -2480,16 +3152,33 @@ mod tests {
             result = &mut inclusion => panic!("inclusion crossed the scan evidence boundary: {result:?}"),
             _ = std::future::ready(()) => {}
         }
-        let old = fixture.account.observation(fixture.connection, item).await.unwrap().unwrap();
+        let old = fixture
+            .account
+            .observation(fixture.connection, item)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(old.excluded);
         assert_eq!(old.generation, 1);
         resume_tx.send(()).unwrap();
         inclusion.await.unwrap();
         wait_for_selective_scan(&runtime).await;
-        let included = fixture.account.observation(fixture.connection, item).await.unwrap().unwrap();
+        let included = fixture
+            .account
+            .observation(fixture.connection, item)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!included.excluded);
         assert_eq!(included.generation, 0);
-        assert!(fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap().is_empty());
+        assert!(
+            fixture
+                .account
+                .list_outbox(fixture.connection, None, 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         runtime.disconnect().await.unwrap();
         fixture.state.close().await.unwrap();
     }
@@ -2507,27 +3196,61 @@ mod tests {
         runtime.set_excluded(item, false).await.unwrap();
         let usn = u64::try_from(query_file_state(&path).unwrap().usn.unwrap()).unwrap();
         // Rebind provider-observed metadata without treating it as an edit.
-        fixture.account.update_observed_usn(fixture.connection, item, 0, usn).await.unwrap();
-        runtime.ingest_observations(ObservationBatch {
-            observations: vec![RawObservation { relative_path: "retained.txt".into(), action: WatchAction::Modified }],
-            rescan_required: false,
-        }).await.unwrap();
-        let present = fixture.account.observation(fixture.connection, item).await.unwrap().unwrap();
+        fixture
+            .account
+            .update_observed_usn(fixture.connection, item, 0, usn)
+            .await
+            .unwrap();
+        runtime
+            .ingest_observations(ObservationBatch {
+                observations: vec![RawObservation {
+                    relative_path: "retained.txt".into(),
+                    action: WatchAction::Modified,
+                }],
+                rescan_required: false,
+            })
+            .await
+            .unwrap();
+        let present = fixture
+            .account
+            .observation(fixture.connection, item)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(present.generation, 1);
         assert_eq!(present.observed_usn, Some(usn));
         assert!(!present.dirty);
-        assert!(fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap().is_empty());
+        assert!(
+            fixture
+                .account
+                .list_outbox(fixture.connection, None, 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         std::fs::remove_file(&path).unwrap();
-        runtime.ingest_observations(ObservationBatch {
-            observations: vec![RawObservation { relative_path: "retained.txt".into(), action: WatchAction::Removed }],
-            rescan_required: false,
-        }).await.unwrap();
+        runtime
+            .ingest_observations(ObservationBatch {
+                observations: vec![RawObservation {
+                    relative_path: "retained.txt".into(),
+                    action: WatchAction::Removed,
+                }],
+                rescan_required: false,
+            })
+            .await
+            .unwrap();
         runtime.start_observer().await;
         wait_for_selective_scan(&runtime).await;
-        let entries = fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap();
+        let entries = fixture
+            .account
+            .list_outbox(fixture.connection, None, 100)
+            .await
+            .unwrap();
         assert_eq!(entries.len(), 1);
-        assert!(matches!(parse_intent(&entries[0]).unwrap(), SyncIntent::Delete { item_id } if item_id == *item.as_uuid()));
+        assert!(
+            matches!(parse_intent(&entries[0]).unwrap(), SyncIntent::Delete { item_id } if item_id == *item.as_uuid())
+        );
         assert_eq!(entries[0].observed_generation, 2);
         runtime.disconnect().await.unwrap();
         fixture.state.close().await.unwrap();
@@ -2537,35 +3260,91 @@ mod tests {
     async fn selective_sync_materialized_evidence_preserves_newer_dirty_work() {
         let fixture = crate::sync::test_support::connection_fixture().await;
         let item = local_item(&fixture, "materialized.txt").await;
-        fixture.account.set_subtree_excluded(fixture.connection, item, true).await.unwrap();
-        fixture.account.set_subtree_excluded(fixture.connection, item, false).await.unwrap();
-        fixture.account.set_observation_flags(fixture.connection, item, ObservationFlags {
-            dirty: Some(true), pin_requested: Some(true), ..Default::default()
-        }).await.unwrap();
-        assert!(fixture.account.record_materialized(fixture.connection, item, Some(41)).await.unwrap());
-        let present = fixture.account.observation(fixture.connection, item).await.unwrap().unwrap();
+        fixture
+            .account
+            .set_subtree_excluded(fixture.connection, item, true)
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_subtree_excluded(fixture.connection, item, false)
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_observation_flags(
+                fixture.connection,
+                item,
+                ObservationFlags {
+                    dirty: Some(true),
+                    pin_requested: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            fixture
+                .account
+                .record_materialized(fixture.connection, item, Some(41))
+                .await
+                .unwrap()
+        );
+        let present = fixture
+            .account
+            .observation(fixture.connection, item)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(present.generation, 1);
         assert_eq!(present.observed_usn, Some(41));
         assert!(!present.dirty);
         assert!(present.pin_requested);
-        let newer = fixture.account.bump_observation(fixture.connection, item, Some(42)).await.unwrap();
-        assert!(!fixture.account.record_materialized(fixture.connection, item, Some(43)).await.unwrap());
-        assert_eq!(fixture.account.observation(fixture.connection, item).await.unwrap(), Some(newer));
+        let newer = fixture
+            .account
+            .bump_observation(fixture.connection, item, Some(42))
+            .await
+            .unwrap();
+        assert!(
+            !fixture
+                .account
+                .record_materialized(fixture.connection, item, Some(43))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            fixture
+                .account
+                .observation(fixture.connection, item)
+                .await
+                .unwrap(),
+            Some(newer)
+        );
         fixture.state.close().await.unwrap();
     }
 
     #[tokio::test]
-    async fn selective_sync_materialized_action_restores_deletion_evidence_and_retries_record_failure() {
+    async fn selective_sync_materialized_action_restores_deletion_evidence_and_retries_record_failure()
+     {
         use crate::sync::observe::{ObservationBatch, RawObservation};
         use hfdrive_windows::filesystem::WatchAction;
         for fail_record in [false, true] {
             let fixture = crate::sync::test_support::connection_fixture().await;
             let action = journaled_echo_action(&fixture, "before.txt", Some("after.txt")).await;
             let item = action.item_id.unwrap();
-            fixture.account.set_subtree_excluded(fixture.connection, item, true).await.unwrap();
-            fixture.account.set_subtree_excluded(fixture.connection, item, false).await.unwrap();
+            fixture
+                .account
+                .set_subtree_excluded(fixture.connection, item, true)
+                .await
+                .unwrap();
+            fixture
+                .account
+                .set_subtree_excluded(fixture.connection, item, false)
+                .await
+                .unwrap();
             let database = hfdrive_state::StatePaths::new(fixture.directory.path().join("state"))
-                .account(fixture.account.account_key()).database();
+                .account(fixture.account.account_key())
+                .database();
             let raw = rusqlite::Connection::open(database).unwrap();
             if fail_record {
                 raw.execute_batch(
@@ -2575,37 +3354,95 @@ mod tests {
                 ).unwrap();
             }
             let (runtime, cancel) = unlink_runtime(&fixture);
-            let result = crate::sync::publish::execute_pending_actions(&runtime.round_context(&cancel)).await;
+            let result =
+                crate::sync::publish::execute_pending_actions(&runtime.round_context(&cancel))
+                    .await;
             if fail_record {
                 assert!(result.is_err());
-                assert_eq!(fixture.account.local_action(fixture.connection, action.action_id).await.unwrap().unwrap().state, LocalActionState::Pending);
-                assert_eq!(fixture.account.observation(fixture.connection, item).await.unwrap().unwrap().generation, 0);
+                assert_eq!(
+                    fixture
+                        .account
+                        .local_action(fixture.connection, action.action_id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .state,
+                    LocalActionState::Pending
+                );
+                assert_eq!(
+                    fixture
+                        .account
+                        .observation(fixture.connection, item)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .generation,
+                    0
+                );
                 assert!(fixture.root.join("after.txt").exists());
-                raw.execute_batch("DROP TRIGGER fail_materialized;").unwrap();
+                raw.execute_batch("DROP TRIGGER fail_materialized;")
+                    .unwrap();
                 assert_eq!(runtime.recover_actions().await.unwrap(), 0);
-                assert_eq!(fixture.account.local_action(fixture.connection, action.action_id).await.unwrap().unwrap().state, LocalActionState::Recovered);
+                assert_eq!(
+                    fixture
+                        .account
+                        .local_action(fixture.connection, action.action_id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .state,
+                    LocalActionState::Recovered
+                );
             } else {
                 assert_eq!(result.unwrap().applied, 1);
             }
-            let present = fixture.account.observation(fixture.connection, item).await.unwrap().unwrap();
+            let present = fixture
+                .account
+                .observation(fixture.connection, item)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(present.generation, 1);
             assert!(!present.dirty);
-            assert_eq!(present.observed_usn, query_file_state(&fixture.root.join("after.txt")).unwrap().usn.map(|usn| u64::try_from(usn).unwrap()));
-            let mut record = fixture.account.item(fixture.connection, item).await.unwrap().unwrap();
+            assert_eq!(
+                present.observed_usn,
+                query_file_state(&fixture.root.join("after.txt"))
+                    .unwrap()
+                    .usn
+                    .map(|usn| u64::try_from(usn).unwrap())
+            );
+            let mut record = fixture
+                .account
+                .item(fixture.connection, item)
+                .await
+                .unwrap()
+                .unwrap();
             record.name = "after.txt".to_owned();
             record.name_key = record.name.clone();
             fixture.account.upsert_item(record).await.unwrap();
 
             std::fs::remove_file(fixture.root.join("after.txt")).unwrap();
-            runtime.ingest_observations(ObservationBatch {
-                observations: vec![RawObservation { relative_path: "after.txt".into(), action: WatchAction::Removed }],
-                rescan_required: false,
-            }).await.unwrap();
+            runtime
+                .ingest_observations(ObservationBatch {
+                    observations: vec![RawObservation {
+                        relative_path: "after.txt".into(),
+                        action: WatchAction::Removed,
+                    }],
+                    rescan_required: false,
+                })
+                .await
+                .unwrap();
             runtime.start_observer().await;
             wait_for_selective_scan(&runtime).await;
-            let entries = fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap();
+            let entries = fixture
+                .account
+                .list_outbox(fixture.connection, None, 100)
+                .await
+                .unwrap();
             assert_eq!(entries.len(), 1);
-            assert!(matches!(parse_intent(&entries[0]).unwrap(), SyncIntent::Delete { item_id } if item_id == *item.as_uuid()));
+            assert!(
+                matches!(parse_intent(&entries[0]).unwrap(), SyncIntent::Delete { item_id } if item_id == *item.as_uuid())
+            );
             assert_eq!(entries[0].observed_generation, 2);
             drop(raw);
             runtime.disconnect().await.unwrap();
@@ -2619,8 +3456,16 @@ mod tests {
             let mut fixture = crate::sync::test_support::connection_fixture().await;
             let action = journaled_echo_action(&fixture, "before.txt", Some("after.txt")).await;
             let item = action.item_id.unwrap();
-            fixture.account.set_subtree_excluded(fixture.connection, item, true).await.unwrap();
-            fixture.account.set_subtree_excluded(fixture.connection, item, false).await.unwrap();
+            fixture
+                .account
+                .set_subtree_excluded(fixture.connection, item, true)
+                .await
+                .unwrap();
+            fixture
+                .account
+                .set_subtree_excluded(fixture.connection, item, false)
+                .await
+                .unwrap();
             let paths = hfdrive_state::StatePaths::new(fixture.directory.path().join("state"));
             let account_key = fixture.account.account_key();
             let raw = rusqlite::Connection::open(paths.account(account_key).database()).unwrap();
@@ -2628,23 +3473,69 @@ mod tests {
                 "CREATE TRIGGER fail_action_completion BEFORE UPDATE OF state ON local_actions
                  WHEN NEW.state IN ('applied', 'recovered')
                  BEGIN SELECT RAISE(FAIL, 'action completion interrupted'); END;",
-            ).unwrap();
+            )
+            .unwrap();
             let (runtime, cancel) = unlink_runtime(&fixture);
-            assert!(crate::sync::publish::execute_pending_actions(&runtime.round_context(&cancel)).await.is_err());
+            assert!(
+                crate::sync::publish::execute_pending_actions(&runtime.round_context(&cancel))
+                    .await
+                    .is_err()
+            );
             assert!(fixture.root.join("after.txt").exists());
             assert!(!fixture.root.join("before.txt").exists());
-            let unchanged = fixture.account.observation(fixture.connection, item).await.unwrap().unwrap();
-            assert_eq!(unchanged.generation, 0, "the failed action update must roll back presence evidence");
+            let unchanged = fixture
+                .account
+                .observation(fixture.connection, item)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                unchanged.generation, 0,
+                "the failed action update must roll back presence evidence"
+            );
             assert_eq!(unchanged.observed_usn, None);
-            assert_eq!(fixture.account.local_action(fixture.connection, action.action_id).await.unwrap().unwrap().state, LocalActionState::Pending);
+            assert_eq!(
+                fixture
+                    .account
+                    .local_action(fixture.connection, action.action_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                LocalActionState::Pending
+            );
 
             // Recovery must still prove the original generation-zero target,
             // rather than requeueing a now-missing source as a local deletion.
             assert!(runtime.recover_actions().await.is_err());
-            assert_eq!(fixture.account.observation(fixture.connection, item).await.unwrap(), Some(unchanged));
-            assert!(fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap().is_empty());
-            assert_eq!(fixture.account.local_action(fixture.connection, action.action_id).await.unwrap().unwrap().state, LocalActionState::Pending);
-            raw.execute_batch("DROP TRIGGER fail_action_completion;").unwrap();
+            assert_eq!(
+                fixture
+                    .account
+                    .observation(fixture.connection, item)
+                    .await
+                    .unwrap(),
+                Some(unchanged)
+            );
+            assert!(
+                fixture
+                    .account
+                    .list_outbox(fixture.connection, None, 100)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                fixture
+                    .account
+                    .local_action(fixture.connection, action.action_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                LocalActionState::Pending
+            );
+            raw.execute_batch("DROP TRIGGER fail_action_completion;")
+                .unwrap();
             if completion == LocalActionState::Recovered {
                 assert_eq!(runtime.recover_actions().await.unwrap(), 0);
             } else {
@@ -2652,10 +3543,18 @@ mod tests {
                 // durable completion, not the filesystem effect.
                 let mut echo = runtime.echo.lock().await;
                 crate::sync::apply::complete_action(
-                    &fixture.account, &action, &fixture.root, completion, &mut echo,
-                ).await.unwrap();
+                    &fixture.account,
+                    &action,
+                    &fixture.root,
+                    completion,
+                    &mut echo,
+                )
+                .await
+                .unwrap();
             }
-            let current_usn = query_file_state(&fixture.root.join("after.txt")).unwrap().usn
+            let current_usn = query_file_state(&fixture.root.join("after.txt"))
+                .unwrap()
+                .usn
                 .and_then(|usn| u64::try_from(usn).ok());
             drop(raw);
             runtime.disconnect().await.unwrap();
@@ -2663,13 +3562,41 @@ mod tests {
             fixture.state.close().await.unwrap();
             fixture.state = hfdrive_state::StateStore::open(paths).await.unwrap();
             fixture.account = fixture.state.open_account(account_key).await.unwrap();
-            let present = fixture.account.observation(fixture.connection, item).await.unwrap().unwrap();
+            let present = fixture
+                .account
+                .observation(fixture.connection, item)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(present.generation, 1);
             assert_eq!(present.observed_usn, current_usn);
             assert!(!present.dirty);
-            assert_eq!(fixture.account.local_action(fixture.connection, action.action_id).await.unwrap().unwrap().state, completion);
-            assert!(fixture.account.pending_local_actions(fixture.connection).await.unwrap().is_empty());
-            assert!(fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap().is_empty());
+            assert_eq!(
+                fixture
+                    .account
+                    .local_action(fixture.connection, action.action_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                completion
+            );
+            assert!(
+                fixture
+                    .account
+                    .pending_local_actions(fixture.connection)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                fixture
+                    .account
+                    .list_outbox(fixture.connection, None, 100)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
             fixture.state.close().await.unwrap();
         }
     }
@@ -2681,44 +3608,108 @@ mod tests {
             let item = local_item(&fixture, "before.txt").await;
             std::fs::write(fixture.root.join("before.txt"), b"committed provider bytes").unwrap();
             let original = query_file_state(&fixture.root.join("before.txt")).unwrap();
-            let usn = u64::try_from(original.usn.expect("the NTFS regression requires a real USN")).unwrap();
-            let observation = fixture.account.bump_observation(fixture.connection, item, Some(usn)).await.unwrap();
+            let usn = u64::try_from(
+                original
+                    .usn
+                    .expect("the NTFS regression requires a real USN"),
+            )
+            .unwrap();
+            let observation = fixture
+                .account
+                .bump_observation(fixture.connection, item, Some(usn))
+                .await
+                .unwrap();
             let operation = OperationId::new();
-            fixture.account.record_observed_work(None, intent_entry(
-                fixture.connection, operation, Some(item), None, None, observation.generation,
-                &SyncIntent::Move {
-                    item_id: *item.as_uuid(), parent_id: *fixture.root_item.as_uuid(), name: "after.txt".to_owned(),
-                },
-            ).unwrap(), None).await.unwrap();
+            fixture
+                .account
+                .record_observed_work(
+                    None,
+                    intent_entry(
+                        fixture.connection,
+                        operation,
+                        Some(item),
+                        None,
+                        None,
+                        observation.generation,
+                        &SyncIntent::Move {
+                            item_id: *item.as_uuid(),
+                            parent_id: *fixture.root_item.as_uuid(),
+                            name: "after.txt".to_owned(),
+                        },
+                    )
+                    .unwrap(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let candidate = hfdrive_core::ids::CommitId::new();
             for transition in [
                 hfdrive_state::OutboxTransition::MetadataReady {
-                    candidate_commit: hfdrive_core::ids::CommitId::new(),
-                    candidate_head_json: serde_json::json!({}), expected_etag: "\"fixture\"".to_owned(),
+                    candidate_commit: candidate,
+                    candidate_head_json: serde_json::json!({}),
+                    expected_etag: "\"fixture\"".to_owned(),
                 },
                 hfdrive_state::OutboxTransition::Published,
                 hfdrive_state::OutboxTransition::LocalApplyPending,
             ] {
-                fixture.account.transition_outbox(fixture.connection, operation, transition).await.unwrap();
+                fixture
+                    .account
+                    .transition_outbox(fixture.connection, operation, transition)
+                    .await
+                    .unwrap();
             }
-            let expected_generation = fixture.account.observation(fixture.connection, item)
-                .await.unwrap().unwrap().generation;
-            let action = fixture.account.record_local_action(hfdrive_state::LocalAction {
-                connection_id: fixture.connection, action_id: hfdrive_core::ids::ActionId::new(),
-                item_id: Some(item), kind: hfdrive_state::LocalActionKind::Rename,
-                expected_file_id: Some(original.identity.file_id.iter().map(|byte| format!("{byte:02x}")).collect()),
-                expected_generation: Some(expected_generation), expected_usn: Some(usn),
-                old_version: None, new_version: None,
-                source_path: Some("before.txt".into()), target_path: Some("after.txt".into()),
-                recovery_path: None, state: LocalActionState::Pending,
-            }).await.unwrap();
+            fixture
+                .account
+                .set_baseline(
+                    fixture.connection,
+                    hfdrive_state::BaselineKind::Applied,
+                    Some(candidate),
+                )
+                .await
+                .unwrap();
+            let expected_generation = fixture
+                .account
+                .observation(fixture.connection, item)
+                .await
+                .unwrap()
+                .unwrap()
+                .generation;
+            let action = fixture
+                .account
+                .record_local_action(hfdrive_state::LocalAction {
+                    connection_id: fixture.connection,
+                    action_id: hfdrive_core::ids::ActionId::new(),
+                    item_id: Some(item),
+                    kind: hfdrive_state::LocalActionKind::Rename,
+                    expected_file_id: Some(
+                        original
+                            .identity
+                            .file_id
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect(),
+                    ),
+                    expected_generation: Some(expected_generation),
+                    expected_usn: Some(usn),
+                    old_version: None,
+                    new_version: None,
+                    source_path: Some("before.txt".into()),
+                    target_path: Some("after.txt".into()),
+                    recovery_path: None,
+                    state: LocalActionState::Pending,
+                })
+                .await
+                .unwrap();
             let database = hfdrive_state::StatePaths::new(fixture.directory.path().join("state"))
-                .account(fixture.account.account_key()).database();
+                .account(fixture.account.account_key())
+                .database();
             let raw = rusqlite::Connection::open(database).unwrap();
             raw.execute_batch(
                 "CREATE TRIGGER fail_action_completion BEFORE UPDATE OF state ON local_actions
                  WHEN NEW.state = 'applied'
                  BEGIN SELECT RAISE(FAIL, 'action completion interrupted'); END;",
-            ).unwrap();
+            )
+            .unwrap();
             let (runtime, cancel) = unlink_runtime(&fixture);
             let ctx = runtime.round_context(&cancel);
             // Run the production pass through the real rename and a failed
@@ -2728,43 +3719,122 @@ mod tests {
             let moved = query_file_state(&fixture.root.join("after.txt")).unwrap();
             assert_eq!(moved.identity.file_id, original.identity.file_id);
             assert_ne!(moved.usn, original.usn, "the rename advances its own USN");
-            assert_eq!(fixture.account.local_action(fixture.connection, action.action_id)
-                .await.unwrap().unwrap().state, LocalActionState::Pending);
-            assert_eq!(fixture.account.outbox_entry(fixture.connection, operation)
-                .await.unwrap().unwrap().state, OutboxState::LocalApplyPending);
+            assert_eq!(
+                fixture
+                    .account
+                    .local_action(fixture.connection, action.action_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                LocalActionState::Pending
+            );
+            assert_eq!(
+                fixture
+                    .account
+                    .outbox_entry(fixture.connection, operation)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                OutboxState::LocalApplyPending
+            );
 
             match drift {
                 "foreign_target" => {
-                    std::fs::rename(fixture.root.join("after.txt"), fixture.root.join("preserved.txt")).unwrap();
-                    std::fs::write(fixture.root.join("after.txt"), b"unrelated target bytes").unwrap();
+                    std::fs::rename(
+                        fixture.root.join("after.txt"),
+                        fixture.root.join("preserved.txt"),
+                    )
+                    .unwrap();
+                    std::fs::write(fixture.root.join("after.txt"), b"unrelated target bytes")
+                        .unwrap();
                 }
                 "newer_generation" => {
                     std::fs::write(fixture.root.join("after.txt"), b"new local bytes").unwrap();
-                    fixture.account.bump_observation(fixture.connection, item, None).await.unwrap();
+                    fixture
+                        .account
+                        .bump_observation(fixture.connection, item, None)
+                        .await
+                        .unwrap();
                 }
                 _ => {}
             }
             let preserved = std::fs::read(fixture.root.join("after.txt")).unwrap();
-            raw.execute_batch("DROP TRIGGER fail_action_completion;").unwrap();
+            raw.execute_batch("DROP TRIGGER fail_action_completion;")
+                .unwrap();
             runtime.apply_pass(&ctx).await;
             let completed = drift == "unchanged";
-            assert_eq!(fixture.account.local_action(fixture.connection, action.action_id)
-                .await.unwrap().unwrap().state,
-                if completed { LocalActionState::Applied } else { LocalActionState::Requeued }, "{drift}");
-            let entries = fixture.account.list_outbox(fixture.connection, None, u32::MAX).await.unwrap();
-            assert_eq!(entries.len(), 1, "retry must not manufacture a replacement Delete: {drift}");
+            assert_eq!(
+                fixture
+                    .account
+                    .local_action(fixture.connection, action.action_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                if completed {
+                    LocalActionState::Applied
+                } else {
+                    LocalActionState::Requeued
+                },
+                "{drift}"
+            );
+            let entries = fixture
+                .account
+                .list_outbox(fixture.connection, None, u32::MAX)
+                .await
+                .unwrap();
+            assert_eq!(
+                entries.len(),
+                1,
+                "retry must not manufacture a replacement Delete: {drift}"
+            );
             assert_eq!(entries[0].operation_id, operation);
-            assert!(matches!(parse_intent(&entries[0]).unwrap(), SyncIntent::Move { .. }));
-            assert_eq!(entries[0].state,
-                if completed { OutboxState::Complete } else { OutboxState::LocalApplyPending }, "{drift}");
-            assert_eq!(std::fs::read(fixture.root.join("after.txt")).unwrap(), preserved);
+            assert!(matches!(
+                parse_intent(&entries[0]).unwrap(),
+                SyncIntent::Move { .. }
+            ));
+            assert_eq!(
+                entries[0].state,
+                if completed {
+                    OutboxState::Complete
+                } else {
+                    OutboxState::LocalApplyPending
+                },
+                "{drift}"
+            );
+            assert_eq!(
+                std::fs::read(fixture.root.join("after.txt")).unwrap(),
+                preserved
+            );
             if completed {
-                assert_eq!(query_file_state(&fixture.root.join("after.txt")).unwrap().usn, moved.usn,
-                    "AlreadyMoved acknowledges the landed rename without another mutation");
+                assert_eq!(
+                    query_file_state(&fixture.root.join("after.txt"))
+                        .unwrap()
+                        .usn,
+                    moved.usn,
+                    "AlreadyMoved acknowledges the landed rename without another mutation"
+                );
                 runtime.apply_pass(&ctx).await;
-                assert!(fixture.account.list_active_outbox(fixture.connection, u32::MAX).await.unwrap().is_empty());
+                assert!(
+                    fixture
+                        .account
+                        .list_active_outbox(fixture.connection, u32::MAX)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
             } else {
-                assert!(fixture.account.observation(fixture.connection, item).await.unwrap().unwrap().dirty);
+                assert!(
+                    fixture
+                        .account
+                        .observation(fixture.connection, item)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .dirty
+                );
             }
             drop(raw);
             runtime.disconnect().await.unwrap();
@@ -2783,12 +3853,22 @@ mod tests {
             (ids[2], ids[1], "leaf.txt", File),
             (ids[3], fixture.root_item, "outside.txt", File),
         ] {
-            fixture.account.upsert_item(hfdrive_state::ItemRecord {
-                connection_id: fixture.connection, item_id, parent_id: Some(parent_id),
-                name: name.to_owned(), name_key: name.to_owned(), kind,
-                revision: OperationId::new(), content_version_id: None, deleted: false,
-                metadata_json: serde_json::json!({}),
-            }).await.unwrap();
+            fixture
+                .account
+                .upsert_item(hfdrive_state::ItemRecord {
+                    connection_id: fixture.connection,
+                    item_id,
+                    parent_id: Some(parent_id),
+                    name: name.to_owned(),
+                    name_key: name.to_owned(),
+                    kind,
+                    revision: OperationId::new(),
+                    content_version_id: None,
+                    deleted: false,
+                    metadata_json: serde_json::json!({}),
+                })
+                .await
+                .unwrap();
         }
         ids
     }
@@ -2798,16 +3878,45 @@ mod tests {
         use crate::sync::test_support::connection_fixture;
         let fixture = connection_fixture().await;
         let [selected, nested, leaf, outside] = selective_sync_items(&fixture).await;
-        let dirty = fixture.account.bump_observation(fixture.connection, leaf, Some(17)).await.unwrap();
+        let dirty = fixture
+            .account
+            .bump_observation(fixture.connection, leaf, Some(17))
+            .await
+            .unwrap();
         let (runtime, _) = unlink_runtime(&fixture);
 
-        assert!(matches!(runtime.set_excluded(selected, true).await,
-            Err(PublishError::LocalApply("dirty or pinned content must be resolved before exclusion"))));
+        assert!(matches!(
+            runtime.set_excluded(selected, true).await,
+            Err(PublishError::LocalApply(
+                "dirty or pinned content must be resolved before exclusion"
+            ))
+        ));
         for item in [selected, nested, outside] {
-            assert!(fixture.account.observation(fixture.connection, item).await.unwrap().is_none());
+            assert!(
+                fixture
+                    .account
+                    .observation(fixture.connection, item)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }
-        assert_eq!(fixture.account.observation(fixture.connection, leaf).await.unwrap(), Some(dirty));
-        assert!(fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap().is_empty());
+        assert_eq!(
+            fixture
+                .account
+                .observation(fixture.connection, leaf)
+                .await
+                .unwrap(),
+            Some(dirty)
+        );
+        assert!(
+            fixture
+                .account
+                .list_outbox(fixture.connection, None, 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         runtime.disconnect().await.unwrap();
         fixture.state.close().await.unwrap();
     }
@@ -2817,19 +3926,51 @@ mod tests {
         use crate::sync::test_support::connection_fixture;
         let fixture = connection_fixture().await;
         let [selected, nested, leaf, outside] = selective_sync_items(&fixture).await;
-        fixture.account.bump_observation(fixture.connection, leaf, Some(23)).await.unwrap();
-        let pinned = fixture.account.set_observation_flags(fixture.connection, leaf, ObservationFlags {
-            dirty: Some(false), pin_requested: Some(true), pin_complete: Some(false),
-            ..ObservationFlags::default()
-        }).await.unwrap();
+        fixture
+            .account
+            .bump_observation(fixture.connection, leaf, Some(23))
+            .await
+            .unwrap();
+        let pinned = fixture
+            .account
+            .set_observation_flags(
+                fixture.connection,
+                leaf,
+                ObservationFlags {
+                    dirty: Some(false),
+                    pin_requested: Some(true),
+                    pin_complete: Some(false),
+                    ..ObservationFlags::default()
+                },
+            )
+            .await
+            .unwrap();
         let (runtime, _) = unlink_runtime(&fixture);
 
-        assert!(matches!(runtime.set_excluded(selected, true).await,
-            Err(PublishError::LocalApply("dirty or pinned content must be resolved before exclusion"))));
+        assert!(matches!(
+            runtime.set_excluded(selected, true).await,
+            Err(PublishError::LocalApply(
+                "dirty or pinned content must be resolved before exclusion"
+            ))
+        ));
         for item in [selected, nested, outside] {
-            assert!(fixture.account.observation(fixture.connection, item).await.unwrap().is_none());
+            assert!(
+                fixture
+                    .account
+                    .observation(fixture.connection, item)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }
-        assert_eq!(fixture.account.observation(fixture.connection, leaf).await.unwrap(), Some(pinned));
+        assert_eq!(
+            fixture
+                .account
+                .observation(fixture.connection, leaf)
+                .await
+                .unwrap(),
+            Some(pinned)
+        );
         runtime.disconnect().await.unwrap();
         fixture.state.close().await.unwrap();
     }
@@ -2839,16 +3980,45 @@ mod tests {
         use crate::sync::test_support::connection_fixture;
         let mut fixture = connection_fixture().await;
         let [selected, nested, leaf, outside] = selective_sync_items(&fixture).await;
-        fixture.account.bump_observation(fixture.connection, leaf, Some(71)).await.unwrap();
-        let mut expected_leaf = fixture.account.set_observation_flags(
-            fixture.connection, leaf, ObservationFlags { dirty: Some(false), ..ObservationFlags::default() },
-        ).await.unwrap();
-        fixture.account.bump_observation(fixture.connection, outside, Some(81)).await.unwrap();
-        let expected_outside = fixture.account.set_observation_flags(
-            fixture.connection, outside,
-            ObservationFlags { pin_requested: Some(true), ..ObservationFlags::default() },
-        ).await.unwrap();
-        let original_items = fixture.account.list_all_items(fixture.connection, true).await.unwrap();
+        fixture
+            .account
+            .bump_observation(fixture.connection, leaf, Some(71))
+            .await
+            .unwrap();
+        let mut expected_leaf = fixture
+            .account
+            .set_observation_flags(
+                fixture.connection,
+                leaf,
+                ObservationFlags {
+                    dirty: Some(false),
+                    ..ObservationFlags::default()
+                },
+            )
+            .await
+            .unwrap();
+        fixture
+            .account
+            .bump_observation(fixture.connection, outside, Some(81))
+            .await
+            .unwrap();
+        let expected_outside = fixture
+            .account
+            .set_observation_flags(
+                fixture.connection,
+                outside,
+                ObservationFlags {
+                    pin_requested: Some(true),
+                    ..ObservationFlags::default()
+                },
+            )
+            .await
+            .unwrap();
+        let original_items = fixture
+            .account
+            .list_all_items(fixture.connection, true)
+            .await
+            .unwrap();
         let paths = hfdrive_state::StatePaths::new(fixture.directory.path().join("state"));
         let account_key = fixture.account.account_key();
 
@@ -2859,11 +4029,18 @@ mod tests {
             runtime.disconnect().await.unwrap();
             drop(runtime);
             fixture.state.close().await.unwrap();
-            fixture.state = hfdrive_state::StateStore::open(paths.clone()).await.unwrap();
+            fixture.state = hfdrive_state::StateStore::open(paths.clone())
+                .await
+                .unwrap();
             fixture.account = fixture.state.open_account(account_key).await.unwrap();
 
             for item in [selected, nested] {
-                let observation = fixture.account.observation(fixture.connection, item).await.unwrap().unwrap();
+                let observation = fixture
+                    .account
+                    .observation(fixture.connection, item)
+                    .await
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(observation.excluded, excluded);
                 assert_eq!(observation.generation, 0);
                 assert!(!observation.dirty && !observation.pin_requested);
@@ -2873,11 +4050,48 @@ mod tests {
                 expected_leaf.generation = 0;
                 expected_leaf.observed_usn = None;
             }
-            assert_eq!(fixture.account.observation(fixture.connection, leaf).await.unwrap().as_ref(), Some(&expected_leaf));
-            assert_eq!(fixture.account.observation(fixture.connection, outside).await.unwrap().as_ref(), Some(&expected_outside));
-            assert!(fixture.account.observation(fixture.connection, fixture.root_item).await.unwrap().is_none());
-            assert_eq!(fixture.account.list_all_items(fixture.connection, true).await.unwrap(), original_items);
-            assert!(fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap().is_empty());
+            assert_eq!(
+                fixture
+                    .account
+                    .observation(fixture.connection, leaf)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&expected_leaf)
+            );
+            assert_eq!(
+                fixture
+                    .account
+                    .observation(fixture.connection, outside)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&expected_outside)
+            );
+            assert!(
+                fixture
+                    .account
+                    .observation(fixture.connection, fixture.root_item)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                fixture
+                    .account
+                    .list_all_items(fixture.connection, true)
+                    .await
+                    .unwrap(),
+                original_items
+            );
+            assert!(
+                fixture
+                    .account
+                    .list_outbox(fixture.connection, None, 100)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
         }
         fixture.state.close().await.unwrap();
     }
@@ -2888,7 +4102,8 @@ mod tests {
         let fixture = connection_fixture().await;
         let [selected, nested, leaf, _] = selective_sync_items(&fixture).await;
         let database = hfdrive_state::StatePaths::new(fixture.directory.path().join("state"))
-            .account(fixture.account.account_key()).database();
+            .account(fixture.account.account_key())
+            .database();
         let raw = rusqlite::Connection::open(database).unwrap();
         let (runtime, _) = unlink_runtime(&fixture);
         for excluded in [true, false] {
@@ -2902,20 +4117,33 @@ mod tests {
                      WHERE connection_id = NEW.connection_id AND excluded = NEW.excluded
                  )
                  BEGIN SELECT RAISE(FAIL, 'selective sync interrupted'); END;",
-            ).unwrap();
+            )
+            .unwrap();
             assert!(runtime.set_excluded(selected, excluded).await.is_err());
             for item in [selected, nested, leaf] {
-                let observation = fixture.account.observation(fixture.connection, item).await.unwrap();
+                let observation = fixture
+                    .account
+                    .observation(fixture.connection, item)
+                    .await
+                    .unwrap();
                 if excluded {
                     assert!(observation.is_none());
                 } else {
                     assert!(observation.unwrap().excluded);
                 }
             }
-            raw.execute_batch("DROP TRIGGER fail_selective_sync;").unwrap();
+            raw.execute_batch("DROP TRIGGER fail_selective_sync;")
+                .unwrap();
             runtime.set_excluded(selected, excluded).await.unwrap();
         }
-        assert!(fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap().is_empty());
+        assert!(
+            fixture
+                .account
+                .list_outbox(fixture.connection, None, 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         drop(raw);
         runtime.disconnect().await.unwrap();
         fixture.state.close().await.unwrap();
@@ -2930,14 +4158,27 @@ mod tests {
         let [selected, nested, leaf, _] = selective_sync_items(&fixture).await;
         let (runtime, _) = unlink_runtime(&fixture);
         runtime.set_excluded(selected, true).await.unwrap();
-        runtime.ingest_observations(ObservationBatch {
-            observations: ["selected", "selected/nested", "selected/nested/leaf.txt"]
-                .into_iter().map(|path| RawObservation {
-                    relative_path: PathBuf::from(path), action: WatchAction::Removed,
-                }).collect(),
-            rescan_required: false,
-        }).await.unwrap();
-        assert!(fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap().is_empty());
+        runtime
+            .ingest_observations(ObservationBatch {
+                observations: ["selected", "selected/nested", "selected/nested/leaf.txt"]
+                    .into_iter()
+                    .map(|path| RawObservation {
+                        relative_path: PathBuf::from(path),
+                        action: WatchAction::Removed,
+                    })
+                    .collect(),
+                rescan_required: false,
+            })
+            .await
+            .unwrap();
+        assert!(
+            fixture
+                .account
+                .list_outbox(fixture.connection, None, 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         // The local subtree is absent. A completed discovery must honor the
         // durable exclusion even without a pending watcher notification.
@@ -2946,14 +4187,44 @@ mod tests {
             while !runtime.local_ready.load(Ordering::Acquire) {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-        }).await.unwrap();
-        assert!(fixture.account.scan_state(fixture.connection).await.unwrap().unwrap().may_infer_deletion());
-        assert!(fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap().is_empty());
+        })
+        .await
+        .unwrap();
+        assert!(
+            fixture
+                .account
+                .scan_state(fixture.connection)
+                .await
+                .unwrap()
+                .unwrap()
+                .may_infer_deletion()
+        );
+        assert!(
+            fixture
+                .account
+                .list_outbox(fixture.connection, None, 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         for item in [selected, nested, leaf] {
-            let observation = fixture.account.observation(fixture.connection, item).await.unwrap().unwrap();
+            let observation = fixture
+                .account
+                .observation(fixture.connection, item)
+                .await
+                .unwrap()
+                .unwrap();
             assert!(observation.excluded && !observation.dirty);
             assert_eq!(observation.generation, 0);
-            assert!(!fixture.account.item(fixture.connection, item).await.unwrap().unwrap().deleted);
+            assert!(
+                !fixture
+                    .account
+                    .item(fixture.connection, item)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .deleted
+            );
         }
         runtime.disconnect().await.unwrap();
         fixture.state.close().await.unwrap();
@@ -2975,44 +4246,108 @@ mod tests {
         let bytes = b"committed bytes";
         let digest = Sha256Digest::of(bytes);
         let root = ItemRecord {
-            item_id: fixture.root_item, parent_id: None, name: String::new(),
-            kind: ItemKind::Directory, item_revision: revision, content_version_id: None,
-            deleted: false, content_operation: revision, location_operation: revision,
+            item_id: fixture.root_item,
+            parent_id: None,
+            name: String::new(),
+            kind: ItemKind::Directory,
+            item_revision: revision,
+            content_version_id: None,
+            deleted: false,
+            content_operation: revision,
+            location_operation: revision,
             deletion_operation: None,
         };
         let records = vec![
             root.clone(),
-            ItemRecord { item_id: selected, parent_id: Some(fixture.root_item), name: "selected".to_owned(), ..root.clone() },
-            ItemRecord { item_id: nested, parent_id: Some(selected), name: "nested".to_owned(), ..root.clone() },
             ItemRecord {
-                item_id: leaf, parent_id: Some(nested), name: "leaf.txt".to_owned(),
-                kind: ItemKind::File, content_version_id: Some(version), ..root
+                item_id: selected,
+                parent_id: Some(fixture.root_item),
+                name: "selected".to_owned(),
+                ..root.clone()
+            },
+            ItemRecord {
+                item_id: nested,
+                parent_id: Some(selected),
+                name: "nested".to_owned(),
+                ..root.clone()
+            },
+            ItemRecord {
+                item_id: leaf,
+                parent_id: Some(nested),
+                name: "leaf.txt".to_owned(),
+                kind: ItemKind::File,
+                content_version_id: Some(version),
+                ..root
             },
         ];
         for record in &records {
-            let content = record.content_version_id.map(|_| (digest, bytes.len() as u64));
-            fixture.account.upsert_item(plan::registry_item(
-                fixture.connection, record, content.map(|value| value.0),
-                content.map(|value| value.1), None,
-            )).await.unwrap();
-            fixture.account.bump_observation(fixture.connection, record.item_id, Some(91)).await.unwrap();
-            fixture.account.set_observation_flags(fixture.connection, record.item_id, ObservationFlags {
-                dirty: Some(false), ..Default::default()
-            }).await.unwrap();
+            let content = record
+                .content_version_id
+                .map(|_| (digest, bytes.len() as u64));
+            fixture
+                .account
+                .upsert_item(plan::registry_item(
+                    fixture.connection,
+                    record,
+                    content.map(|value| value.0),
+                    content.map(|value| value.1),
+                    None,
+                ))
+                .await
+                .unwrap();
+            fixture
+                .account
+                .bump_observation(fixture.connection, record.item_id, Some(91))
+                .await
+                .unwrap();
+            fixture
+                .account
+                .set_observation_flags(
+                    fixture.connection,
+                    record.item_id,
+                    ObservationFlags {
+                        dirty: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
         }
         let commit = hfdrive_core::ids::CommitId::new();
-        plan::record_common_bases(&fixture.account, fixture.connection, commit, &records).await.unwrap();
-        fixture.account.set_baseline(fixture.connection, hfdrive_state::BaselineKind::Applied, Some(commit)).await.unwrap();
-        let sealed = fixture.account.list_common_bases(fixture.connection, commit).await.unwrap();
+        plan::record_common_bases(&fixture.account, fixture.connection, commit, &records)
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(
+                fixture.connection,
+                hfdrive_state::BaselineKind::Applied,
+                Some(commit),
+            )
+            .await
+            .unwrap();
+        let sealed = fixture
+            .account
+            .list_common_bases(fixture.connection, commit)
+            .await
+            .unwrap();
         std::fs::create_dir_all(fixture.root.join("selected/nested")).unwrap();
         std::fs::write(fixture.root.join("selected/nested/leaf.txt"), bytes).unwrap();
         let (runtime, _) = unlink_runtime(&fixture);
 
         runtime.set_excluded(fixture.root_item, true).await.unwrap();
         std::fs::remove_dir_all(fixture.root.join("selected")).unwrap();
-        runtime.set_excluded(fixture.root_item, false).await.unwrap();
+        runtime
+            .set_excluded(fixture.root_item, false)
+            .await
+            .unwrap();
         for record in &records {
-            let observation = fixture.account.observation(fixture.connection, record.item_id).await.unwrap().unwrap();
+            let observation = fixture
+                .account
+                .observation(fixture.connection, record.item_id)
+                .await
+                .unwrap()
+                .unwrap();
             assert!(!observation.excluded);
             assert_eq!(observation.generation, 0);
             assert_eq!(observation.observed_usn, None);
@@ -3022,23 +4357,68 @@ mod tests {
             while !runtime.local_ready.load(Ordering::Acquire) {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-        }).await.unwrap();
-        assert!(fixture.account.scan_state(fixture.connection).await.unwrap().unwrap().may_infer_deletion());
-        assert!(fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap().is_empty());
+        })
+        .await
+        .unwrap();
+        assert!(
+            fixture
+                .account
+                .scan_state(fixture.connection)
+                .await
+                .unwrap()
+                .unwrap()
+                .may_infer_deletion()
+        );
+        assert!(
+            fixture
+                .account
+                .list_outbox(fixture.connection, None, 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
-        let remote = Arc::new(CatalogView::new(sealed.iter().map(|row| {
-            let record = hfdrive_core::format::from_item_record_bytes(row.item_json.as_bytes()).unwrap();
-            let content = record.content_version_id.map(|_| (digest, bytes.len() as u64));
-            ItemState::from_record(&record, content.map(|value| value.0), content.map(|value| value.1)).unwrap()
-        }).collect()).unwrap());
-        let missing = plan::missing_materializations(&fixture.account, fixture.connection, &fixture.root).await.unwrap();
+        let remote = Arc::new(
+            CatalogView::new(
+                sealed
+                    .iter()
+                    .map(|row| {
+                        let record =
+                            hfdrive_core::format::from_item_record_bytes(row.item_json.as_bytes())
+                                .unwrap();
+                        let content = record
+                            .content_version_id
+                            .map(|_| (digest, bytes.len() as u64));
+                        ItemState::from_record(
+                            &record,
+                            content.map(|value| value.0),
+                            content.map(|value| value.1),
+                        )
+                        .unwrap()
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let missing =
+            plan::missing_materializations(&fixture.account, fixture.connection, &fixture.root)
+                .await
+                .unwrap();
         let base = plan::materialization_base(remote.clone(), missing).unwrap();
         let sources = plan::PlanSources {
-            base, remote, intents: Vec::new(),
+            base,
+            remote,
+            intents: Vec::new(),
         };
         let planned = plan::plan_round(
-            &fixture.account, fixture.connection, fixture.workspace, ReconcileMode::Writable, &sources,
-        ).await.unwrap();
+            &fixture.account,
+            fixture.connection,
+            fixture.workspace,
+            ReconcileMode::Writable,
+            &sources,
+        )
+        .await
+        .unwrap();
         assert!(planned.plan.remote_ops.is_empty());
         assert_eq!(planned.plan.local_actions.len(), 3);
         let mut facts = std::collections::HashMap::new();
@@ -3047,20 +4427,56 @@ mod tests {
             assert!(action.expected.is_none());
             assert!(!action.target.as_ref().unwrap().deleted);
             if action.item_id == leaf {
-                assert_eq!(action.target.as_ref().unwrap().content_version_id, Some(version));
+                assert_eq!(
+                    action.target.as_ref().unwrap().content_version_id,
+                    Some(version)
+                );
             }
-            facts.insert(action.action_id, plan::ActionFacts {
-                source_path: None,
-                target_path: Some(registry_path(&fixture.account, fixture.connection, action.item_id).await.unwrap()),
-                expected_file_id: None, expected_generation: None, expected_usn: None,
-            });
+            facts.insert(
+                action.action_id,
+                plan::ActionFacts {
+                    source_path: None,
+                    target_path: Some(
+                        registry_path(&fixture.account, fixture.connection, action.item_id)
+                            .await
+                            .unwrap(),
+                    ),
+                    expected_file_id: None,
+                    expected_generation: None,
+                    expected_usn: None,
+                },
+            );
         }
-        plan::persist_plan_records(&fixture.account, fixture.connection, &planned.plan, &facts).await.unwrap();
-        let actions = fixture.account.pending_local_actions(fixture.connection).await.unwrap();
+        plan::persist_plan_records(&fixture.account, fixture.connection, &planned.plan, &facts)
+            .await
+            .unwrap();
+        let actions = fixture
+            .account
+            .pending_local_actions(fixture.connection)
+            .await
+            .unwrap();
         assert_eq!(actions.len(), 3);
-        assert!(actions.iter().all(|action| action.kind == hfdrive_state::LocalActionKind::CreatePlaceholder));
-        assert_eq!(fixture.account.list_common_bases(fixture.connection, commit).await.unwrap(), sealed);
-        assert!(fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap().is_empty());
+        assert!(
+            actions
+                .iter()
+                .all(|action| action.kind == hfdrive_state::LocalActionKind::CreatePlaceholder)
+        );
+        assert_eq!(
+            fixture
+                .account
+                .list_common_bases(fixture.connection, commit)
+                .await
+                .unwrap(),
+            sealed
+        );
+        assert!(
+            fixture
+                .account
+                .list_outbox(fixture.connection, None, 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         runtime.disconnect().await.unwrap();
         fixture.state.close().await.unwrap();
     }
@@ -3069,44 +4485,98 @@ mod tests {
     async fn startup_discovery_queues_an_existing_file_and_rolls_back_failed_work() {
         use crate::sync::test_support::{HeadOnlyRemote, connection_fixture};
         let fixture = connection_fixture().await;
-        std::fs::write(fixture.root.join("already-here.txt"), b"recover these local bytes").unwrap();
+        std::fs::write(
+            fixture.root.join("already-here.txt"),
+            b"recover these local bytes",
+        )
+        .unwrap();
         let cancel = CancellationToken::new();
         let (_notifications, receiver) = mpsc::channel(1);
         let runtime = ConnectionRuntime::start(
             ConnectionConfig {
-                connection_id: fixture.connection, workspace: fixture.workspace,
-                root_item_id: fixture.root_item, device_id: DeviceId::new(),
-                root: fixture.root.clone(), staging_dir: fixture.directory.path().join("snapshots"),
+                connection_id: fixture.connection,
+                workspace: fixture.workspace,
+                root_item_id: fixture.root_item,
+                device_id: DeviceId::new(),
+                root: fixture.root.clone(),
+                staging_dir: fixture.directory.path().join("snapshots"),
                 recovery_dir: fixture.directory.path().join("recovery"),
-                mode: hfdrive_state::ConnectionMode::Writable, start_paused: true,
+                mode: hfdrive_state::ConnectionMode::Writable,
+                start_paused: true,
             },
-            fixture.account.clone(), HeadOnlyRemote { head: None, ..Default::default() },
+            fixture.account.clone(),
+            HeadOnlyRemote {
+                head: None,
+                ..Default::default()
+            },
             Arc::new(Scheduler::new(Default::default())),
             Arc::new(crate::sync::activity::ActivityRegistry::new()),
-            cancel.clone(), receiver,
+            cancel.clone(),
+            receiver,
         );
         runtime.start_observer().await;
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !runtime.local_ready.load(Ordering::Acquire) {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-        }).await.unwrap();
-        let entries = fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap();
+        })
+        .await
+        .unwrap();
+        let entries = fixture
+            .account
+            .list_outbox(fixture.connection, None, 100)
+            .await
+            .unwrap();
         assert_eq!(entries.len(), 1);
         let entry = &entries[0];
-        assert!(matches!(parse_intent(entry).unwrap(), SyncIntent::Create { name, .. } if name == "already-here.txt"));
+        assert!(
+            matches!(parse_intent(entry).unwrap(), SyncIntent::Create { name, .. } if name == "already-here.txt")
+        );
         let item_id = entry.item_id.unwrap();
-        let item = fixture.account.item(fixture.connection, item_id).await.unwrap().unwrap();
+        let item = fixture
+            .account
+            .item(fixture.connection, item_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(item.parent_id, Some(fixture.root_item));
         assert_eq!(item.name, "already-here.txt");
-        let observation = fixture.account.observation(fixture.connection, item_id).await.unwrap().unwrap();
+        let observation = fixture
+            .account
+            .observation(fixture.connection, item_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(observation.dirty);
         let mut replacement = item.clone();
         replacement.name = "must-not-survive.txt".to_owned();
-        assert!(fixture.account.record_observed_work(Some(replacement), entry.clone(), None).await.is_err());
-        assert_eq!(fixture.account.item(fixture.connection, item_id).await.unwrap(), Some(item));
-        assert_eq!(fixture.account.observation(fixture.connection, item_id).await.unwrap(), Some(observation));
-        assert_eq!(std::fs::read(fixture.root.join("already-here.txt")).unwrap(), b"recover these local bytes");
+        assert!(
+            fixture
+                .account
+                .record_observed_work(Some(replacement), entry.clone(), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fixture
+                .account
+                .item(fixture.connection, item_id)
+                .await
+                .unwrap(),
+            Some(item)
+        );
+        assert_eq!(
+            fixture
+                .account
+                .observation(fixture.connection, item_id)
+                .await
+                .unwrap(),
+            Some(observation)
+        );
+        assert_eq!(
+            std::fs::read(fixture.root.join("already-here.txt")).unwrap(),
+            b"recover these local bytes"
+        );
         cancel.cancel();
         runtime.disconnect().await.unwrap();
         fixture.state.close().await.unwrap();
@@ -3122,32 +4592,62 @@ mod tests {
         let (_notifications, receiver) = mpsc::channel(1);
         let runtime = ConnectionRuntime::start(
             ConnectionConfig {
-                connection_id: fixture.connection, workspace: fixture.workspace,
-                root_item_id: fixture.root_item, device_id: DeviceId::new(),
-                root: fixture.root.clone(), staging_dir: fixture.directory.path().join("snapshots"),
+                connection_id: fixture.connection,
+                workspace: fixture.workspace,
+                root_item_id: fixture.root_item,
+                device_id: DeviceId::new(),
+                root: fixture.root.clone(),
+                staging_dir: fixture.directory.path().join("snapshots"),
                 recovery_dir: fixture.directory.path().join("recovery"),
-                mode: hfdrive_state::ConnectionMode::Writable, start_paused: true,
+                mode: hfdrive_state::ConnectionMode::Writable,
+                start_paused: true,
             },
-            fixture.account.clone(), remote,
+            fixture.account.clone(),
+            remote,
             Arc::new(Scheduler::new(Default::default())),
             Arc::new(crate::sync::activity::ActivityRegistry::new()),
-            cancel.clone(), receiver,
+            cancel.clone(),
+            receiver,
         );
         runtime.resume();
         runtime.drive().await;
         runtime.drive().await;
-        assert_eq!(reads.load(Ordering::Relaxed), 1, "an idle tick must not reread remote HEAD");
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            1,
+            "an idle tick must not reread remote HEAD"
+        );
 
-        fixture.account.record_head_invalidation(fixture.connection, Some("change".to_owned())).await.unwrap();
+        fixture
+            .account
+            .record_head_invalidation(fixture.connection, Some("change".to_owned()))
+            .await
+            .unwrap();
         runtime.drive().await;
         runtime.drive().await;
-        assert_eq!(reads.load(Ordering::Relaxed), 2, "a persisted invalidation must wake an idle connection once");
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            2,
+            "a persisted invalidation must wake an idle connection once"
+        );
 
         runtime.pause();
-        fixture.account.record_head_invalidation(fixture.connection, Some("while-paused".to_owned())).await.unwrap();
+        fixture
+            .account
+            .record_head_invalidation(fixture.connection, Some("while-paused".to_owned()))
+            .await
+            .unwrap();
         runtime.drive().await;
         assert_eq!(reads.load(Ordering::Relaxed), 2);
-        assert!(fixture.account.scan_state(fixture.connection).await.unwrap().unwrap().pending_head_refresh);
+        assert!(
+            fixture
+                .account
+                .scan_state(fixture.connection)
+                .await
+                .unwrap()
+                .unwrap()
+                .pending_head_refresh
+        );
         runtime.resume();
         runtime.drive().await;
         runtime.drive().await;
@@ -3155,30 +4655,78 @@ mod tests {
 
         let item_id = ItemId::new();
         let intent = SyncIntent::Create {
-            item_id: *item_id.as_uuid(), parent_id: *fixture.root_item.as_uuid(),
-            name: "folder".to_owned(), kind: IntentKind::Directory, content: None,
+            item_id: *item_id.as_uuid(),
+            parent_id: *fixture.root_item.as_uuid(),
+            name: "folder".to_owned(),
+            kind: IntentKind::Directory,
+            content: None,
         };
         let entry = intent_entry(
-            fixture.connection, OperationId::new(), Some(item_id), None, None, 0, &intent,
-        ).unwrap();
+            fixture.connection,
+            OperationId::new(),
+            Some(item_id),
+            None,
+            None,
+            0,
+            &intent,
+        )
+        .unwrap();
         let operation = entry.operation_id;
-        fixture.account.record_observed_work(Some(hfdrive_state::ItemRecord {
-            connection_id: fixture.connection, item_id, parent_id: Some(fixture.root_item),
-            name: "folder".to_owned(), name_key: "folder".to_owned(),
-            kind: hfdrive_state::ItemKind::Directory, revision: operation,
-            content_version_id: None, deleted: false, metadata_json: serde_json::json!({}),
-        }), entry, None).await.unwrap();
-        assert_eq!(fixture.account.work_counts(fixture.connection).await.unwrap().pending_files, 0);
+        fixture
+            .account
+            .record_observed_work(
+                Some(hfdrive_state::ItemRecord {
+                    connection_id: fixture.connection,
+                    item_id,
+                    parent_id: Some(fixture.root_item),
+                    name: "folder".to_owned(),
+                    name_key: "folder".to_owned(),
+                    kind: hfdrive_state::ItemKind::Directory,
+                    revision: operation,
+                    content_version_id: None,
+                    deleted: false,
+                    metadata_json: serde_json::json!({}),
+                }),
+                entry,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture
+                .account
+                .work_counts(fixture.connection)
+                .await
+                .unwrap()
+                .pending_files,
+            0
+        );
         runtime.drive().await;
-        assert_eq!(reads.load(Ordering::Relaxed), 4, "directory-only work cannot depend on pending file counts");
-        assert_ne!(fixture.account.outbox_entry(fixture.connection, operation).await.unwrap().unwrap().state, OutboxState::Complete);
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            4,
+            "directory-only work cannot depend on pending file counts"
+        );
+        assert_ne!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete
+        );
         cancel.cancel();
         runtime.disconnect().await.unwrap();
         fixture.state.close().await.unwrap();
     }
 
     fn pump_outcome() -> PumpOutcome {
-        PumpOutcome { disconnect: Ok(()), worker_panicked: false }
+        PumpOutcome {
+            disconnect: Ok(()),
+            worker_panicked: false,
+        }
     }
 
     /// Runtime liveness is classified from live evidence on every call, never
@@ -3201,30 +4749,788 @@ mod tests {
             let _ = hold_rx.await;
             pump_outcome()
         });
-        let handle = PumpHandle { token: pump_token.clone(), task };
-        assert_eq!(pump_liveness(&connection, Some(&handle)), RuntimeState::Active);
+        let handle = PumpHandle {
+            token: pump_token.clone(),
+            task,
+        };
+        assert_eq!(
+            pump_liveness(&connection, Some(&handle)),
+            RuntimeState::Active
+        );
 
         // Finished: the pump's own scope stopped (its work is draining) even
         // though its task has not ended yet.
         pump_token.cancel();
-        assert_eq!(pump_liveness(&connection, Some(&handle)), RuntimeState::Finished);
+        assert_eq!(
+            pump_liveness(&connection, Some(&handle)),
+            RuntimeState::Finished
+        );
         drop(hold_tx);
 
         // Finished: the pump task ran to its end while its scope stayed live.
         let task = tokio::spawn(async { pump_outcome() });
-        let handle = PumpHandle { token: connection.child_token(), task };
+        let handle = PumpHandle {
+            token: connection.child_token(),
+            task,
+        };
         while !handle.task.is_finished() {
             tokio::task::yield_now().await;
         }
         assert!(!handle.token.is_cancelled());
-        assert_eq!(pump_liveness(&connection, Some(&handle)), RuntimeState::Finished);
+        assert_eq!(
+            pump_liveness(&connection, Some(&handle)),
+            RuntimeState::Finished
+        );
 
         // Cancelled: the connection scope fired first, regardless of the pump.
         let task = tokio::spawn(async { pump_outcome() });
-        let handle = PumpHandle { token: connection.child_token(), task };
+        let handle = PumpHandle {
+            token: connection.child_token(),
+            task,
+        };
         connection.cancel();
-        assert_eq!(pump_liveness(&connection, Some(&handle)), RuntimeState::Cancelled);
+        assert_eq!(
+            pump_liveness(&connection, Some(&handle)),
+            RuntimeState::Cancelled
+        );
         assert!(!pump_liveness(&connection, Some(&handle)).is_active());
+    }
+
+    #[tokio::test]
+    async fn active_pump_without_observer_supplies_primary_work_error() {
+        let fixture = crate::sync::test_support::connection_fixture().await;
+        let (runtime, _cancel) = unlink_runtime(&fixture);
+        runtime.attach_pump_for_test().await;
+
+        let health = runtime.health().await;
+        assert_eq!(health.runtime, RuntimeState::Active);
+        assert_eq!(
+            health.last_error.as_deref(),
+            Some("Local file observation is unavailable; reconnect the drive")
+        );
+
+        runtime.disconnect().await.unwrap();
+        fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn observer_absence_preserves_an_existing_primary_work_error() {
+        let fixture = crate::sync::test_support::connection_fixture().await;
+        let (runtime, _cancel) = unlink_runtime(&fixture);
+        runtime.attach_pump_for_test().await;
+        runtime.local_failure("the capture round failed and was recorded");
+
+        let health = runtime.health().await;
+        assert_eq!(health.runtime, RuntimeState::Active);
+        assert_eq!(
+            health.last_error.as_deref(),
+            Some("the capture round failed and was recorded")
+        );
+
+        runtime.disconnect().await.unwrap();
+        fixture.state.close().await.unwrap();
+    }
+
+    /// The remote of the incomplete-inventory regression: the catalog side
+    /// serves exactly the root-only committed catalog, the ordinary listing's
+    /// first page carries only managed control objects and every follow-up
+    /// page fails like a transport error until the test lets the walk finish.
+    /// Every other remote effect is refused, so any write in this scenario
+    /// fails the test instead of pretending success.
+    struct PartialInventoryRemote {
+        head: Option<crate::sync::remote::RemoteHead>,
+        records: Vec<(hfdrive_publication::MetadataRecord, bytes::Bytes)>,
+        listing_down: AtomicBool,
+        fail_second_head: bool,
+        head_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl PartialInventoryRemote {
+        async fn catalog(
+            workspace: WorkspaceId,
+            commit: hfdrive_core::ids::CommitId,
+            items: &[hfdrive_core::format::ItemRecord],
+        ) -> Self {
+            let (records, _catalog_root, head) =
+                crate::sync::test_support::committed_catalog(workspace, commit, items).await;
+            Self {
+                head: Some(head),
+                records,
+                listing_down: AtomicBool::new(true),
+                fail_second_head: false,
+                head_reads: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        /// Lets the listing's follow-up pages answer again: the next round's
+        /// walk covers the whole tree.
+        fn finish_walk(&self) {
+            self.listing_down.store(false, Ordering::SeqCst);
+        }
+    }
+
+    impl crate::sync::remote::RemoteOps for PartialInventoryRemote {
+        type Reader = crate::sync::test_support::UnusedReader;
+        type Events = crate::sync::test_support::UnusedEvents;
+        type OrdinaryReader = crate::sync::test_support::UnusedOrdinaryRead;
+
+        fn event_source(&self) -> Result<Self::Events, crate::sync::remote::RemoteError> {
+            Err(crate::sync::remote::RemoteError::Transport)
+        }
+
+        async fn read_head(
+            &self,
+            _: &CancellationToken,
+        ) -> Result<Option<crate::sync::remote::RemoteHead>, crate::sync::remote::RemoteError>
+        {
+            let read = self.head_reads.fetch_add(1, Ordering::Relaxed);
+            if self.fail_second_head && read == 1 {
+                return Err(crate::sync::remote::RemoteError::Transport);
+            }
+            Ok(self.head.clone())
+        }
+
+        async fn read_metadata(
+            &self,
+            record: hfdrive_publication::MetadataRecord,
+            _: &CancellationToken,
+        ) -> Result<bytes::Bytes, crate::sync::remote::RemoteError> {
+            self.records
+                .iter()
+                .find(|(key, _)| *key == record)
+                .map(|(_, body)| body.clone())
+                .ok_or(crate::sync::remote::RemoteError::RemoteContentUnavailable)
+        }
+
+        async fn list_ordinary(
+            &self,
+            cursor: Option<crate::sync::ordinary_remote::OrdinaryCursor>,
+            _: &CancellationToken,
+        ) -> Result<crate::sync::ordinary_remote::OrdinaryListing, crate::sync::remote::RemoteError>
+        {
+            use crate::sync::ordinary_remote::{OrdinaryCursor, OrdinaryEntry, OrdinaryListing};
+            if cursor.is_none() {
+                // Page one: only managed control objects, which never join
+                // the ordinary tree.
+                return Ok(OrdinaryListing {
+                    entries: vec![
+                        OrdinaryEntry {
+                            key: ".hfdrive/HEAD".to_owned(),
+                            size: 7,
+                            is_file: true,
+                            modified: None,
+                            content_id: None,
+                        },
+                        OrdinaryEntry {
+                            key: ".hfdrive/sync/entries/0000.json".to_owned(),
+                            size: 2,
+                            is_file: true,
+                            modified: None,
+                            content_id: None,
+                        },
+                    ],
+                    next: Some(OrdinaryCursor::new("page:2".to_owned())),
+                });
+            }
+            if self.listing_down.load(Ordering::SeqCst) {
+                // The page after the control-only first page fails like a
+                // transport error: the walk keeps page one and can never
+                // prove the rest of the tree.
+                return Err(crate::sync::remote::RemoteError::Transport);
+            }
+            Ok(OrdinaryListing {
+                entries: Vec::new(),
+                next: None,
+            })
+        }
+
+        async fn initialize(
+            &self,
+            _: hfdrive_publication::coordinator::PublicationCandidate,
+            _: &CancellationToken,
+        ) -> Result<hfdrive_publication::coordinator::InitOutcome, crate::sync::remote::RemoteError>
+        {
+            panic!("unexpected initialization in the partial-inventory scenario")
+        }
+
+        async fn publish(
+            &self,
+            _: &crate::sync::remote::RemoteHead,
+            _: hfdrive_publication::coordinator::PublicationCandidate,
+            _: &CancellationToken,
+        ) -> Result<hfdrive_publication::coordinator::PublishResult, crate::sync::remote::RemoteError>
+        {
+            panic!("unexpected publication in the partial-inventory scenario")
+        }
+
+        async fn resolve_uncertain(
+            &self,
+            _: &hfdrive_publication::coordinator::PublicationCandidate,
+            _: Option<hfdrive_publication::ancestry::AncestryCursor>,
+            _: &CancellationToken,
+        ) -> Result<
+            hfdrive_publication::coordinator::UncertainResolution,
+            crate::sync::remote::RemoteError,
+        > {
+            panic!("unexpected uncertain resolution in the partial-inventory scenario")
+        }
+
+        async fn find_committed_operation(
+            &self,
+            _: hfdrive_core::ids::CommitId,
+            _: hfdrive_core::ids::OperationId,
+            _: &CancellationToken,
+        ) -> Result<Option<hfdrive_core::ids::CommitId>, crate::sync::remote::RemoteError> {
+            panic!("unexpected operation search in the partial-inventory scenario")
+        }
+
+        async fn ingest_payload(
+            &self,
+            _: &hfdrive_core::storage::StableSnapshot,
+            _: &CancellationToken,
+        ) -> Result<hfdrive_hf::IngestionCheckpoint, crate::sync::remote::RemoteError> {
+            panic!("unexpected ingestion in the partial-inventory scenario")
+        }
+
+        async fn commit_payload_cas(
+            &self,
+            _: &hfdrive_core::storage::StableSnapshot,
+            _: &hfdrive_hf::IngestionCheckpoint,
+            _: &CancellationToken,
+        ) -> Result<hfdrive_hf::CasCommitCheckpoint, crate::sync::remote::RemoteError> {
+            panic!("unexpected CAS commit in the partial-inventory scenario")
+        }
+
+        async fn bind_payload(
+            &self,
+            _: &hfdrive_core::storage::StableSnapshot,
+            _: &hfdrive_hf::CasCommitCheckpoint,
+            _: &CancellationToken,
+        ) -> Result<hfdrive_core::storage::ObjectRef, crate::sync::remote::RemoteError> {
+            panic!("unexpected payload binding in the partial-inventory scenario")
+        }
+
+        async fn open_range(
+            &self,
+            _: &hfdrive_core::storage::ObjectRef,
+            _: hfdrive_core::storage::ByteRange,
+            _: &hfdrive_hf::RangeCache,
+            _: &CancellationToken,
+        ) -> Result<Self::Reader, crate::sync::remote::RemoteError> {
+            panic!("unexpected range open in the partial-inventory scenario")
+        }
+
+        async fn probe_read(
+            &self,
+            _: &CancellationToken,
+        ) -> Result<(), crate::sync::remote::RemoteError> {
+            panic!("unexpected read probe in the partial-inventory scenario")
+        }
+
+        async fn probe_write(
+            &self,
+            _: &CancellationToken,
+        ) -> Result<(), crate::sync::remote::RemoteError> {
+            panic!("unexpected write probe in the partial-inventory scenario")
+        }
+
+        async fn observe_ordinary(
+            &self,
+            _: &hfdrive_core::storage::OrdinaryPath,
+            _: &CancellationToken,
+        ) -> Result<
+            Option<crate::sync::ordinary_remote::OrdinaryObject>,
+            crate::sync::remote::RemoteError,
+        > {
+            panic!("unexpected ordinary observation in the partial-inventory scenario")
+        }
+
+        async fn open_ordinary(
+            &self,
+            _: &hfdrive_core::storage::OrdinaryPath,
+            _: &CancellationToken,
+        ) -> Result<Self::OrdinaryReader, crate::sync::remote::RemoteError> {
+            panic!("unexpected ordinary read in the partial-inventory scenario")
+        }
+
+        async fn write_ordinary(
+            &self,
+            _: &hfdrive_core::storage::OrdinaryPath,
+            _: crate::sync::ordinary_remote::OrdinaryGuard,
+            _: &hfdrive_core::storage::StableSnapshot,
+            _: &CancellationToken,
+        ) -> Result<
+            crate::sync::ordinary_remote::OrdinaryWriteOutcome,
+            crate::sync::remote::RemoteError,
+        > {
+            panic!("unexpected ordinary write in the partial-inventory scenario")
+        }
+
+        async fn read_sync_record(
+            &self,
+            _: &hfdrive_core::storage::OrdinaryPath,
+            _: &CancellationToken,
+        ) -> Result<
+            Option<crate::sync::ordinary_remote::SyncRecord>,
+            crate::sync::remote::RemoteError,
+        > {
+            panic!("unexpected sync-record read in the partial-inventory scenario")
+        }
+
+        async fn write_sync_record(
+            &self,
+            _: &hfdrive_core::storage::OrdinaryPath,
+            _: crate::sync::ordinary_remote::OrdinaryGuard,
+            _: bytes::Bytes,
+            _: &CancellationToken,
+        ) -> Result<
+            crate::sync::ordinary_remote::OrdinaryWriteOutcome,
+            crate::sync::remote::RemoteError,
+        > {
+            panic!("unexpected sync-record write in the partial-inventory scenario")
+        }
+    }
+
+    /// A second-page listing failure returns partial inventory: the first
+    /// page carried only managed control objects, so no candidate stepped and
+    /// no drift was counted, yet the pages the listing never returned are
+    /// unknown. Zero known drift must never project `UpToDate` — the health
+    /// keeps a work error (the input that keeps the status projection off
+    /// `UpToDate`) until a complete ordinary pass succeeds.
+    #[tokio::test]
+    async fn control_only_first_page_with_a_listing_failure_never_projects_up_to_date() {
+        use crate::sync::plan;
+        use crate::sync::test_support::connection_fixture;
+        use hfdrive_core::format::{ItemKind, ItemRecord};
+        let fixture = connection_fixture().await;
+        let revision = OperationId::new();
+        let applied = hfdrive_core::ids::CommitId::new();
+        let root = ItemRecord {
+            item_id: fixture.root_item,
+            parent_id: None,
+            name: String::new(),
+            kind: ItemKind::Directory,
+            item_revision: revision,
+            content_version_id: None,
+            deleted: false,
+            content_operation: revision,
+            location_operation: revision,
+            deletion_operation: None,
+        };
+        let records = std::slice::from_ref(&root);
+        plan::record_common_bases(&fixture.account, fixture.connection, applied, records)
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(
+                fixture.connection,
+                hfdrive_state::BaselineKind::Applied,
+                Some(applied),
+            )
+            .await
+            .unwrap();
+        let remote = PartialInventoryRemote::catalog(fixture.workspace, applied, records).await;
+        let cancel = CancellationToken::new();
+        let (_notifications, receiver) = mpsc::channel(1);
+        let runtime = ConnectionRuntime::start(
+            ConnectionConfig {
+                connection_id: fixture.connection,
+                workspace: fixture.workspace,
+                root_item_id: fixture.root_item,
+                device_id: DeviceId::new(),
+                root: fixture.root.clone(),
+                staging_dir: fixture.directory.path().join("snapshots"),
+                recovery_dir: fixture.directory.path().join("recovery"),
+                mode: hfdrive_state::ConnectionMode::Writable,
+                start_paused: true,
+            },
+            fixture.account.clone(),
+            remote,
+            Arc::new(Scheduler::new(Default::default())),
+            Arc::new(crate::sync::activity::ActivityRegistry::new()),
+            cancel.clone(),
+            receiver,
+        );
+        runtime.resume();
+        runtime.drive().await;
+
+        // The catalog held only the root and the listing's first page held
+        // only control objects: zero known drift over an inventory whose
+        // remaining pages were never returned.
+        let health = runtime.health().await;
+        assert_eq!(
+            health.pending_files + health.dirty_files + health.conflict_files,
+            0
+        );
+        assert!(
+            health.ordinary_incomplete,
+            "the projection carries the incomplete inventory"
+        );
+        assert_eq!(
+            health.last_error.as_deref(),
+            Some(
+                "the ordinary inventory walk is incomplete: pages the listing never returned may hold unknown changes and the walk retries"
+            ),
+        );
+
+        // A completed local scan proves nothing about the remote tree and
+        // never lifts the incompleteness.
+        runtime.start_observer().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !runtime.local_ready.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let health = runtime.health().await;
+        assert_eq!(
+            health.last_error.as_deref(),
+            Some(
+                "the ordinary inventory walk is incomplete: pages the listing never returned may hold unknown changes and the walk retries"
+            ),
+        );
+
+        // The walk completes: only then may the projection clear.
+        runtime.remote().finish_walk();
+        runtime.drive().await;
+        let health = runtime.health().await;
+        assert!(!health.ordinary_incomplete);
+        assert!(health.last_error.is_none());
+
+        cancel.cancel();
+        runtime.disconnect().await.unwrap();
+        fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_second_head_does_not_complete_last_recovered_move() {
+        use crate::sync::plan;
+        use crate::sync::publish::CandidateBundle;
+        use crate::sync::test_support::{committed_catalog, connection_fixture};
+        use hfdrive_core::format::{ItemKind, ItemRecord};
+        let fixture = connection_fixture().await;
+        let initial = hfdrive_core::ids::CommitId::new();
+        let candidate = hfdrive_core::ids::CommitId::new();
+        let revision = OperationId::new();
+        let operation = OperationId::new();
+        let version = VersionId::new();
+        let root = ItemRecord {
+            item_id: fixture.root_item,
+            parent_id: None,
+            name: String::new(),
+            kind: ItemKind::Directory,
+            item_revision: revision,
+            content_version_id: None,
+            deleted: false,
+            content_operation: revision,
+            location_operation: revision,
+            deletion_operation: None,
+        };
+        let file = ItemRecord {
+            item_id: ItemId::new(),
+            parent_id: Some(fixture.root_item),
+            name: "old.txt".to_owned(),
+            kind: ItemKind::File,
+            item_revision: revision,
+            content_version_id: Some(version),
+            deleted: false,
+            content_operation: revision,
+            location_operation: revision,
+            deletion_operation: None,
+        };
+        plan::record_common_bases(
+            &fixture.account,
+            fixture.connection,
+            initial,
+            &[root.clone(), file.clone()],
+        )
+        .await
+        .unwrap();
+        fixture
+            .account
+            .set_baseline(
+                fixture.connection,
+                hfdrive_state::BaselineKind::Applied,
+                Some(initial),
+            )
+            .await
+            .unwrap();
+        let moved = ItemRecord {
+            name: "moved.txt".to_owned(),
+            item_revision: operation,
+            location_operation: operation,
+            ..file.clone()
+        };
+        let (mut records, _catalog, head) =
+            committed_catalog(fixture.workspace, candidate, &[root.clone(), moved]).await;
+        let mut commit = None;
+        for (record, body) in &mut records {
+            if *record == hfdrive_publication::MetadataRecord::Commit(candidate) {
+                let mut body_commit = hfdrive_core::format::from_commit_bytes(body).unwrap();
+                body_commit.parent_commit_id = Some(initial);
+                body_commit.operation_ids = vec![operation];
+                *body = hfdrive_core::format::to_commit_bytes(&body_commit)
+                    .unwrap()
+                    .into();
+                commit = Some(body_commit);
+            }
+        }
+        let bundle = CandidateBundle {
+            head: serde_json::to_value(&head.head).unwrap(),
+            commit: serde_json::to_value(commit.unwrap()).unwrap(),
+            versions: Vec::new(),
+        };
+        let entry = intent_entry(
+            fixture.connection,
+            operation,
+            Some(file.item_id),
+            Some(initial),
+            None,
+            1,
+            &SyncIntent::Move {
+                item_id: *file.item_id.as_uuid(),
+                parent_id: *fixture.root_item.as_uuid(),
+                name: "moved.txt".to_owned(),
+            },
+        )
+        .unwrap();
+        fixture.account.record_outbox(entry).await.unwrap();
+        for transition in [
+            hfdrive_state::OutboxTransition::MetadataReady {
+                candidate_commit: candidate,
+                candidate_head_json: serde_json::to_value(bundle).unwrap(),
+                expected_etag: "\"candidate\"".to_owned(),
+            },
+            hfdrive_state::OutboxTransition::PublishUnknown {
+                retry_class: hfdrive_state::RetryClass::None,
+                next_attempt_at_ms: None,
+            },
+            hfdrive_state::OutboxTransition::Published,
+            hfdrive_state::OutboxTransition::LocalApplyPending,
+        ] {
+            fixture
+                .account
+                .transition_outbox(fixture.connection, operation, transition)
+                .await
+                .unwrap();
+        }
+        let mut remote =
+            PartialInventoryRemote::catalog(fixture.workspace, candidate, &[root]).await;
+        // Replace the constructor's catalog with the exact candidate evidence;
+        // only its two HEAD reads matter in this recovery window.
+        remote.head = Some(head);
+        remote.records = records;
+        remote.fail_second_head = true;
+        let cancel = CancellationToken::new();
+        let (_notifications, receiver) = mpsc::channel(1);
+        let runtime = ConnectionRuntime::start(
+            ConnectionConfig {
+                connection_id: fixture.connection,
+                workspace: fixture.workspace,
+                root_item_id: fixture.root_item,
+                device_id: DeviceId::new(),
+                root: fixture.root.clone(),
+                staging_dir: fixture.directory.path().join("snapshots"),
+                recovery_dir: fixture.directory.path().join("recovery"),
+                mode: hfdrive_state::ConnectionMode::Writable,
+                start_paused: true,
+            },
+            fixture.account.clone(),
+            remote,
+            Arc::new(Scheduler::new(Default::default())),
+            Arc::new(crate::sync::activity::ActivityRegistry::new()),
+            cancel.clone(),
+            receiver,
+        );
+        runtime.resume();
+        runtime.drive().await;
+
+        assert_eq!(runtime.remote().head_reads.load(Ordering::Relaxed), 2);
+        let pending = fixture
+            .account
+            .outbox_entry(fixture.connection, operation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.state, OutboxState::LocalApplyPending);
+        assert_eq!(pending.candidate_commit, Some(candidate));
+        assert!(pending.candidate_head_json.is_some());
+        assert_eq!(
+            fixture
+                .account
+                .baseline(fixture.connection)
+                .await
+                .unwrap()
+                .applied_commit,
+            Some(initial)
+        );
+        cancel.cancel();
+        runtime.disconnect().await.unwrap();
+        fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn skipped_round_preserves_incomplete_inventory_and_refresh_retry() {
+        use crate::sync::plan;
+        use crate::sync::test_support::connection_fixture;
+        use hfdrive_core::format::{ItemKind, ItemRecord};
+        let fixture = connection_fixture().await;
+        let revision = OperationId::new();
+        let applied = hfdrive_core::ids::CommitId::new();
+        let root = ItemRecord {
+            item_id: fixture.root_item,
+            parent_id: None,
+            name: String::new(),
+            kind: ItemKind::Directory,
+            item_revision: revision,
+            content_version_id: None,
+            deleted: false,
+            content_operation: revision,
+            location_operation: revision,
+            deletion_operation: None,
+        };
+        let records = std::slice::from_ref(&root);
+        plan::record_common_bases(&fixture.account, fixture.connection, applied, records)
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(
+                fixture.connection,
+                hfdrive_state::BaselineKind::Applied,
+                Some(applied),
+            )
+            .await
+            .unwrap();
+        let remote = PartialInventoryRemote::catalog(fixture.workspace, applied, records).await;
+        let cancel = CancellationToken::new();
+        let (_notifications, receiver) = mpsc::channel(1);
+        let runtime = ConnectionRuntime::start(
+            ConnectionConfig {
+                connection_id: fixture.connection,
+                workspace: fixture.workspace,
+                root_item_id: fixture.root_item,
+                device_id: DeviceId::new(),
+                root: fixture.root.clone(),
+                staging_dir: fixture.directory.path().join("snapshots"),
+                recovery_dir: fixture.directory.path().join("recovery"),
+                mode: hfdrive_state::ConnectionMode::Writable,
+                start_paused: true,
+            },
+            fixture.account.clone(),
+            remote,
+            Arc::new(Scheduler::new(Default::default())),
+            Arc::new(crate::sync::activity::ActivityRegistry::new()),
+            cancel.clone(),
+            receiver,
+        );
+        runtime.resume();
+        runtime.drive().await;
+        assert!(runtime.health().await.ordinary_incomplete);
+
+        // An unbound replacement forces run_round to return before its HEAD
+        // read. Its retry timer keeps upload_pass from binding it first.
+        let item = local_item(&fixture, "blocked.txt").await;
+        std::fs::write(fixture.root.join("blocked.txt"), b"blocked").unwrap();
+        let action_id = hfdrive_core::ids::ActionId::new();
+        fixture
+            .account
+            .record_local_action(hfdrive_state::LocalAction {
+                connection_id: fixture.connection,
+                action_id,
+                item_id: Some(item),
+                kind: hfdrive_state::LocalActionKind::UpdatePlaceholder,
+                expected_file_id: None,
+                expected_generation: Some(0),
+                expected_usn: None,
+                old_version: None,
+                new_version: None,
+                source_path: Some("blocked.txt".into()),
+                target_path: Some("blocked.txt".into()),
+                recovery_path: None,
+                state: LocalActionState::Requeued,
+            })
+            .await
+            .unwrap();
+        let ctx = runtime.round_context(&cancel);
+        assert_eq!(
+            crate::sync::publish::execute_pending_actions(&ctx)
+                .await
+                .unwrap()
+                .requeued,
+            1
+        );
+        let replacement = OperationId::from_uuid(*action_id.as_uuid()).unwrap();
+        for transition in [
+            hfdrive_state::OutboxTransition::MetadataReady {
+                candidate_commit: hfdrive_core::ids::CommitId::new(),
+                candidate_head_json: serde_json::json!({}),
+                expected_etag: "\"fixture\"".to_owned(),
+            },
+            hfdrive_state::OutboxTransition::PublishUnknown {
+                retry_class: hfdrive_state::RetryClass::Backoff,
+                next_attempt_at_ms: Some(now_ms() + 60_000),
+            },
+        ] {
+            fixture
+                .account
+                .transition_outbox(fixture.connection, replacement, transition)
+                .await
+                .unwrap();
+        }
+        let invalidated = fixture
+            .account
+            .record_head_invalidation(fixture.connection, Some("skipped".to_owned()))
+            .await
+            .unwrap();
+        assert!(invalidated.pending_head_refresh);
+        runtime.drive().await;
+        let health = runtime.health().await;
+        assert!(health.ordinary_incomplete);
+        assert_eq!(
+            health.last_error.as_deref(),
+            Some(ConnectionRuntime::<PartialInventoryRemote>::ORDINARY_INVENTORY_INCOMPLETE)
+        );
+        assert!(runtime.reconcile_requested.load(Ordering::Acquire));
+        assert!(
+            fixture
+                .account
+                .scan_state(fixture.connection)
+                .await
+                .unwrap()
+                .unwrap()
+                .pending_head_refresh,
+            "a round without HEAD/inventory observation cannot acknowledge the refresh"
+        );
+
+        // Remove only this artificial blocker, then prove that the retained
+        // retry reaches a complete walk and clears both warning and refresh.
+        let database = hfdrive_state::StatePaths::new(fixture.directory.path().join("state"))
+            .account(fixture.account.account_key())
+            .database();
+        let raw = rusqlite::Connection::open(database).unwrap();
+        raw.execute_batch("DELETE FROM local_actions; DELETE FROM outbox;")
+            .unwrap();
+        drop(raw);
+        runtime.remote().finish_walk();
+        runtime.drive().await;
+        let health = runtime.health().await;
+        assert!(!health.ordinary_incomplete);
+        assert!(health.last_error.is_none());
+        assert!(
+            !fixture
+                .account
+                .scan_state(fixture.connection)
+                .await
+                .unwrap()
+                .unwrap()
+                .pending_head_refresh
+        );
+        cancel.cancel();
+        runtime.disconnect().await.unwrap();
+        fixture.state.close().await.unwrap();
     }
 
     // ---- unlink safety regressions ---------------------------
@@ -3232,7 +5538,10 @@ mod tests {
     /// Builds one runtime over the real fixture, paused so no remote work runs.
     fn unlink_runtime(
         fixture: &crate::sync::test_support::TestConnection,
-    ) -> (Arc<ConnectionRuntime<crate::sync::test_support::HeadOnlyRemote>>, CancellationToken) {
+    ) -> (
+        Arc<ConnectionRuntime<crate::sync::test_support::HeadOnlyRemote>>,
+        CancellationToken,
+    ) {
         let cancel = CancellationToken::new();
         let (_notifications, receiver) = mpsc::channel(1);
         let runtime = ConnectionRuntime::start(
@@ -3315,8 +5624,16 @@ mod tests {
     async fn abandon_unavailable_never_deletes_dirty_or_conflicted_entries() {
         use crate::sync::test_support::connection_fixture;
         let fixture = connection_fixture().await;
-        std::fs::write(fixture.root.join("dirty.txt"), b"unsynchronized local bytes").unwrap();
-        std::fs::write(fixture.root.join("conflicted.txt"), b"competing local bytes").unwrap();
+        std::fs::write(
+            fixture.root.join("dirty.txt"),
+            b"unsynchronized local bytes",
+        )
+        .unwrap();
+        std::fs::write(
+            fixture.root.join("conflicted.txt"),
+            b"competing local bytes",
+        )
+        .unwrap();
         let dirty_item = local_item(&fixture, "dirty.txt").await;
         let conflicted_item = local_item(&fixture, "conflicted.txt").await;
         let (runtime, cancel) = unlink_runtime(&fixture);
@@ -3329,7 +5646,10 @@ mod tests {
             .unwrap();
         let error = runtime
             .abandon_unavailable(
-                &abandon_plan(fixture.connection, unlink_entry(&fixture.root, dirty_item, "dirty.txt")),
+                &abandon_plan(
+                    fixture.connection,
+                    unlink_entry(&fixture.root, dirty_item, "dirty.txt"),
+                ),
                 true,
             )
             .await
@@ -3381,11 +5701,16 @@ mod tests {
         );
 
         // The plan-level partial-files precondition refuses everything.
-        let mut plan = abandon_plan(fixture.connection, unlink_entry(&fixture.root, dirty_item, "dirty.txt"));
+        let mut plan = abandon_plan(
+            fixture.connection,
+            unlink_entry(&fixture.root, dirty_item, "dirty.txt"),
+        );
         plan.partial_files = 1;
         let error = runtime.abandon_unavailable(&plan, true).await.unwrap_err();
         assert!(
-            error.reason.contains("partially resident files cannot be abandoned"),
+            error
+                .reason
+                .contains("partially resident files cannot be abandoned"),
             "a partially resident file always blocks the lossy removal: {error:?}"
         );
 
@@ -3401,7 +5726,11 @@ mod tests {
     async fn abandon_unavailable_refuses_entries_that_are_no_longer_owned_placeholders() {
         use crate::sync::test_support::connection_fixture;
         let fixture = connection_fixture().await;
-        std::fs::write(fixture.root.join("foreign.txt"), b"not this connection's placeholder").unwrap();
+        std::fs::write(
+            fixture.root.join("foreign.txt"),
+            b"not this connection's placeholder",
+        )
+        .unwrap();
         let item = local_item(&fixture, "foreign.txt").await;
         let (runtime, cancel) = unlink_runtime(&fixture);
 
@@ -3428,25 +5757,45 @@ mod tests {
 
     #[tokio::test]
     async fn live_unlink_preserves_files_in_a_registered_root() {
-        use crate::sync::{engine::{EngineConfig, SyncEngine, UnlinkMode, UnlinkOutcome}, registry, test_support::connection_fixture};
-        use hfdrive_windows::filesystem::{RootContext, validate_sync_root, volume::placeholder_state};
+        use crate::sync::{
+            engine::{EngineConfig, SyncEngine, UnlinkMode, UnlinkOutcome},
+            registry,
+            test_support::connection_fixture,
+        };
+        use hfdrive_windows::filesystem::{
+            RootContext, validate_sync_root, volume::placeholder_state,
+        };
 
         let fixture = connection_fixture().await;
         let file = fixture.root.join("keep.txt");
         let bytes = b"keep these resident bytes";
         std::fs::write(&file, bytes).unwrap();
         local_item(&fixture, "keep.txt").await;
-        let validated = validate_sync_root(&fixture.root, &RootContext {
-            state_dir: fixture.directory.path().join("state"),
-            configured_roots: Vec::new(),
-            existing_sync_root_id: None,
-        }).unwrap();
+        let validated = validate_sync_root(
+            &fixture.root,
+            &RootContext {
+                state_dir: fixture.directory.path().join("state"),
+                configured_roots: Vec::new(),
+                existing_sync_root_id: None,
+            },
+        )
+        .unwrap();
         let pipe = hfdrive_windows::ipc::current_pipe_name().unwrap();
-        let sid = pipe.strip_prefix(r"\\.\pipe\LOCAL\HFDrive.")
-            .and_then(|name| name.strip_suffix(".v1")).unwrap();
+        let sid = pipe
+            .strip_prefix(r"\\.\pipe\LOCAL\HFDrive.")
+            .and_then(|name| name.strip_suffix(".v1"))
+            .unwrap();
         let (runtime, cancel) = unlink_runtime(&fixture);
-        registry::register_connection(&fixture.account, fixture.connection, &validated, sid,
-            "HF Drive unlink regression", env!("CARGO_PKG_VERSION")).await.unwrap();
+        registry::register_connection(
+            &fixture.account,
+            fixture.connection,
+            &validated,
+            sid,
+            "HF Drive unlink regression",
+            env!("CARGO_PKG_VERSION"),
+        )
+        .await
+        .unwrap();
         let connected = registry::connect_root(&validated, fixture.workspace);
         let connected = match connected {
             Ok(connected) => connected,
@@ -3474,8 +5823,11 @@ mod tests {
         let removal = async {
             let mode = UnlinkMode::SafeRemove;
             let preview = engine.prepare_unlink(fixture.connection, mode).await?;
-            engine.execute_unlink(fixture.connection, &preview, mode).await
-        }.await;
+            engine
+                .execute_unlink(fixture.connection, &preview, mode)
+                .await
+        }
+        .await;
         let still_registered = hfdrive_windows::cfapi::sync_root_registered_at_path(&fixture.root);
         let still_configured = fixture.account.get_connection(fixture.connection).await;
         let drained = engine.drain().await;
@@ -3488,11 +5840,19 @@ mod tests {
 
         let root = registered_root.unwrap();
         let flags = placeholder_state(root.identity.attributes, root.identity.reparse_tag);
-        assert!(flags.is_placeholder() && flags.is_sync_root(),
-            "this must exercise the root's Windows-owned placeholder metadata");
+        assert!(
+            flags.is_placeholder() && flags.is_sync_root(),
+            "this must exercise the root's Windows-owned placeholder metadata"
+        );
         assert_eq!(removal.unwrap(), UnlinkOutcome::Unlinked);
-        assert!(!still_registered.unwrap(), "safe removal must unregister the root");
-        assert!(still_configured.unwrap().is_none(), "safe removal must delete the durable binding");
+        assert!(
+            !still_registered.unwrap(),
+            "safe removal must unregister the root"
+        );
+        assert!(
+            still_configured.unwrap().is_none(),
+            "safe removal must delete the durable binding"
+        );
         assert_eq!(std::fs::read(file).unwrap(), bytes);
     }
 
@@ -3508,14 +5868,19 @@ mod tests {
         let (runtime, cancel) = unlink_runtime(&fixture);
 
         // Ordinary files are not managed placeholder residue.
-        runtime.live_residue(&[]).expect("a root holding only ordinary files is clean");
+        runtime
+            .live_residue(&[])
+            .expect("a root holding only ordinary files is clean");
 
         // A reviewed abandoned entry that is still on disk blocks unregistration.
         let entry = unlink_entry(&fixture.root, item, "notes.txt");
         let error = runtime
             .live_residue(std::slice::from_ref(&entry))
             .expect_err("a live abandoned entry must block unregistration");
-        assert_eq!(error.reason, "an abandoned entry is still present after removal");
+        assert_eq!(
+            error.reason,
+            "an abandoned entry is still present after removal"
+        );
         assert_eq!(error.files, vec!["notes.txt".to_owned()]);
 
         // Once it is verifiably gone the scan completes and the gate passes.
@@ -3536,7 +5901,11 @@ mod tests {
     async fn dirty_bytes_are_preserved_as_verified_recovery_copies_before_lossy_work() {
         use crate::sync::test_support::connection_fixture;
         let fixture = connection_fixture().await;
-        std::fs::write(fixture.root.join("dirty.txt"), b"unsynchronized local bytes").unwrap();
+        std::fs::write(
+            fixture.root.join("dirty.txt"),
+            b"unsynchronized local bytes",
+        )
+        .unwrap();
         std::fs::write(fixture.root.join("clean.txt"), b"already synchronized").unwrap();
         let dirty_item = local_item(&fixture, "dirty.txt").await;
         local_item(&fixture, "clean.txt").await;
@@ -3548,7 +5917,11 @@ mod tests {
         let (runtime, cancel) = unlink_runtime(&fixture);
 
         let preserved = runtime.preserve_dirty_before_removal().await.unwrap();
-        assert_eq!(preserved, vec!["dirty.txt".to_owned()], "only unsynchronized content is exported");
+        assert_eq!(
+            preserved,
+            vec!["dirty.txt".to_owned()],
+            "only unsynchronized content is exported"
+        );
         assert_eq!(
             std::fs::read(fixture.root.join("dirty.txt")).unwrap(),
             b"unsynchronized local bytes",
@@ -3578,7 +5951,10 @@ mod tests {
         let digest = Sha256::digest(&copied);
         let mut expected = [0u8; 32];
         expected.copy_from_slice(&digest);
-        assert_eq!(record.sha256, expected, "the recovery copy is hash-verified against the preserved bytes");
+        assert_eq!(
+            record.sha256, expected,
+            "the recovery copy is hash-verified against the preserved bytes"
+        );
         assert_eq!(record.size, copied.len() as u64);
         assert_eq!(record.label, "dirty.txt");
 
@@ -3594,10 +5970,9 @@ mod tests {
         let (runtime, _cancel) = unlink_runtime(&fixture);
         fixture.state.close().await.unwrap();
         assert!(
-            <ConnectionRuntime<HeadOnlyRemote> as crate::sync::cfapi_pump::PumpHost<HeadOnlyRemote>>::is_dirty(
-                &*runtime,
-                ItemId::new(),
-            )
+            <ConnectionRuntime<HeadOnlyRemote> as crate::sync::cfapi_pump::PumpHost<
+                HeadOnlyRemote,
+            >>::is_dirty(&*runtime, ItemId::new(),)
             .await,
             "a cleanliness query error must preserve the file"
         );
@@ -3610,14 +5985,21 @@ mod tests {
         let fixture = connection_fixture().await;
         let (runtime, _cancel) = unlink_runtime(&fixture);
         fixture.state.close().await.unwrap();
-        let observed = <ConnectionRuntime<HeadOnlyRemote> as crate::sync::cfapi_pump::PumpHost<HeadOnlyRemote>>::observe(
+        let observed = <ConnectionRuntime<HeadOnlyRemote> as crate::sync::cfapi_pump::PumpHost<
+            HeadOnlyRemote,
+        >>::observe(
             &*runtime,
             vec![crate::sync::observe::RawObservation {
                 relative_path: PathBuf::from("missing.txt"),
                 action: hfdrive_windows::filesystem::WatchAction::Removed,
             }],
-        ).await;
-        assert_eq!(observed, Err(()), "a failed durable observation must reach the ACK path");
+        )
+        .await;
+        assert_eq!(
+            observed,
+            Err(()),
+            "a failed durable observation must reach the ACK path"
+        );
         assert!(runtime.persistence_failed.load(Ordering::Acquire));
         runtime.disconnect().await.unwrap();
     }
@@ -3629,10 +6011,9 @@ mod tests {
         let (runtime, _cancel) = unlink_runtime(&fixture);
         let item = local_item(&fixture, "unobserved.txt").await;
         assert!(
-            <ConnectionRuntime<HeadOnlyRemote> as crate::sync::cfapi_pump::PumpHost<HeadOnlyRemote>>::is_dirty(
-                &*runtime,
-                item,
-            )
+            <ConnectionRuntime<HeadOnlyRemote> as crate::sync::cfapi_pump::PumpHost<
+                HeadOnlyRemote,
+            >>::is_dirty(&*runtime, item,)
             .await,
             "missing cleanliness evidence requires preservation before deletion"
         );
@@ -3654,19 +6035,40 @@ mod tests {
             scan_epoch: 0,
         };
         assert!(!dirty_or_stale(&observation, true, Some(41)));
-        assert!(dirty_or_stale(&observation, false, Some(41)), "out-of-sync content is dirty");
-        assert!(dirty_or_stale(&observation, true, Some(42)), "a stale observed USN is dirty");
-        assert!(dirty_or_stale(&observation, true, None), "missing current USN evidence is dirty");
-        assert!(dirty_or_stale(
-            &hfdrive_state::LocalObservation { observed_usn: None, ..observation.clone() },
-            true,
-            None,
-        ), "missing durable USN evidence is dirty");
-        assert!(dirty_or_stale(
-            &hfdrive_state::LocalObservation { dirty: true, ..observation },
-            true,
-            Some(41),
-        ), "the durable dirty flag remains authoritative");
+        assert!(
+            dirty_or_stale(&observation, false, Some(41)),
+            "out-of-sync content is dirty"
+        );
+        assert!(
+            dirty_or_stale(&observation, true, Some(42)),
+            "a stale observed USN is dirty"
+        );
+        assert!(
+            dirty_or_stale(&observation, true, None),
+            "missing current USN evidence is dirty"
+        );
+        assert!(
+            dirty_or_stale(
+                &hfdrive_state::LocalObservation {
+                    observed_usn: None,
+                    ..observation.clone()
+                },
+                true,
+                None,
+            ),
+            "missing durable USN evidence is dirty"
+        );
+        assert!(
+            dirty_or_stale(
+                &hfdrive_state::LocalObservation {
+                    dirty: true,
+                    ..observation
+                },
+                true,
+                Some(41),
+            ),
+            "the durable dirty flag remains authoritative"
+        );
     }
 
     #[test]
@@ -3674,12 +6076,17 @@ mod tests {
         let error = recovery_live_state(Err(hfdrive_windows::filesystem::FsError::Win32 {
             operation: "test metadata query",
             code: 5,
-        })).unwrap_err();
-        assert!(matches!(error, PublishError::LocalApply("recovery action metadata could not be read")));
+        }))
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            PublishError::LocalApply("recovery action metadata could not be read")
+        ));
         assert!(matches!(
             recovery_live_state(Err(hfdrive_windows::filesystem::FsError::NotFound {
                 path: PathBuf::from("already-gone.txt"),
-            })).unwrap(),
+            }))
+            .unwrap(),
             crate::sync::apply::Probe::Missing
         ));
     }
@@ -3708,11 +6115,17 @@ mod tests {
             None,
             None,
             0,
-            &SyncIntent::Delete { item_id: *item_id.as_uuid() },
+            &SyncIntent::Delete {
+                item_id: *item_id.as_uuid(),
+            },
         )
         .unwrap();
         let operation = entry.operation_id;
-        fixture.account.record_observed_work(None, entry, None).await.unwrap();
+        fixture
+            .account
+            .record_observed_work(None, entry, None)
+            .await
+            .unwrap();
         for transition in [
             hfdrive_state::OutboxTransition::MetadataReady {
                 candidate_commit: hfdrive_core::ids::CommitId::new(),
@@ -3722,16 +6135,29 @@ mod tests {
             hfdrive_state::OutboxTransition::Published,
             hfdrive_state::OutboxTransition::LocalApplyPending,
         ] {
-            fixture.account.transition_outbox(fixture.connection, operation, transition).await.unwrap();
+            fixture
+                .account
+                .transition_outbox(fixture.connection, operation, transition)
+                .await
+                .unwrap();
         }
         let (runtime, _cancel) = unlink_runtime(&fixture);
         crate::sync::cfapi_pump::PumpHost::void_delete_intents_for_present_items(&*runtime).await;
         assert_eq!(
-            fixture.account.outbox_entry(fixture.connection, operation).await.unwrap().unwrap().state,
+            fixture
+                .account
+                .outbox_entry(fixture.connection, operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
             OutboxState::Complete
         );
         assert!(!runtime.persistence_failed.load(Ordering::Acquire));
-        assert_eq!(std::fs::read(fixture.root.join("present.txt")).unwrap(), b"local bytes remain");
+        assert_eq!(
+            std::fs::read(fixture.root.join("present.txt")).unwrap(),
+            b"local bytes remain"
+        );
         runtime.disconnect().await.unwrap();
         fixture.state.close().await.unwrap();
     }
@@ -3741,10 +6167,22 @@ mod tests {
         use crate::sync::test_support::connection_fixture;
         let fixture = connection_fixture().await;
         let (runtime, cancel) = unlink_runtime(&fixture);
-        assert!(runtime.worker.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some());
+        assert!(
+            runtime
+                .worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some()
+        );
         runtime.disconnect().await.unwrap();
         assert!(cancel.is_cancelled());
-        assert!(runtime.worker.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_none());
+        assert!(
+            runtime
+                .worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none()
+        );
         fixture.state.close().await.unwrap();
     }
 
@@ -3756,25 +6194,37 @@ mod tests {
         std::fs::write(fixture.root.join(source), b"committed provider bytes").unwrap();
         let item_id = local_item(fixture, source).await;
         let live = query_file_state(&fixture.root.join(source)).unwrap();
-        fixture.account.record_local_action(hfdrive_state::LocalAction {
-            connection_id: fixture.connection,
-            action_id: hfdrive_core::ids::ActionId::new(),
-            item_id: Some(item_id),
-            kind: if target.is_some() {
-                hfdrive_state::LocalActionKind::Rename
-            } else {
-                hfdrive_state::LocalActionKind::DeletePlaceholder
-            },
-            expected_file_id: Some(live.identity.file_id.iter().map(|byte| format!("{byte:02x}")).collect()),
-            expected_generation: Some(0),
-            expected_usn: Some(u64::try_from(live.usn.expect("NTFS echo fixture requires a USN")).unwrap()),
-            old_version: None,
-            new_version: None,
-            source_path: Some(PathBuf::from(source)),
-            target_path: target.map(PathBuf::from),
-            recovery_path: None,
-            state: LocalActionState::Pending,
-        }).await.unwrap()
+        fixture
+            .account
+            .record_local_action(hfdrive_state::LocalAction {
+                connection_id: fixture.connection,
+                action_id: hfdrive_core::ids::ActionId::new(),
+                item_id: Some(item_id),
+                kind: if target.is_some() {
+                    hfdrive_state::LocalActionKind::Rename
+                } else {
+                    hfdrive_state::LocalActionKind::DeletePlaceholder
+                },
+                expected_file_id: Some(
+                    live.identity
+                        .file_id
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect(),
+                ),
+                expected_generation: Some(0),
+                expected_usn: Some(
+                    u64::try_from(live.usn.expect("NTFS echo fixture requires a USN")).unwrap(),
+                ),
+                old_version: None,
+                new_version: None,
+                source_path: Some(PathBuf::from(source)),
+                target_path: target.map(PathBuf::from),
+                recovery_path: None,
+                state: LocalActionState::Pending,
+            })
+            .await
+            .unwrap()
     }
 
     async fn assert_action_observations_are_echoes(
@@ -3788,18 +6238,26 @@ mod tests {
         let source = action.source_path.as_ref().unwrap();
         let mut observations = vec![RawObservation {
             relative_path: source.clone(),
-            action: if action.target_path.is_some() { WatchAction::RenamedFrom } else { WatchAction::Removed },
+            action: if action.target_path.is_some() {
+                WatchAction::RenamedFrom
+            } else {
+                WatchAction::Removed
+            },
         }];
         if let Some(target) = &action.target_path {
             observations.push(RawObservation {
-                relative_path: target.clone(), action: WatchAction::RenamedTo,
+                relative_path: target.clone(),
+                action: WatchAction::RenamedTo,
             });
             if hfdrive_windows::filesystem::names::windows_case_equivalent(
-                &source.to_string_lossy(), &target.to_string_lossy(),
+                &source.to_string_lossy(),
+                &target.to_string_lossy(),
             ) {
-                let intermediate = crate::sync::apply::rename_intermediate(target, action.action_id);
+                let intermediate =
+                    crate::sync::apply::rename_intermediate(target, action.action_id);
                 observations.push(RawObservation {
-                    relative_path: intermediate, action: WatchAction::RenamedFrom,
+                    relative_path: intermediate,
+                    action: WatchAction::RenamedFrom,
                 });
             }
         }
@@ -3808,19 +6266,45 @@ mod tests {
             for observation in &observations {
                 assert_eq!(
                     classify_observation(
-                        &fixture.account, fixture.connection, fixture.root_item, &fixture.root,
-                        &echo, &observation.relative_path, observation.action, now_ms(),
-                    ).await,
+                        &fixture.account,
+                        fixture.connection,
+                        fixture.root_item,
+                        &fixture.root,
+                        &echo,
+                        &observation.relative_path,
+                        observation.action,
+                        now_ms(),
+                    )
+                    .await,
                     Classification::Echo { item_id },
-                    "provider fallout at {:?} must not become local work", observation.relative_path,
+                    "provider fallout at {:?} must not become local work",
+                    observation.relative_path,
                 );
             }
         }
-        runtime.ingest_observations(ObservationBatch {
-            observations, rescan_required: false,
-        }).await.unwrap();
-        assert!(fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap().is_empty());
-        assert!(fixture.account.observation(fixture.connection, item_id).await.unwrap().is_none());
+        runtime
+            .ingest_observations(ObservationBatch {
+                observations,
+                rescan_required: false,
+            })
+            .await
+            .unwrap();
+        assert!(
+            fixture
+                .account
+                .list_outbox(fixture.connection, None, 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            fixture
+                .account
+                .observation(fixture.connection, item_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(runtime.pending_removals.lock().await.is_empty());
     }
 
@@ -3831,15 +6315,22 @@ mod tests {
             let fixture = connection_fixture().await;
             let action = journaled_echo_action(&fixture, "before.txt", target).await;
             let (runtime, _cancel) = unlink_runtime(&fixture);
-            fixture.account.set_local_action_state(
-                fixture.connection, action.action_id, LocalActionState::InProgress,
-            ).await.unwrap();
+            fixture
+                .account
+                .set_local_action_state(
+                    fixture.connection,
+                    action.action_id,
+                    LocalActionState::InProgress,
+                )
+                .await
+                .unwrap();
             // Deterministically observe the interval after the effect landed
             // but before its durable completion/echo-table handoff.
             match target {
-                Some(target) => std::fs::rename(
-                    fixture.root.join("before.txt"), fixture.root.join(target),
-                ).unwrap(),
+                Some(target) => {
+                    std::fs::rename(fixture.root.join("before.txt"), fixture.root.join(target))
+                        .unwrap()
+                }
                 None => std::fs::remove_file(fixture.root.join("before.txt")).unwrap(),
             }
             assert!(!runtime.echo.lock().await.in_window(action.item_id.unwrap()));
@@ -3848,8 +6339,16 @@ mod tests {
             // Restart recovery closes the same landed action and reconstructs
             // the echo coverage; it never replays it as a new local intent.
             assert_eq!(runtime.recover_actions().await.unwrap(), 0);
-            assert_eq!(fixture.account.local_action(fixture.connection, action.action_id)
-                .await.unwrap().unwrap().state, LocalActionState::Recovered);
+            assert_eq!(
+                fixture
+                    .account
+                    .local_action(fixture.connection, action.action_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                LocalActionState::Recovered
+            );
             assert!(runtime.echo.lock().await.in_window(action.item_id.unwrap()));
             assert_action_observations_are_echoes(&fixture, &runtime, &action).await;
             runtime.disconnect().await.unwrap();
@@ -3877,19 +6376,34 @@ mod tests {
             // Exercise the retry handoff for an unmoved source whose target
             // does not alias it. Case-only spelling changes run below through
             // the real two-step executor instead.
-            if target.is_none_or(|target|
-                !hfdrive_windows::filesystem::names::windows_case_equivalent(source, target))
-            {
-                fixture.account.set_local_action_state(
-                    fixture.connection, action.action_id, LocalActionState::InProgress,
-                ).await.unwrap();
+            if target.is_none_or(|target| {
+                !hfdrive_windows::filesystem::names::windows_case_equivalent(source, target)
+            }) {
+                fixture
+                    .account
+                    .set_local_action_state(
+                        fixture.connection,
+                        action.action_id,
+                        LocalActionState::InProgress,
+                    )
+                    .await
+                    .unwrap();
                 assert_eq!(runtime.recover_actions().await.unwrap(), 0);
-                assert_eq!(fixture.account.local_action(fixture.connection, action.action_id)
-                    .await.unwrap().unwrap().state, LocalActionState::Pending);
+                assert_eq!(
+                    fixture
+                        .account
+                        .local_action(fixture.connection, action.action_id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .state,
+                    LocalActionState::Pending
+                );
             }
 
             let database = hfdrive_state::StatePaths::new(fixture.directory.path().join("state"))
-                .account(fixture.account.account_key()).database();
+                .account(fixture.account.account_key())
+                .database();
             let reached_mutation = std::rc::Rc::new(std::cell::Cell::new(false));
             let reached = reached_mutation.clone();
             let connection = fixture.connection;
@@ -3907,20 +6421,48 @@ mod tests {
                 reached.set(true);
             }));
             let context = runtime.round_context(&cancel);
-            assert!(std::ptr::eq(context.echo, &runtime.echo), "rounds must use the observer's real table");
-            let outcome = crate::sync::publish::execute_pending_actions(&context).await.unwrap();
+            assert!(
+                std::ptr::eq(context.echo, &runtime.echo),
+                "rounds must use the observer's real table"
+            );
+            let outcome = crate::sync::publish::execute_pending_actions(&context)
+                .await
+                .unwrap();
             assert!(reached_mutation.get());
             assert_eq!(outcome.applied, 1);
             assert_eq!(outcome.requeued, 0);
-            assert_eq!(fixture.account.local_action(fixture.connection, action.action_id)
-                .await.unwrap().unwrap().state, LocalActionState::Applied);
-            assert!(fixture.account.pending_local_actions(fixture.connection).await.unwrap().is_empty());
+            assert_eq!(
+                fixture
+                    .account
+                    .local_action(fixture.connection, action.action_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                LocalActionState::Applied
+            );
+            assert!(
+                fixture
+                    .account
+                    .pending_local_actions(fixture.connection)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
             assert!(runtime.echo.lock().await.in_window(item_id));
             match target {
                 Some(target) => {
-                    assert_eq!(std::fs::read(fixture.root.join(target)).unwrap(), b"committed provider bytes");
                     assert_eq!(
-                        std::fs::read_dir(&fixture.root).unwrap().next().unwrap().unwrap().file_name(),
+                        std::fs::read(fixture.root.join(target)).unwrap(),
+                        b"committed provider bytes"
+                    );
+                    assert_eq!(
+                        std::fs::read_dir(&fixture.root)
+                            .unwrap()
+                            .next()
+                            .unwrap()
+                            .unwrap()
+                            .file_name(),
                         std::ffi::OsStr::new(target),
                     );
                 }
@@ -3929,11 +6471,17 @@ mod tests {
 
             // The queued batch is covered both before the registry advances
             // and after it changes spelling or hides the tombstone.
-            let mut item = fixture.account.item(fixture.connection, item_id).await.unwrap().unwrap();
+            let mut item = fixture
+                .account
+                .item(fixture.connection, item_id)
+                .await
+                .unwrap()
+                .unwrap();
             match target {
                 Some(target) => {
                     item.name = target.to_owned();
-                    item.name_key = String::from_utf8(hfdrive_core::names::collision_key(target)).unwrap();
+                    item.name_key =
+                        String::from_utf8(hfdrive_core::names::collision_key(target)).unwrap();
                 }
                 None => item.deleted = true,
             }
@@ -3941,8 +6489,10 @@ mod tests {
                 fixture.account.upsert_item(item.clone()).await.unwrap();
             }
             assert_action_observations_are_echoes(&fixture, &runtime, &action).await;
-            assert!(!runtime.echo.lock().await.in_window(item_id),
-                "every observed path is consumed, not retained until a timeout");
+            assert!(
+                !runtime.echo.lock().await.in_window(item_id),
+                "every observed path is consumed, not retained until a timeout"
+            );
             if !registry_advanced {
                 fixture.account.upsert_item(item).await.unwrap();
             }
@@ -3950,15 +6500,35 @@ mod tests {
             // Consumed coverage must not swallow a real edit or a new
             // occupant at the deleted name.
             let changed = PathBuf::from(target.unwrap_or(source));
-            std::fs::write(fixture.root.join(&changed), b"new unsynchronized local content").unwrap();
-            runtime.ingest_observations(ObservationBatch {
-                observations: vec![RawObservation { relative_path: changed, action: WatchAction::Modified }],
-                rescan_required: false,
-            }).await.unwrap();
-            let entries = fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap();
-            assert_eq!(entries.len(), 1, "only the subsequent genuine local edit creates work");
-            assert!(matches!(parse_intent(&entries[0]).unwrap(),
-                SyncIntent::Content { .. } | SyncIntent::Create { .. }));
+            std::fs::write(
+                fixture.root.join(&changed),
+                b"new unsynchronized local content",
+            )
+            .unwrap();
+            runtime
+                .ingest_observations(ObservationBatch {
+                    observations: vec![RawObservation {
+                        relative_path: changed,
+                        action: WatchAction::Modified,
+                    }],
+                    rescan_required: false,
+                })
+                .await
+                .unwrap();
+            let entries = fixture
+                .account
+                .list_outbox(fixture.connection, None, 100)
+                .await
+                .unwrap();
+            assert_eq!(
+                entries.len(),
+                1,
+                "only the subsequent genuine local edit creates work"
+            );
+            assert!(matches!(
+                parse_intent(&entries[0]).unwrap(),
+                SyncIntent::Content { .. } | SyncIntent::Create { .. }
+            ));
             runtime.disconnect().await.unwrap();
             fixture.state.close().await.unwrap();
         }
@@ -3976,53 +6546,105 @@ mod tests {
             let (runtime, cancel) = unlink_runtime(&fixture);
             assert_eq!(
                 crate::sync::publish::execute_pending_actions(&runtime.round_context(&cancel))
-                    .await.unwrap(),
-                crate::sync::publish::LocalActionOutcome { applied: 1, requeued: 0 },
+                    .await
+                    .unwrap(),
+                crate::sync::publish::LocalActionOutcome {
+                    applied: 1,
+                    requeued: 0
+                },
             );
-            let mut item = fixture.account.item(fixture.connection, item_id).await.unwrap().unwrap();
+            let mut item = fixture
+                .account
+                .item(fixture.connection, item_id)
+                .await
+                .unwrap()
+                .unwrap();
             item.name = target.to_owned();
             item.name_key = String::from_utf8(hfdrive_core::names::collision_key(target)).unwrap();
             fixture.account.upsert_item(item).await.unwrap();
 
             let mut first_events = vec![RawObservation {
-                relative_path: source.into(), action: WatchAction::RenamedFrom,
+                relative_path: source.into(),
+                action: WatchAction::RenamedFrom,
             }];
             if let Some(intermediate) = crate::sync::apply::case_rename_intermediate(&action) {
                 first_events.push(RawObservation {
-                    relative_path: intermediate, action: WatchAction::RenamedFrom,
+                    relative_path: intermediate,
+                    action: WatchAction::RenamedFrom,
                 });
             }
-            runtime.ingest_observations(ObservationBatch {
-                observations: first_events, rescan_required: false,
-            }).await.unwrap();
+            runtime
+                .ingest_observations(ObservationBatch {
+                    observations: first_events,
+                    rescan_required: false,
+                })
+                .await
+                .unwrap();
 
             // The metadata scan reaches the completed target while its
             // RenamedTo notification is still queued behind the source event.
-            runtime.ingest_observations_from(ObservationBatch {
-                observations: vec![RawObservation {
-                    relative_path: target.into(), action: WatchAction::Modified,
-                }],
-                rescan_required: false,
-            }, ObservationSource::Scan).await.unwrap();
+            runtime
+                .ingest_observations_from(
+                    ObservationBatch {
+                        observations: vec![RawObservation {
+                            relative_path: target.into(),
+                            action: WatchAction::Modified,
+                        }],
+                        rescan_required: false,
+                    },
+                    ObservationSource::Scan,
+                )
+                .await
+                .unwrap();
             assert!(runtime.echo.lock().await.in_window(item_id));
             {
                 let echo = runtime.echo.lock().await;
-                assert_eq!(classify_observation(
-                    &fixture.account, fixture.connection, fixture.root_item, &fixture.root,
-                    &echo, Path::new(target), WatchAction::RenamedTo, now_ms(),
-                ).await, Classification::Echo { item_id });
+                assert_eq!(
+                    classify_observation(
+                        &fixture.account,
+                        fixture.connection,
+                        fixture.root_item,
+                        &fixture.root,
+                        &echo,
+                        Path::new(target),
+                        WatchAction::RenamedTo,
+                        now_ms(),
+                    )
+                    .await,
+                    Classification::Echo { item_id }
+                );
             }
-            runtime.ingest_observations(ObservationBatch {
-                observations: vec![RawObservation {
-                    relative_path: target.into(), action: WatchAction::RenamedTo,
-                }],
-                rescan_required: false,
-            }).await.unwrap();
-            assert!(!runtime.echo.lock().await.in_window(item_id),
-                "only the queued target notification consumes its path");
-            assert!(fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap().is_empty(),
-                "the scan must not turn the delayed RenamedTo into a local move");
-            assert!(fixture.account.observation(fixture.connection, item_id).await.unwrap().is_none());
+            runtime
+                .ingest_observations(ObservationBatch {
+                    observations: vec![RawObservation {
+                        relative_path: target.into(),
+                        action: WatchAction::RenamedTo,
+                    }],
+                    rescan_required: false,
+                })
+                .await
+                .unwrap();
+            assert!(
+                !runtime.echo.lock().await.in_window(item_id),
+                "only the queued target notification consumes its path"
+            );
+            assert!(
+                fixture
+                    .account
+                    .list_outbox(fixture.connection, None, 100)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "the scan must not turn the delayed RenamedTo into a local move"
+            );
+            assert!(
+                fixture
+                    .account
+                    .observation(fixture.connection, item_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             assert!(runtime.pending_removals.lock().await.is_empty());
             runtime.disconnect().await.unwrap();
             fixture.state.close().await.unwrap();
@@ -4038,47 +6660,130 @@ mod tests {
             let fixture = connection_fixture().await;
             let action = journaled_echo_action(&fixture, "case.txt", Some("CASE.txt")).await;
             let intermediate = crate::sync::apply::case_rename_intermediate(&action).unwrap();
-            fixture.account.set_local_action_state(
-                fixture.connection, action.action_id, LocalActionState::InProgress,
-            ).await.unwrap();
+            fixture
+                .account
+                .set_local_action_state(
+                    fixture.connection,
+                    action.action_id,
+                    LocalActionState::InProgress,
+                )
+                .await
+                .unwrap();
             // Stop after exactly the first filesystem hop. This reproduces
             // both a failed second hop and a crash before journal completion.
-            std::fs::rename(fixture.root.join("case.txt"), fixture.root.join(&intermediate)).unwrap();
+            std::fs::rename(
+                fixture.root.join("case.txt"),
+                fixture.root.join(&intermediate),
+            )
+            .unwrap();
             let (runtime, cancel) = unlink_runtime(&fixture);
             if restart {
                 assert_eq!(runtime.recover_actions().await.unwrap(), 0);
             } else {
-                fixture.account.set_local_action_state(
-                    fixture.connection, action.action_id, LocalActionState::Pending,
-                ).await.unwrap();
+                fixture
+                    .account
+                    .set_local_action_state(
+                        fixture.connection,
+                        action.action_id,
+                        LocalActionState::Pending,
+                    )
+                    .await
+                    .unwrap();
             }
-            assert_eq!(fixture.account.local_action(fixture.connection, action.action_id)
-                .await.unwrap().unwrap().state, LocalActionState::Pending);
+            assert_eq!(
+                fixture
+                    .account
+                    .local_action(fixture.connection, action.action_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                LocalActionState::Pending
+            );
             assert!(!runtime.echo.lock().await.in_window(action.item_id.unwrap()));
-            runtime.ingest_observations(ObservationBatch {
-                observations: vec![
-                    RawObservation { relative_path: "case.txt".into(), action: WatchAction::RenamedFrom },
-                    RawObservation { relative_path: intermediate.clone(), action: WatchAction::RenamedTo },
-                    RawObservation { relative_path: "CASE.txt".into(), action: WatchAction::Removed },
-                ],
-                rescan_required: false,
-            }).await.unwrap();
+            runtime
+                .ingest_observations(ObservationBatch {
+                    observations: vec![
+                        RawObservation {
+                            relative_path: "case.txt".into(),
+                            action: WatchAction::RenamedFrom,
+                        },
+                        RawObservation {
+                            relative_path: intermediate.clone(),
+                            action: WatchAction::RenamedTo,
+                        },
+                        RawObservation {
+                            relative_path: "CASE.txt".into(),
+                            action: WatchAction::Removed,
+                        },
+                    ],
+                    rescan_required: false,
+                })
+                .await
+                .unwrap();
             assert!(runtime.pending_removals.lock().await.is_empty());
-            assert!(fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap().is_empty(),
-                "the provider's intermediate is neither an unrelated create nor a local deletion");
-            assert!(fixture.account.observation(fixture.connection, action.item_id.unwrap())
-                .await.unwrap().is_none(), "provider fallout must not change the guarded generation");
+            assert!(
+                fixture
+                    .account
+                    .list_outbox(fixture.connection, None, 100)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "the provider's intermediate is neither an unrelated create nor a local deletion"
+            );
+            assert!(
+                fixture
+                    .account
+                    .observation(fixture.connection, action.item_id.unwrap())
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "provider fallout must not change the guarded generation"
+            );
 
-            let outcome = crate::sync::publish::execute_pending_actions(&runtime.round_context(&cancel))
-                .await.unwrap();
-            assert_eq!(outcome, crate::sync::publish::LocalActionOutcome { applied: 1, requeued: 0 });
-            assert_eq!(fixture.account.local_action(fixture.connection, action.action_id)
-                .await.unwrap().unwrap().state, LocalActionState::Applied);
+            let outcome =
+                crate::sync::publish::execute_pending_actions(&runtime.round_context(&cancel))
+                    .await
+                    .unwrap();
+            assert_eq!(
+                outcome,
+                crate::sync::publish::LocalActionOutcome {
+                    applied: 1,
+                    requeued: 0
+                }
+            );
+            assert_eq!(
+                fixture
+                    .account
+                    .local_action(fixture.connection, action.action_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                LocalActionState::Applied
+            );
             assert!(!fixture.root.join(&intermediate).exists());
-            assert_eq!(std::fs::read(fixture.root.join("CASE.txt")).unwrap(), b"committed provider bytes");
-            assert_eq!(std::fs::read_dir(&fixture.root).unwrap().next().unwrap().unwrap().file_name(),
-                std::ffi::OsStr::new("CASE.txt"));
-            assert!(fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap().is_empty());
+            assert_eq!(
+                std::fs::read(fixture.root.join("CASE.txt")).unwrap(),
+                b"committed provider bytes"
+            );
+            assert_eq!(
+                std::fs::read_dir(&fixture.root)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .file_name(),
+                std::ffi::OsStr::new("CASE.txt")
+            );
+            assert!(
+                fixture
+                    .account
+                    .list_outbox(fixture.connection, None, 100)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
             runtime.disconnect().await.unwrap();
             fixture.state.close().await.unwrap();
         }
@@ -4092,50 +6797,120 @@ mod tests {
             let fixture = connection_fixture().await;
             let action = journaled_echo_action(&fixture, "case.txt", Some("CASE.txt")).await;
             let intermediate = crate::sync::apply::case_rename_intermediate(&action).unwrap();
-            fixture.account.set_local_action_state(
-                fixture.connection, action.action_id, LocalActionState::InProgress,
-            ).await.unwrap();
-            std::fs::rename(fixture.root.join("case.txt"), fixture.root.join(&intermediate)).unwrap();
-            let held = std::fs::OpenOptions::new().read(true).share_mode(0)
-                .open(fixture.root.join(&intermediate)).unwrap();
-            assert_eq!(crate::sync::apply::probe(&fixture.root.join("case.txt")),
-                crate::sync::apply::Probe::Missing);
-            assert_eq!(crate::sync::apply::probe(&fixture.root.join(&intermediate)),
-                crate::sync::apply::Probe::Unreadable);
+            fixture
+                .account
+                .set_local_action_state(
+                    fixture.connection,
+                    action.action_id,
+                    LocalActionState::InProgress,
+                )
+                .await
+                .unwrap();
+            std::fs::rename(
+                fixture.root.join("case.txt"),
+                fixture.root.join(&intermediate),
+            )
+            .unwrap();
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(fixture.root.join(&intermediate))
+                .unwrap();
+            assert_eq!(
+                crate::sync::apply::probe(&fixture.root.join("case.txt")),
+                crate::sync::apply::Probe::Missing
+            );
+            assert_eq!(
+                crate::sync::apply::probe(&fixture.root.join(&intermediate)),
+                crate::sync::apply::Probe::Unreadable
+            );
             let (runtime, cancel) = unlink_runtime(&fixture);
             if restart {
                 assert_eq!(runtime.recover_actions().await.unwrap(), 0);
             } else {
-                fixture.account.set_local_action_state(
-                    fixture.connection, action.action_id, LocalActionState::Pending,
-                ).await.unwrap();
+                fixture
+                    .account
+                    .set_local_action_state(
+                        fixture.connection,
+                        action.action_id,
+                        LocalActionState::Pending,
+                    )
+                    .await
+                    .unwrap();
             }
             assert!(matches!(
-                crate::sync::publish::execute_pending_actions(&runtime.round_context(&cancel)).await,
+                crate::sync::publish::execute_pending_actions(&runtime.round_context(&cancel))
+                    .await,
                 Err(PublishError::LocalApply(_)),
             ));
-            assert_eq!(fixture.account.local_action(fixture.connection, action.action_id)
-                .await.unwrap().unwrap().state, LocalActionState::Pending);
-            assert!(fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap().is_empty(),
-                "an unreadable intermediate is not evidence that the original was deleted");
-            assert!(fixture.account.observation(fixture.connection, action.item_id.unwrap())
-                .await.unwrap().is_none());
+            assert_eq!(
+                fixture
+                    .account
+                    .local_action(fixture.connection, action.action_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                LocalActionState::Pending
+            );
+            assert!(
+                fixture
+                    .account
+                    .list_outbox(fixture.connection, None, 100)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "an unreadable intermediate is not evidence that the original was deleted"
+            );
+            assert!(
+                fixture
+                    .account
+                    .observation(fixture.connection, action.item_id.unwrap())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             assert!(!runtime.echo.lock().await.in_window(action.item_id.unwrap()));
 
             // Once inspection is possible, the same journal resumes the
             // second hop even though the original name is still missing.
             drop(held);
-            assert_eq!(std::fs::read(fixture.root.join(&intermediate)).unwrap(), b"committed provider bytes");
+            assert_eq!(
+                std::fs::read(fixture.root.join(&intermediate)).unwrap(),
+                b"committed provider bytes"
+            );
             assert_eq!(
                 crate::sync::publish::execute_pending_actions(&runtime.round_context(&cancel))
-                    .await.unwrap(),
-                crate::sync::publish::LocalActionOutcome { applied: 1, requeued: 0 },
+                    .await
+                    .unwrap(),
+                crate::sync::publish::LocalActionOutcome {
+                    applied: 1,
+                    requeued: 0
+                },
             );
-            assert_eq!(fixture.account.local_action(fixture.connection, action.action_id)
-                .await.unwrap().unwrap().state, LocalActionState::Applied);
+            assert_eq!(
+                fixture
+                    .account
+                    .local_action(fixture.connection, action.action_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                LocalActionState::Applied
+            );
             assert!(!fixture.root.join(&intermediate).exists());
-            assert_eq!(std::fs::read(fixture.root.join("CASE.txt")).unwrap(), b"committed provider bytes");
-            assert!(fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap().is_empty());
+            assert_eq!(
+                std::fs::read(fixture.root.join("CASE.txt")).unwrap(),
+                b"committed provider bytes"
+            );
+            assert!(
+                fixture
+                    .account
+                    .list_outbox(fixture.connection, None, 100)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
             runtime.disconnect().await.unwrap();
             fixture.state.close().await.unwrap();
         }
@@ -4148,20 +6923,33 @@ mod tests {
         let fixture = connection_fixture().await;
         let action = journaled_echo_action(&fixture, "case.txt", Some("CASE.txt")).await;
         let intermediate = crate::sync::apply::case_rename_intermediate(&action).unwrap();
-        std::fs::rename(fixture.root.join("case.txt"), fixture.directory.path().join("preserved.txt")).unwrap();
-        std::fs::write(fixture.root.join(&intermediate), b"foreign intermediate bytes").unwrap();
+        std::fs::rename(
+            fixture.root.join("case.txt"),
+            fixture.directory.path().join("preserved.txt"),
+        )
+        .unwrap();
+        std::fs::write(
+            fixture.root.join(&intermediate),
+            b"foreign intermediate bytes",
+        )
+        .unwrap();
         std::fs::write(fixture.root.join("unrelated.txt"), b"new user file").unwrap();
         let (runtime, _cancel) = unlink_runtime(&fixture);
         let echo = runtime.echo.lock().await;
         for path in [intermediate.as_path(), Path::new("unrelated.txt")] {
-            assert!(matches!(classify_observation(
+            assert!(
+                matches!(classify_observation(
                 &fixture.account, fixture.connection, fixture.root_item, &fixture.root,
                 &echo, path, WatchAction::Added, now_ms(),
             ).await, Classification::Created { item_id, .. } if Some(item_id) != action.item_id),
-                "a pending rename suppresses only its proven same-object intermediate");
+                "a pending rename suppresses only its proven same-object intermediate"
+            );
         }
         drop(echo);
-        assert_eq!(std::fs::read(fixture.root.join(&intermediate)).unwrap(), b"foreign intermediate bytes");
+        assert_eq!(
+            std::fs::read(fixture.root.join(&intermediate)).unwrap(),
+            b"foreign intermediate bytes"
+        );
         runtime.disconnect().await.unwrap();
         fixture.state.close().await.unwrap();
     }
@@ -4171,30 +6959,67 @@ mod tests {
         use crate::sync::test_support::connection_fixture;
         let fixture = connection_fixture().await;
         let item_id = ItemId::new();
-        let action = fixture.account.record_local_action(hfdrive_state::LocalAction {
-            connection_id: fixture.connection,
-            action_id: hfdrive_core::ids::ActionId::new(),
-            item_id: Some(item_id),
-            kind: hfdrive_state::LocalActionKind::CreatePlaceholder,
-            expected_file_id: None, expected_generation: None, expected_usn: None,
-            old_version: None, new_version: None, source_path: None,
-            target_path: Some(PathBuf::from("unregistered.txt")),
-            recovery_path: None, state: LocalActionState::Pending,
-        }).await.unwrap();
+        let action = fixture
+            .account
+            .record_local_action(hfdrive_state::LocalAction {
+                connection_id: fixture.connection,
+                action_id: hfdrive_core::ids::ActionId::new(),
+                item_id: Some(item_id),
+                kind: hfdrive_state::LocalActionKind::CreatePlaceholder,
+                expected_file_id: None,
+                expected_generation: None,
+                expected_usn: None,
+                old_version: None,
+                new_version: None,
+                source_path: None,
+                target_path: Some(PathBuf::from("unregistered.txt")),
+                recovery_path: None,
+                state: LocalActionState::Pending,
+            })
+            .await
+            .unwrap();
         let (runtime, cancel) = unlink_runtime(&fixture);
         // Missing durable target metadata is an execution error, not a
         // successful apply and not evidence for a replacement local intent.
         let error = crate::sync::publish::execute_pending_actions(&runtime.round_context(&cancel))
-            .await.unwrap_err();
-        assert!(matches!(error, PublishError::LocalApply("journaled action references an unknown item")));
-        assert_eq!(fixture.account.local_action(fixture.connection, action.action_id)
-            .await.unwrap().unwrap().state, LocalActionState::Pending);
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            PublishError::LocalApply("journaled action references an unknown item")
+        ));
+        assert_eq!(
+            fixture
+                .account
+                .local_action(fixture.connection, action.action_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            LocalActionState::Pending
+        );
         assert!(!runtime.echo.lock().await.in_window(item_id));
         assert!(!fixture.root.join("unregistered.txt").exists());
-        assert!(fixture.account.list_outbox(fixture.connection, None, 100).await.unwrap().is_empty());
-        assert!(fixture.account.work_error(
-            fixture.connection, hfdrive_state::WorkErrorKind::Action, *action.action_id.as_uuid(),
-        ).await.unwrap().is_some());
+        assert!(
+            fixture
+                .account
+                .list_outbox(fixture.connection, None, 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            fixture
+                .account
+                .work_error(
+                    fixture.connection,
+                    hfdrive_state::WorkErrorKind::Action,
+                    *action.action_id.as_uuid(),
+                )
+                .await
+                .unwrap()
+                .is_some()
+        );
         runtime.disconnect().await.unwrap();
         fixture.state.close().await.unwrap();
     }
@@ -4228,8 +7053,19 @@ mod tests {
         assert_eq!(runtime.recover_actions().await.unwrap(), 1);
         assert!(runtime.scan_requested.load(Ordering::Acquire));
         assert!(runtime.reconcile_requested.load(Ordering::Acquire));
-        assert!(fixture.account.pending_local_actions(fixture.connection).await.unwrap().is_empty());
-        let actions = fixture.account.list_local_actions(fixture.connection, None).await.unwrap();
+        assert!(
+            fixture
+                .account
+                .pending_local_actions(fixture.connection)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let actions = fixture
+            .account
+            .list_local_actions(fixture.connection, None)
+            .await
+            .unwrap();
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].state, LocalActionState::Requeued);
         runtime.disconnect().await.unwrap();
@@ -4286,6 +7122,7 @@ mod tests {
         let blocked_item = local_item(&fixture, "blocked.txt").await;
         let free_item = local_item(&fixture, "free.txt").await;
         let mut operations = Vec::new();
+        let candidate = hfdrive_core::ids::CommitId::new();
         for item_id in [blocked_item, free_item] {
             let entry = intent_entry(
                 fixture.connection,
@@ -4294,24 +7131,43 @@ mod tests {
                 None,
                 None,
                 0,
-                &SyncIntent::Delete { item_id: *item_id.as_uuid() },
+                &SyncIntent::Delete {
+                    item_id: *item_id.as_uuid(),
+                },
             )
             .unwrap();
             let operation = entry.operation_id;
-            fixture.account.record_observed_work(None, entry, None).await.unwrap();
+            fixture
+                .account
+                .record_observed_work(None, entry, None)
+                .await
+                .unwrap();
             for transition in [
                 hfdrive_state::OutboxTransition::MetadataReady {
-                    candidate_commit: hfdrive_core::ids::CommitId::new(),
-                candidate_head_json: serde_json::json!({}),
+                    candidate_commit: candidate,
+                    candidate_head_json: serde_json::json!({}),
                     expected_etag: "\"fixture\"".to_owned(),
                 },
                 hfdrive_state::OutboxTransition::Published,
                 hfdrive_state::OutboxTransition::LocalApplyPending,
             ] {
-                fixture.account.transition_outbox(fixture.connection, operation, transition).await.unwrap();
+                fixture
+                    .account
+                    .transition_outbox(fixture.connection, operation, transition)
+                    .await
+                    .unwrap();
             }
             operations.push(operation);
         }
+        fixture
+            .account
+            .set_baseline(
+                fixture.connection,
+                hfdrive_state::BaselineKind::Applied,
+                Some(candidate),
+            )
+            .await
+            .unwrap();
         // The blocking action is journaled for the first item only.
         fixture
             .account
@@ -4359,58 +7215,360 @@ mod tests {
         let item = local_item(&fixture, "missing.txt").await;
         let action_id = hfdrive_core::ids::ActionId::new();
         let replacement = OperationId::from_uuid(*action_id.as_uuid()).unwrap();
-        fixture.account.record_local_action(hfdrive_state::LocalAction {
-            connection_id: fixture.connection, action_id, item_id: Some(item),
-            kind: hfdrive_state::LocalActionKind::UpdatePlaceholder,
-            expected_file_id: None, expected_generation: Some(0), expected_usn: None,
-            old_version: None, new_version: None,
-            source_path: Some("missing.txt".into()), target_path: Some("missing.txt".into()),
-            recovery_path: None, state: LocalActionState::Requeued,
-        }).await.unwrap();
+        fixture
+            .account
+            .record_local_action(hfdrive_state::LocalAction {
+                connection_id: fixture.connection,
+                action_id,
+                item_id: Some(item),
+                kind: hfdrive_state::LocalActionKind::UpdatePlaceholder,
+                expected_file_id: None,
+                expected_generation: Some(0),
+                expected_usn: None,
+                old_version: None,
+                new_version: None,
+                source_path: Some("missing.txt".into()),
+                target_path: Some("missing.txt".into()),
+                recovery_path: None,
+                state: LocalActionState::Requeued,
+            })
+            .await
+            .unwrap();
         let (runtime, cancel) = unlink_runtime(&fixture);
         let ctx = runtime.round_context(&cancel);
         runtime.apply_pass(&ctx).await;
-        let replacement_entry = fixture.account.outbox_entry(fixture.connection, replacement)
-            .await.unwrap().unwrap();
+        let replacement_entry = fixture
+            .account
+            .outbox_entry(fixture.connection, replacement)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(replacement_entry.state, OutboxState::Observed);
 
         async fn ready(
             fixture: &crate::sync::test_support::TestConnection,
             operation: OperationId,
-        ) {
+        ) -> hfdrive_core::ids::CommitId {
+            let candidate = hfdrive_core::ids::CommitId::new();
             for transition in [
                 hfdrive_state::OutboxTransition::MetadataReady {
-                    candidate_commit: hfdrive_core::ids::CommitId::new(),
+                    candidate_commit: candidate,
                     candidate_head_json: serde_json::json!({}),
                     expected_etag: "\"fixture\"".to_owned(),
                 },
                 hfdrive_state::OutboxTransition::Published,
                 hfdrive_state::OutboxTransition::LocalApplyPending,
             ] {
-                fixture.account.transition_outbox(fixture.connection, operation, transition).await.unwrap();
+                fixture
+                    .account
+                    .transition_outbox(fixture.connection, operation, transition)
+                    .await
+                    .unwrap();
             }
+            candidate
         }
         let original = OperationId::new();
-        fixture.account.record_observed_work(None, intent_entry(
-            fixture.connection, original, Some(item), None, None,
-            replacement_entry.observed_generation,
-            &SyncIntent::Delete { item_id: *item.as_uuid() },
-        ).unwrap(), None).await.unwrap();
-        ready(&fixture, original).await;
+        fixture
+            .account
+            .record_observed_work(
+                None,
+                intent_entry(
+                    fixture.connection,
+                    original,
+                    Some(item),
+                    None,
+                    None,
+                    replacement_entry.observed_generation,
+                    &SyncIntent::Delete {
+                        item_id: *item.as_uuid(),
+                    },
+                )
+                .unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        let original_candidate = ready(&fixture, original).await;
+        fixture
+            .account
+            .set_baseline(
+                fixture.connection,
+                hfdrive_state::BaselineKind::Applied,
+                Some(original_candidate),
+            )
+            .await
+            .unwrap();
         runtime.apply_pass(&ctx).await;
-        assert_eq!(fixture.account.outbox_entry(fixture.connection, original).await.unwrap().unwrap().state,
-            OutboxState::LocalApplyPending, "unfinished replacement work still blocks another operation");
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, original)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::LocalApplyPending,
+            "unfinished replacement work still blocks another operation"
+        );
 
-        ready(&fixture, replacement).await;
+        let replacement_candidate = ready(&fixture, replacement).await;
+        fixture
+            .account
+            .set_baseline(
+                fixture.connection,
+                hfdrive_state::BaselineKind::Applied,
+                Some(replacement_candidate),
+            )
+            .await
+            .unwrap();
         runtime.apply_pass(&ctx).await;
-        assert_eq!(fixture.account.outbox_entry(fixture.connection, replacement).await.unwrap().unwrap().state,
-            OutboxState::Complete, "the replacement cannot be its own blocker");
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, replacement)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete,
+            "the replacement cannot be its own blocker"
+        );
+        fixture
+            .account
+            .set_baseline(
+                fixture.connection,
+                hfdrive_state::BaselineKind::Applied,
+                Some(original_candidate),
+            )
+            .await
+            .unwrap();
         runtime.apply_pass(&ctx).await;
-        assert_eq!(fixture.account.outbox_entry(fixture.connection, original).await.unwrap().unwrap().state,
-            OutboxState::Complete, "a terminal replacement releases other completion");
-        assert_eq!(fixture.account.local_action(fixture.connection, action_id).await.unwrap().unwrap().state,
-            LocalActionState::Requeued, "retained recovery history cannot be a stale blocker");
-        assert!(fixture.account.list_active_outbox(fixture.connection, u32::MAX).await.unwrap().is_empty());
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, original)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete,
+            "a terminal replacement releases other completion"
+        );
+        assert_eq!(
+            fixture
+                .account
+                .local_action(fixture.connection, action_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            LocalActionState::Requeued,
+            "retained recovery history cannot be a stale blocker"
+        );
+        assert!(
+            fixture
+                .account
+                .list_active_outbox(fixture.connection, u32::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        runtime.disconnect().await.unwrap();
+        fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_pass_matches_cross_item_replacement_by_operation_id() {
+        let fixture = crate::sync::test_support::connection_fixture().await;
+        let original_item = local_item(&fixture, "occupied.txt").await;
+        std::fs::write(fixture.root.join("occupied.txt"), b"occupant").unwrap();
+        let action_id = hfdrive_core::ids::ActionId::new();
+        let replacement = OperationId::from_uuid(*action_id.as_uuid()).unwrap();
+        fixture
+            .account
+            .record_local_action(hfdrive_state::LocalAction {
+                connection_id: fixture.connection,
+                action_id,
+                item_id: Some(original_item),
+                kind: hfdrive_state::LocalActionKind::CreatePlaceholder,
+                expected_file_id: None,
+                expected_generation: Some(0),
+                expected_usn: None,
+                old_version: None,
+                new_version: Some(VersionId::new()),
+                source_path: Some("occupied.txt".into()),
+                target_path: Some("occupied.txt".into()),
+                recovery_path: None,
+                state: LocalActionState::Requeued,
+            })
+            .await
+            .unwrap();
+        let original = OperationId::new();
+        fixture
+            .account
+            .record_observed_work(
+                None,
+                intent_entry(
+                    fixture.connection,
+                    original,
+                    Some(original_item),
+                    None,
+                    None,
+                    0,
+                    &SyncIntent::Delete {
+                        item_id: *original_item.as_uuid(),
+                    },
+                )
+                .unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        let original_candidate = hfdrive_core::ids::CommitId::new();
+        for transition in [
+            hfdrive_state::OutboxTransition::MetadataReady {
+                candidate_commit: original_candidate,
+                candidate_head_json: serde_json::json!({}),
+                expected_etag: "\"fixture\"".to_owned(),
+            },
+            hfdrive_state::OutboxTransition::Published,
+            hfdrive_state::OutboxTransition::LocalApplyPending,
+        ] {
+            fixture
+                .account
+                .transition_outbox(fixture.connection, original, transition)
+                .await
+                .unwrap();
+        }
+        fixture
+            .account
+            .set_baseline(
+                fixture.connection,
+                hfdrive_state::BaselineKind::Applied,
+                Some(original_candidate),
+            )
+            .await
+            .unwrap();
+        let (runtime, cancel) = unlink_runtime(&fixture);
+        let ctx = runtime.round_context(&cancel);
+        runtime.apply_pass(&ctx).await;
+        let replacement_entry = fixture
+            .account
+            .outbox_entry(fixture.connection, replacement)
+            .await
+            .unwrap()
+            .unwrap();
+        let replacement_item = replacement_entry.item_id.unwrap();
+        assert_ne!(replacement_item, original_item);
+        assert_eq!(replacement_entry.state, OutboxState::Observed);
+        let database = hfdrive_state::StatePaths::new(fixture.directory.path().join("state"))
+            .account(fixture.account.account_key())
+            .database();
+        let raw = rusqlite::Connection::open(database).unwrap();
+        raw.execute(
+            "UPDATE outbox SET created_at_ms = 1 WHERE operation_id = ?1",
+            rusqlite::params![original.as_uuid().as_bytes().as_slice()],
+        )
+        .unwrap();
+        raw.execute(
+            "UPDATE outbox SET created_at_ms = 2 WHERE operation_id = ?1",
+            rusqlite::params![replacement.as_uuid().as_bytes().as_slice()],
+        )
+        .unwrap();
+        drop(raw);
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, original)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::LocalApplyPending,
+            "the unfinished cross-item replacement still blocks the original"
+        );
+        let replacement_candidate = hfdrive_core::ids::CommitId::new();
+        for transition in [
+            hfdrive_state::OutboxTransition::MetadataReady {
+                candidate_commit: replacement_candidate,
+                candidate_head_json: serde_json::json!({}),
+                expected_etag: "\"fixture\"".to_owned(),
+            },
+            hfdrive_state::OutboxTransition::Published,
+            hfdrive_state::OutboxTransition::LocalApplyPending,
+        ] {
+            fixture
+                .account
+                .transition_outbox(fixture.connection, replacement, transition)
+                .await
+                .unwrap();
+        }
+        fixture
+            .account
+            .set_baseline(
+                fixture.connection,
+                hfdrive_state::BaselineKind::Applied,
+                Some(replacement_candidate),
+            )
+            .await
+            .unwrap();
+        runtime.apply_pass(&ctx).await;
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, replacement)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete
+        );
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, original)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::LocalApplyPending,
+            "the original was visited before its replacement completed in this pass"
+        );
+        fixture
+            .account
+            .set_baseline(
+                fixture.connection,
+                hfdrive_state::BaselineKind::Applied,
+                Some(original_candidate),
+            )
+            .await
+            .unwrap();
+        runtime.apply_pass(&ctx).await;
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, original)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete,
+            "completion follows the replacement operation ID across item IDs"
+        );
+        assert_eq!(
+            fixture
+                .account
+                .local_action(fixture.connection, action_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            LocalActionState::Requeued
+        );
+        let echo = runtime.echo.lock().await;
+        assert!(!echo.in_window(original_item));
+        assert!(!echo.in_window(replacement_item));
+        drop(echo);
         runtime.disconnect().await.unwrap();
         fixture.state.close().await.unwrap();
     }
@@ -4424,26 +7582,447 @@ mod tests {
         std::fs::write(fixture.root.join(&source), b"committed bytes").unwrap();
         let live = query_file_state(&fixture.root.join(&source)).unwrap();
         let item = ItemId::new();
-        let usn = u64::try_from(live.usn.expect("the NTFS regression requires a real USN")).unwrap();
-        let observation = fixture.account.bump_observation(fixture.connection, item, Some(usn)).await.unwrap();
-        let action = fixture.account.record_local_action(hfdrive_state::LocalAction {
-            connection_id: fixture.connection, action_id: hfdrive_core::ids::ActionId::new(),
-            item_id: Some(item), kind: hfdrive_state::LocalActionKind::UpdatePlaceholder,
-            expected_file_id: Some(live.identity.file_id.iter().map(|byte| format!("{byte:02x}")).collect()),
-            expected_generation: Some(observation.generation), expected_usn: Some(usn),
-            old_version: Some(VersionId::new()), new_version: Some(VersionId::new()),
-            source_path: Some(source), target_path: Some(target.clone()),
-            recovery_path: None, state: LocalActionState::InProgress,
-        }).await.unwrap();
+        let usn =
+            u64::try_from(live.usn.expect("the NTFS regression requires a real USN")).unwrap();
+        let observation = fixture
+            .account
+            .bump_observation(fixture.connection, item, Some(usn))
+            .await
+            .unwrap();
+        let action = fixture
+            .account
+            .record_local_action(hfdrive_state::LocalAction {
+                connection_id: fixture.connection,
+                action_id: hfdrive_core::ids::ActionId::new(),
+                item_id: Some(item),
+                kind: hfdrive_state::LocalActionKind::UpdatePlaceholder,
+                expected_file_id: Some(
+                    live.identity
+                        .file_id
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect(),
+                ),
+                expected_generation: Some(observation.generation),
+                expected_usn: Some(usn),
+                old_version: Some(VersionId::new()),
+                new_version: Some(VersionId::new()),
+                source_path: Some(source),
+                target_path: Some(target.clone()),
+                recovery_path: None,
+                state: LocalActionState::InProgress,
+            })
+            .await
+            .unwrap();
         std::fs::rename(fixture.root.join("before"), fixture.root.join("after")).unwrap();
         let (runtime, _) = unlink_runtime(&fixture);
         assert_eq!(runtime.recover_actions().await.unwrap(), 0);
-        assert_eq!(fixture.account.local_action(fixture.connection, action.action_id)
-            .await.unwrap().unwrap().state, LocalActionState::Pending);
-        assert!(fixture.account.list_active_outbox(fixture.connection, u32::MAX).await.unwrap().is_empty());
-        assert_eq!(std::fs::read(fixture.root.join(target)).unwrap(), b"committed bytes");
+        assert_eq!(
+            fixture
+                .account
+                .local_action(fixture.connection, action.action_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            LocalActionState::Pending
+        );
+        assert!(
+            fixture
+                .account
+                .list_active_outbox(fixture.connection, u32::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            std::fs::read(fixture.root.join(target)).unwrap(),
+            b"committed bytes"
+        );
         runtime.disconnect().await.unwrap();
         fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_preserves_relocated_child_at_the_path_it_inspected() {
+        let fixture = crate::sync::test_support::connection_fixture().await;
+        std::fs::create_dir(fixture.root.join("before")).unwrap();
+        let source = PathBuf::from("before").join("child.txt");
+        let target = PathBuf::from("after").join("child.txt");
+        std::fs::write(fixture.root.join(&source), b"relocated nonempty bytes").unwrap();
+        let live = query_file_state(&fixture.root.join(&source)).unwrap();
+        let item = ItemId::new();
+        let usn =
+            u64::try_from(live.usn.expect("the NTFS regression requires a real USN")).unwrap();
+        let observation = fixture
+            .account
+            .bump_observation(fixture.connection, item, Some(usn))
+            .await
+            .unwrap();
+        let action = fixture
+            .account
+            .record_local_action(hfdrive_state::LocalAction {
+                connection_id: fixture.connection,
+                action_id: hfdrive_core::ids::ActionId::new(),
+                item_id: Some(item),
+                kind: hfdrive_state::LocalActionKind::DeletePlaceholder,
+                expected_file_id: Some(
+                    live.identity
+                        .file_id
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect(),
+                ),
+                expected_generation: Some(observation.generation),
+                expected_usn: Some(usn),
+                old_version: Some(VersionId::new()),
+                new_version: None,
+                source_path: Some(source),
+                target_path: Some(target.clone()),
+                recovery_path: None,
+                state: LocalActionState::InProgress,
+            })
+            .await
+            .unwrap();
+        std::fs::rename(fixture.root.join("before"), fixture.root.join("after")).unwrap();
+        let (runtime, cancel) = unlink_runtime(&fixture);
+
+        assert_eq!(runtime.recover_actions().await.unwrap(), 0);
+        assert_eq!(
+            fixture
+                .account
+                .local_action(fixture.connection, action.action_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            LocalActionState::Pending
+        );
+        let recovery = fixture.directory.path().join("recovery");
+        let copies: Vec<_> = std::fs::read_dir(&recovery)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "recovered")
+            })
+            .collect();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(
+            std::fs::read(&copies[0]).unwrap(),
+            b"relocated nonempty bytes",
+            "preservation reads the relocated file, not the missing old path"
+        );
+        assert_eq!(
+            crate::sync::publish::execute_pending_actions(&runtime.round_context(&cancel))
+                .await
+                .unwrap()
+                .applied,
+            1
+        );
+        assert!(!fixture.root.join(target).exists());
+        assert!(
+            fixture
+                .account
+                .list_active_outbox(fixture.connection, u32::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        runtime.disconnect().await.unwrap();
+        fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn combined_resolve_startup_recognizes_old_and_installed_hfdr_identities() {
+        for update_landed in [false, true] {
+            let fixture = crate::sync::test_support::connection_fixture().await;
+            let original = local_item(&fixture, "old.txt").await;
+            let copy = local_item(&fixture, "old.txt").await;
+            let old_version = VersionId::new();
+            let new_version = VersionId::new();
+            let mut original_row = fixture
+                .account
+                .item(fixture.connection, original)
+                .await
+                .unwrap()
+                .unwrap();
+            original_row.content_version_id = Some(old_version);
+            fixture.account.upsert_item(original_row).await.unwrap();
+            std::fs::write(fixture.root.join("old.txt"), b"resolve bytes").unwrap();
+            let old_identity = hfdrive_windows::cfapi::identity::PlaceholderIdentity::file(
+                fixture.workspace,
+                original,
+                old_version,
+            );
+            let before = query_file_state(&fixture.root.join("old.txt")).unwrap();
+            let observation = fixture
+                .account
+                .bump_observation(
+                    fixture.connection,
+                    copy,
+                    before.usn.and_then(|usn| u64::try_from(usn).ok()),
+                )
+                .await
+                .unwrap();
+            let rename_id = hfdrive_core::ids::ActionId::new();
+            let update_id = crate::sync::plan::post_rename_update_id(rename_id).unwrap();
+            fixture
+                .account
+                .record_local_action(hfdrive_state::LocalAction {
+                    connection_id: fixture.connection,
+                    action_id: rename_id,
+                    item_id: Some(copy),
+                    kind: hfdrive_state::LocalActionKind::Rename,
+                    expected_file_id: Some(
+                        before
+                            .identity
+                            .file_id
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect(),
+                    ),
+                    expected_generation: Some(observation.generation),
+                    expected_usn: before.usn.and_then(|usn| u64::try_from(usn).ok()),
+                    old_version: Some(old_version),
+                    new_version: Some(new_version),
+                    source_path: Some(PathBuf::from("old.txt")),
+                    target_path: Some(PathBuf::from("new.txt")),
+                    recovery_path: None,
+                    state: LocalActionState::InProgress,
+                })
+                .await
+                .unwrap();
+            std::fs::rename(fixture.root.join("old.txt"), fixture.root.join("new.txt")).unwrap();
+            crate::sync::apply::seams::install_proof_identity(
+                &fixture.root.join("new.txt"),
+                old_identity,
+            );
+            let moved = query_file_state(&fixture.root.join("new.txt")).unwrap();
+            fixture
+                .account
+                .record_local_action(hfdrive_state::LocalAction {
+                    connection_id: fixture.connection,
+                    action_id: update_id,
+                    item_id: Some(copy),
+                    kind: hfdrive_state::LocalActionKind::UpdatePlaceholder,
+                    expected_file_id: Some(
+                        before
+                            .identity
+                            .file_id
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect(),
+                    ),
+                    expected_generation: Some(observation.generation),
+                    expected_usn: moved.usn.and_then(|usn| u64::try_from(usn).ok()),
+                    old_version: Some(old_version),
+                    new_version: Some(new_version),
+                    source_path: Some(PathBuf::from("new.txt")),
+                    target_path: Some(PathBuf::from("new.txt")),
+                    recovery_path: None,
+                    state: LocalActionState::InProgress,
+                })
+                .await
+                .unwrap();
+            if update_landed {
+                let new_identity = hfdrive_windows::cfapi::identity::PlaceholderIdentity::file(
+                    fixture.workspace,
+                    copy,
+                    new_version,
+                );
+                crate::sync::apply::seams::install_proof_identity(
+                    &fixture.root.join("new.txt"),
+                    new_identity,
+                );
+            }
+            let (runtime, _) = unlink_runtime(&fixture);
+
+            assert_eq!(runtime.recover_actions().await.unwrap(), 0);
+            assert_eq!(
+                fixture
+                    .account
+                    .local_action(fixture.connection, rename_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                LocalActionState::Recovered,
+                "the conflict copy's pre-update placeholder still names the original item"
+            );
+            assert_eq!(
+                fixture
+                    .account
+                    .local_action(fixture.connection, update_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                if update_landed {
+                    LocalActionState::Recovered
+                } else {
+                    LocalActionState::Pending
+                }
+            );
+            assert!(
+                fixture
+                    .account
+                    .list_active_outbox(fixture.connection, u32::MAX)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "neither completed phase manufactures a replacement edit"
+            );
+            runtime.disconnect().await.unwrap();
+            fixture.state.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn combined_resolve_startup_requires_post_move_evidence() {
+        #[derive(Clone, Copy)]
+        enum Stage {
+            BeforeRename,
+            AfterRenameWithoutEvidence,
+            AfterRenameWithEvidence,
+        }
+        for stage in [
+            Stage::BeforeRename,
+            Stage::AfterRenameWithoutEvidence,
+            Stage::AfterRenameWithEvidence,
+        ] {
+            let fixture = crate::sync::test_support::connection_fixture().await;
+            let item = local_item(&fixture, "old.txt").await;
+            std::fs::write(fixture.root.join("old.txt"), b"A").unwrap();
+            let before = query_file_state(&fixture.root.join("old.txt")).unwrap();
+            let observation = fixture
+                .account
+                .bump_observation(
+                    fixture.connection,
+                    item,
+                    before.usn.and_then(|usn| u64::try_from(usn).ok()),
+                )
+                .await
+                .unwrap();
+            let rename_id = hfdrive_core::ids::ActionId::new();
+            let old_version = VersionId::new();
+            let new_version = VersionId::new();
+            let rename = fixture
+                .account
+                .record_local_action(hfdrive_state::LocalAction {
+                    connection_id: fixture.connection,
+                    action_id: rename_id,
+                    item_id: Some(item),
+                    kind: hfdrive_state::LocalActionKind::Rename,
+                    expected_file_id: Some(
+                        before
+                            .identity
+                            .file_id
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect(),
+                    ),
+                    expected_generation: Some(observation.generation),
+                    expected_usn: before.usn.and_then(|usn| u64::try_from(usn).ok()),
+                    old_version: Some(old_version),
+                    new_version: Some(new_version),
+                    source_path: Some(PathBuf::from("old.txt")),
+                    target_path: Some(PathBuf::from("new.txt")),
+                    recovery_path: None,
+                    state: LocalActionState::InProgress,
+                })
+                .await
+                .unwrap();
+            let update_id = crate::sync::plan::post_rename_update_id(rename_id).unwrap();
+            match stage {
+                Stage::BeforeRename => {
+                    std::fs::write(fixture.root.join("old.txt"), b"before restart edit").unwrap();
+                }
+                Stage::AfterRenameWithoutEvidence | Stage::AfterRenameWithEvidence => {
+                    std::fs::rename(fixture.root.join("old.txt"), fixture.root.join("new.txt"))
+                        .unwrap();
+                    if matches!(stage, Stage::AfterRenameWithEvidence) {
+                        let moved = query_file_state(&fixture.root.join("new.txt")).unwrap();
+                        fixture
+                            .account
+                            .record_local_action(hfdrive_state::LocalAction {
+                                connection_id: fixture.connection,
+                                action_id: update_id,
+                                item_id: Some(item),
+                                kind: hfdrive_state::LocalActionKind::UpdatePlaceholder,
+                                expected_file_id: rename.expected_file_id.clone(),
+                                expected_generation: rename.expected_generation,
+                                expected_usn: moved.usn.and_then(|usn| u64::try_from(usn).ok()),
+                                old_version: Some(old_version),
+                                new_version: Some(new_version),
+                                source_path: Some(PathBuf::from("new.txt")),
+                                target_path: Some(PathBuf::from("new.txt")),
+                                recovery_path: None,
+                                state: LocalActionState::InProgress,
+                            })
+                            .await
+                            .unwrap();
+                    }
+                    std::fs::write(fixture.root.join("new.txt"), b"after restart edit").unwrap();
+                }
+            }
+            let (runtime, cancel) = unlink_runtime(&fixture);
+            assert_eq!(runtime.recover_actions().await.unwrap(), 1);
+            let recovered_rename = fixture
+                .account
+                .local_action(fixture.connection, rename_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let update = fixture
+                .account
+                .local_action(fixture.connection, update_id)
+                .await
+                .unwrap();
+            match stage {
+                Stage::BeforeRename => {
+                    assert_eq!(recovered_rename.state, LocalActionState::Requeued);
+                    assert_eq!(
+                        std::fs::read(fixture.root.join("old.txt")).unwrap(),
+                        b"before restart edit"
+                    );
+                }
+                Stage::AfterRenameWithoutEvidence => {
+                    assert_eq!(recovered_rename.state, LocalActionState::Requeued);
+                    assert!(update.is_none());
+                    assert_eq!(
+                        std::fs::read(fixture.root.join("new.txt")).unwrap(),
+                        b"after restart edit"
+                    );
+                    let handoff = crate::sync::publish::execute_pending_actions(
+                        &runtime.round_context(&cancel),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(handoff.requeued, 1);
+                    let replacement = OperationId::from_uuid(*rename_id.as_uuid()).unwrap();
+                    assert!(
+                        fixture
+                            .account
+                            .outbox_entry(fixture.connection, replacement)
+                            .await
+                            .unwrap()
+                            .is_some(),
+                        "recovery binds the edited destination instead of inferring a source deletion"
+                    );
+                }
+                Stage::AfterRenameWithEvidence => {
+                    assert_eq!(recovered_rename.state, LocalActionState::Recovered);
+                    assert_eq!(update.unwrap().state, LocalActionState::Requeued);
+                    assert_eq!(
+                        std::fs::read(fixture.root.join("new.txt")).unwrap(),
+                        b"after restart edit"
+                    );
+                }
+            }
+            runtime.disconnect().await.unwrap();
+            fixture.state.close().await.unwrap();
+        }
     }
 
     /// A failed pending-action query fails closed: the pass closes nothing
@@ -4462,11 +8041,17 @@ mod tests {
             None,
             None,
             0,
-            &SyncIntent::Delete { item_id: *item_id.as_uuid() },
+            &SyncIntent::Delete {
+                item_id: *item_id.as_uuid(),
+            },
         )
         .unwrap();
         let operation = entry.operation_id;
-        fixture.account.record_observed_work(None, entry, None).await.unwrap();
+        fixture
+            .account
+            .record_observed_work(None, entry, None)
+            .await
+            .unwrap();
         for transition in [
             hfdrive_state::OutboxTransition::MetadataReady {
                 candidate_commit: hfdrive_core::ids::CommitId::new(),
@@ -4476,7 +8061,11 @@ mod tests {
             hfdrive_state::OutboxTransition::Published,
             hfdrive_state::OutboxTransition::LocalApplyPending,
         ] {
-            fixture.account.transition_outbox(fixture.connection, operation, transition).await.unwrap();
+            fixture
+                .account
+                .transition_outbox(fixture.connection, operation, transition)
+                .await
+                .unwrap();
         }
 
         // Closing the state worker makes the query fail; the entry must stay
@@ -4605,12 +8194,18 @@ mod tests {
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("only {} of {count} uploads reached the payload stage", window.started().len()));
+        .unwrap_or_else(|_| {
+            panic!(
+                "only {} of {count} uploads reached the payload stage",
+                window.started().len()
+            )
+        });
     }
 
     impl crate::sync::remote::RemoteOps for RecordingRemote {
         type Reader = crate::sync::test_support::UnusedReader;
         type Events = crate::sync::test_support::UnusedEvents;
+        type OrdinaryReader = crate::sync::test_support::UnusedOrdinaryRead;
 
         fn event_source(&self) -> Result<Self::Events, crate::sync::remote::RemoteError> {
             Err(crate::sync::remote::RemoteError::Transport)
@@ -4619,7 +8214,8 @@ mod tests {
         async fn read_head(
             &self,
             _: &CancellationToken,
-        ) -> Result<Option<crate::sync::remote::RemoteHead>, crate::sync::remote::RemoteError> {
+        ) -> Result<Option<crate::sync::remote::RemoteHead>, crate::sync::remote::RemoteError>
+        {
             self.head_reads.fetch_add(1, Ordering::Relaxed);
             Ok(self.head.clone())
         }
@@ -4628,7 +8224,8 @@ mod tests {
             &self,
             _: hfdrive_publication::coordinator::PublicationCandidate,
             _: &CancellationToken,
-        ) -> Result<hfdrive_publication::coordinator::InitOutcome, crate::sync::remote::RemoteError> {
+        ) -> Result<hfdrive_publication::coordinator::InitOutcome, crate::sync::remote::RemoteError>
+        {
             self.publishes.fetch_add(1, Ordering::Relaxed);
             Err(crate::sync::remote::RemoteError::Transport)
         }
@@ -4638,7 +8235,8 @@ mod tests {
             _: &crate::sync::remote::RemoteHead,
             _: hfdrive_publication::coordinator::PublicationCandidate,
             _: &CancellationToken,
-        ) -> Result<hfdrive_publication::coordinator::PublishResult, crate::sync::remote::RemoteError> {
+        ) -> Result<hfdrive_publication::coordinator::PublishResult, crate::sync::remote::RemoteError>
+        {
             self.publishes.fetch_add(1, Ordering::Relaxed);
             Err(crate::sync::remote::RemoteError::Transport)
         }
@@ -4648,7 +8246,10 @@ mod tests {
             _: &hfdrive_publication::coordinator::PublicationCandidate,
             _: Option<hfdrive_publication::ancestry::AncestryCursor>,
             _: &CancellationToken,
-        ) -> Result<hfdrive_publication::coordinator::UncertainResolution, crate::sync::remote::RemoteError> {
+        ) -> Result<
+            hfdrive_publication::coordinator::UncertainResolution,
+            crate::sync::remote::RemoteError,
+        > {
             Err(crate::sync::remote::RemoteError::Transport)
         }
 
@@ -4682,7 +8283,8 @@ mod tests {
             }
             Ok(hfdrive_hf::IngestionCheckpoint {
                 target_key: snapshot.path.to_string_lossy().into_owned(),
-                xet_file_id: hfdrive_core::storage::XetFileId::new(format!("{:064x}", 7u64)).unwrap(),
+                xet_file_id: hfdrive_core::storage::XetFileId::new(format!("{:064x}", 7u64))
+                    .unwrap(),
                 size: snapshot.size,
                 sha256: snapshot.sha256.clone(),
                 sdk_task_id: 1,
@@ -4709,7 +8311,7 @@ mod tests {
             &self,
             snapshot: &hfdrive_core::storage::StableSnapshot,
             committed: &hfdrive_hf::CasCommitCheckpoint,
-                _: &CancellationToken,
+            _: &CancellationToken,
         ) -> Result<hfdrive_core::storage::ObjectRef, crate::sync::remote::RemoteError> {
             self.bindings.fetch_add(1, Ordering::Relaxed);
             if let Some(window) = &self.upload_window {
@@ -4738,13 +8340,212 @@ mod tests {
             Err(crate::sync::remote::RemoteError::Transport)
         }
 
-        async fn probe_read(&self, _: &CancellationToken) -> Result<(), crate::sync::remote::RemoteError> {
+        async fn probe_read(
+            &self,
+            _: &CancellationToken,
+        ) -> Result<(), crate::sync::remote::RemoteError> {
             Ok(())
         }
 
-        async fn probe_write(&self, _: &CancellationToken) -> Result<(), crate::sync::remote::RemoteError> {
+        async fn probe_write(
+            &self,
+            _: &CancellationToken,
+        ) -> Result<(), crate::sync::remote::RemoteError> {
             Ok(())
         }
+
+        async fn list_ordinary(
+            &self,
+            _: Option<crate::sync::ordinary_remote::OrdinaryCursor>,
+            _: &CancellationToken,
+        ) -> Result<crate::sync::ordinary_remote::OrdinaryListing, crate::sync::remote::RemoteError>
+        {
+            Err(crate::sync::remote::RemoteError::ReadOnly)
+        }
+
+        async fn observe_ordinary(
+            &self,
+            _: &hfdrive_core::storage::OrdinaryPath,
+            _: &CancellationToken,
+        ) -> Result<
+            Option<crate::sync::ordinary_remote::OrdinaryObject>,
+            crate::sync::remote::RemoteError,
+        > {
+            Err(crate::sync::remote::RemoteError::ReadOnly)
+        }
+
+        async fn open_ordinary(
+            &self,
+            _: &hfdrive_core::storage::OrdinaryPath,
+            _: &CancellationToken,
+        ) -> Result<Self::OrdinaryReader, crate::sync::remote::RemoteError> {
+            Err(crate::sync::remote::RemoteError::ReadOnly)
+        }
+
+        async fn write_ordinary(
+            &self,
+            _: &hfdrive_core::storage::OrdinaryPath,
+            _: crate::sync::ordinary_remote::OrdinaryGuard,
+            _: &hfdrive_core::storage::StableSnapshot,
+            _: &CancellationToken,
+        ) -> Result<
+            crate::sync::ordinary_remote::OrdinaryWriteOutcome,
+            crate::sync::remote::RemoteError,
+        > {
+            Err(crate::sync::remote::RemoteError::ReadOnly)
+        }
+
+        async fn read_sync_record(
+            &self,
+            _: &hfdrive_core::storage::OrdinaryPath,
+            _: &CancellationToken,
+        ) -> Result<
+            Option<crate::sync::ordinary_remote::SyncRecord>,
+            crate::sync::remote::RemoteError,
+        > {
+            Err(crate::sync::remote::RemoteError::ReadOnly)
+        }
+
+        async fn write_sync_record(
+            &self,
+            _: &hfdrive_core::storage::OrdinaryPath,
+            _: crate::sync::ordinary_remote::OrdinaryGuard,
+            _: bytes::Bytes,
+            _: &CancellationToken,
+        ) -> Result<
+            crate::sync::ordinary_remote::OrdinaryWriteOutcome,
+            crate::sync::remote::RemoteError,
+        > {
+            Err(crate::sync::remote::RemoteError::ReadOnly)
+        }
+    }
+
+    #[tokio::test]
+    async fn controller_reopen_reuses_operation_bound_ready_capture_before_upload() {
+        use crate::sync::test_support::connection_fixture;
+        let fixture = connection_fixture().await;
+        let scheduler = Arc::new(Scheduler::new(Default::default()));
+        let item = local_item(&fixture, "captured.txt").await;
+        let operation = OperationId::new();
+        let upload = UploadId::new();
+        let original = b"original durable capture";
+        std::fs::write(fixture.root.join("captured.txt"), original).unwrap();
+        let entry = intent_entry(
+            fixture.connection,
+            operation,
+            Some(item),
+            None,
+            None,
+            1,
+            &SyncIntent::Create {
+                item_id: *item.as_uuid(),
+                parent_id: *fixture.root_item.as_uuid(),
+                name: "captured.txt".to_owned(),
+                kind: IntentKind::File,
+                content: Some(PendingContent {
+                    upload_id: *upload.as_uuid(),
+                    version_id: *VersionId::new().as_uuid(),
+                    modified_at: "2026-12-04T00:00:00Z".to_owned(),
+                }),
+            },
+        )
+        .unwrap();
+        fixture.account.record_outbox(entry).await.unwrap();
+        let snapshot = hfdrive_core::ids::SnapshotId::new();
+        let cancel = CancellationToken::new();
+        let captured = crate::sync::capture::capture_local_change_journaled(
+            &fixture.account,
+            &scheduler,
+            *fixture.workspace.as_uuid(),
+            &crate::sync::capture::CaptureRequest {
+                connection_id: fixture.connection,
+                source: fixture.root.join("captured.txt"),
+                staging_dir: fixture.directory.path().join("snapshots"),
+                item_id: item,
+                operation_id: operation,
+                snapshot_id: snapshot,
+                upload_id: upload,
+                expected: None,
+                workspace: fixture.workspace,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::sync::publish::load_journal(&fixture.account, fixture.connection, operation)
+                .await
+                .unwrap()
+                .capture,
+            Some(captured.evidence.clone()),
+            "identity/USN evidence is durable before the Ready snapshot can be recovered"
+        );
+        let interrupted = fixture
+            .account
+            .outbox_entry(fixture.connection, operation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(interrupted.state, OutboxState::Observed);
+        assert_eq!(interrupted.snapshot_id, None);
+
+        // The source changes after the capture journal commits but before the
+        // outbox learns SnapshotReady. Reopening must upload the original
+        // operation-owned bytes, never recapture this newer source state.
+        std::fs::write(
+            fixture.root.join("captured.txt"),
+            b"changed live source after capture",
+        )
+        .unwrap();
+        let ingestions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let remote = RecordingRemote {
+            head: None,
+            head_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            ingestions: ingestions.clone(),
+            cas_commits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            bindings: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            publishes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            upload_window: None,
+        };
+        let (_notifications, receiver) = mpsc::channel(1);
+        let runtime = ConnectionRuntime::start(
+            ConnectionConfig {
+                connection_id: fixture.connection,
+                workspace: fixture.workspace,
+                root_item_id: fixture.root_item,
+                device_id: DeviceId::new(),
+                root: fixture.root.clone(),
+                staging_dir: fixture.directory.path().join("snapshots"),
+                recovery_dir: fixture.directory.path().join("recovery"),
+                mode: hfdrive_state::ConnectionMode::Writable,
+                start_paused: true,
+            },
+            fixture.account.clone(),
+            remote,
+            scheduler,
+            Arc::new(crate::sync::activity::ActivityRegistry::new()),
+            cancel.clone(),
+            receiver,
+        );
+        runtime.resume();
+        runtime.upload_pass(&runtime.round_context(&cancel)).await;
+
+        let uploaded = fixture
+            .account
+            .outbox_entry(fixture.connection, operation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(uploaded.state, OutboxState::PayloadReady);
+        assert_eq!(uploaded.snapshot_id, Some(snapshot));
+        assert_eq!(
+            uploaded.object_ref.unwrap().sha256,
+            hfdrive_core::storage::Sha256Digest::of(original)
+        );
+        assert_eq!(ingestions.load(Ordering::Relaxed), 1);
+        cancel.cancel();
+        runtime.disconnect().await.unwrap();
+        fixture.state.close().await.unwrap();
     }
 
     /// Pause cancels the active round's token and is re-checked before every
@@ -4784,10 +8585,12 @@ mod tests {
                 mode: hfdrive_state::ConnectionMode::Writable,
                 start_paused: true,
             },
-            fixture.account.clone(), remote,
+            fixture.account.clone(),
+            remote,
             Arc::new(Scheduler::new(Default::default())),
             Arc::new(crate::sync::activity::ActivityRegistry::new()),
-            cancel.clone(), receiver,
+            cancel.clone(),
+            receiver,
         );
         runtime.resume();
 
@@ -4816,7 +8619,11 @@ mod tests {
                 },
             )
             .unwrap();
-            fixture.account.record_observed_work(None, entry, None).await.unwrap();
+            fixture
+                .account
+                .record_observed_work(None, entry, None)
+                .await
+                .unwrap();
         }
 
         // The round runs on its own task: the test controls the interleaving
@@ -4841,24 +8648,60 @@ mod tests {
         // the pause lands; the third upload is still queued behind them.
         wait_for_uploads(&window, 2).await;
         assert_eq!(window.live_now(), 2, "the two uploads overlap in flight");
-        assert_eq!(window.peak(), 2, "the bounded window runs at most two uploads at once");
+        assert_eq!(
+            window.peak(),
+            2,
+            "the bounded window runs at most two uploads at once"
+        );
         runtime.pause();
         window.release_uploads(2);
         drive.await.unwrap();
 
         // The in-flight uploads drain their durable payload boundary ...
         for operation in &dispatch_order[..2] {
-            let entry = fixture.account.outbox_entry(fixture.connection, *operation).await.unwrap().unwrap();
-            assert_eq!(entry.state, OutboxState::PayloadReady, "in-flight work drains: {entry:?}");
+            let entry = fixture
+                .account
+                .outbox_entry(fixture.connection, *operation)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                entry.state,
+                OutboxState::PayloadReady,
+                "in-flight work drains: {entry:?}"
+            );
         }
         // ... while the queued third upload never starts, and the paused
         // round never reaches the `HEAD` write.
-        let third = fixture.account.outbox_entry(fixture.connection, dispatch_order[2]).await.unwrap().unwrap();
-        assert_eq!(third.state, OutboxState::Observed, "the queued third upload never started: {third:?}");
-        assert!(third.object_ref.is_none(), "no payload was bound for the paused entry");
-        assert!(third.candidate_commit.is_none(), "no HEAD mutation was staged for the paused entry");
-        assert_eq!(window.started().len(), 2, "only the two windowed uploads ever ran");
-        assert_eq!(publishes.load(Ordering::Relaxed), 0, "a paused round never reaches the HEAD write");
+        let third = fixture
+            .account
+            .outbox_entry(fixture.connection, dispatch_order[2])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            third.state,
+            OutboxState::Observed,
+            "the queued third upload never started: {third:?}"
+        );
+        assert!(
+            third.object_ref.is_none(),
+            "no payload was bound for the paused entry"
+        );
+        assert!(
+            third.candidate_commit.is_none(),
+            "no HEAD mutation was staged for the paused entry"
+        );
+        assert_eq!(
+            window.started().len(),
+            2,
+            "only the two windowed uploads ever ran"
+        );
+        assert_eq!(
+            publishes.load(Ordering::Relaxed),
+            0,
+            "a paused round never reaches the HEAD write"
+        );
         cancel.cancel();
         runtime.disconnect().await.unwrap();
         fixture.state.close().await.unwrap();
@@ -4894,10 +8737,12 @@ mod tests {
                 mode: hfdrive_state::ConnectionMode::Writable,
                 start_paused: true,
             },
-            fixture.account.clone(), remote,
+            fixture.account.clone(),
+            remote,
             Arc::new(Scheduler::new(Default::default())),
             Arc::new(crate::sync::activity::ActivityRegistry::new()),
-            cancel.clone(), receiver,
+            cancel.clone(),
+            receiver,
         );
         runtime.resume();
 
@@ -4930,7 +8775,11 @@ mod tests {
             )
             .unwrap();
             let operation = entry.operation_id;
-            fixture.account.record_observed_work(None, entry, None).await.unwrap();
+            fixture
+                .account
+                .record_observed_work(None, entry, None)
+                .await
+                .unwrap();
             operations.push(operation);
         }
 
@@ -4958,7 +8807,11 @@ mod tests {
         )
         .unwrap();
         let history_operation = history_entry.operation_id;
-        fixture.account.record_observed_work(None, history_entry, None).await.unwrap();
+        fixture
+            .account
+            .record_observed_work(None, history_entry, None)
+            .await
+            .unwrap();
         for transition in [
             hfdrive_state::OutboxTransition::MetadataReady {
                 candidate_commit: hfdrive_core::ids::CommitId::new(),
@@ -4968,16 +8821,37 @@ mod tests {
             hfdrive_state::OutboxTransition::Published,
             hfdrive_state::OutboxTransition::LocalApplyPending,
         ] {
-            fixture.account.transition_outbox(fixture.connection, history_operation, transition).await.unwrap();
+            fixture
+                .account
+                .transition_outbox(fixture.connection, history_operation, transition)
+                .await
+                .unwrap();
         }
-        fixture.account.complete_outbox(fixture.connection, history_operation).await.unwrap();
+        fixture
+            .account
+            .complete_outbox(fixture.connection, history_operation)
+            .await
+            .unwrap();
 
         // The pass's own listing sees only the three eligible rows; the
         // completed row stays durable history.
-        let active = fixture.account.list_active_outbox(fixture.connection, u32::MAX).await.unwrap();
-        assert_eq!(active.len(), 3, "completed history is excluded from the active listing");
+        let active = fixture
+            .account
+            .list_active_outbox(fixture.connection, u32::MAX)
+            .await
+            .unwrap();
         assert_eq!(
-            fixture.account.list_outbox(fixture.connection, None, u32::MAX).await.unwrap().len(),
+            active.len(),
+            3,
+            "completed history is excluded from the active listing"
+        );
+        assert_eq!(
+            fixture
+                .account
+                .list_outbox(fixture.connection, None, u32::MAX)
+                .await
+                .unwrap()
+                .len(),
             4,
             "completed history is retained durably"
         );
@@ -4994,9 +8868,20 @@ mod tests {
         // Two uploads overlap at the payload stage; the pass must not start a
         // third while its window is full.
         wait_for_uploads(&window, 2).await;
-        assert_eq!(window.live_now(), 2, "the first two eligible entries overlap");
-        assert_eq!(window.peak(), 2, "the bounded window runs at most two uploads at once");
-        assert!(!window.overflowed(), "no third upload ever overlapped the window");
+        assert_eq!(
+            window.live_now(),
+            2,
+            "the first two eligible entries overlap"
+        );
+        assert_eq!(
+            window.peak(),
+            2,
+            "the bounded window runs at most two uploads at once"
+        );
+        assert!(
+            !window.overflowed(),
+            "no third upload ever overlapped the window"
+        );
         assert_eq!(
             window.started().len(),
             2,
@@ -5006,7 +8891,11 @@ mod tests {
 
         // The pair drains and the last eligible entry runs on its own.
         wait_for_uploads(&window, 3).await;
-        assert_eq!(window.peak(), 2, "the third upload starts only after a slot frees");
+        assert_eq!(
+            window.peak(),
+            2,
+            "the third upload starts only after a slot frees"
+        );
         window.release_uploads(1);
         pass.await.unwrap();
 
@@ -5015,18 +8904,38 @@ mod tests {
         ran.sort();
         let mut expected = eligible_uploads;
         expected.sort();
-        assert_eq!(ran, expected, "every eligible entry ran exactly once and history ran never");
+        assert_eq!(
+            ran, expected,
+            "every eligible entry ran exactly once and history ran never"
+        );
         for operation in &operations {
-            let entry = fixture.account.outbox_entry(fixture.connection, *operation).await.unwrap().unwrap();
+            let entry = fixture
+                .account
+                .outbox_entry(fixture.connection, *operation)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 entry.state,
                 OutboxState::PayloadReady,
                 "every eligible entry reached its durable payload boundary: {entry:?}"
             );
         }
-        let history = fixture.account.outbox_entry(fixture.connection, history_operation).await.unwrap().unwrap();
-        assert_eq!(history.state, OutboxState::Complete, "completed history stays completed");
-        assert!(history.object_ref.is_none(), "completed history is never uploaded");
+        let history = fixture
+            .account
+            .outbox_entry(fixture.connection, history_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            history.state,
+            OutboxState::Complete,
+            "completed history stays completed"
+        );
+        assert!(
+            history.object_ref.is_none(),
+            "completed history is never uploaded"
+        );
 
         cancel.cancel();
         runtime.disconnect().await.unwrap();
@@ -5053,16 +8962,22 @@ mod tests {
             let (_notifications, receiver) = mpsc::channel(1);
             let runtime = ConnectionRuntime::start(
                 ConnectionConfig {
-                    connection_id: fixture.connection, workspace: fixture.workspace,
-                    root_item_id: fixture.root_item, device_id: DeviceId::new(),
+                    connection_id: fixture.connection,
+                    workspace: fixture.workspace,
+                    root_item_id: fixture.root_item,
+                    device_id: DeviceId::new(),
                     root: fixture.root.clone(),
                     staging_dir: fixture.directory.path().join("snapshots"),
                     recovery_dir: fixture.directory.path().join("recovery"),
-                    mode: hfdrive_state::ConnectionMode::Writable, start_paused: true,
+                    mode: hfdrive_state::ConnectionMode::Writable,
+                    start_paused: true,
                 },
-                fixture.account.clone(), remote, scheduler.clone(),
+                fixture.account.clone(),
+                remote,
+                scheduler.clone(),
                 Arc::new(crate::sync::activity::ActivityRegistry::new()),
-                CancellationToken::new(), receiver,
+                CancellationToken::new(),
+                receiver,
             );
             runtime.resume();
             let mut queued = Vec::new();
@@ -5070,7 +8985,12 @@ mod tests {
                 std::fs::write(fixture.root.join(name), b"local bytes").unwrap();
                 let item = local_item(fixture, name).await;
                 let entry = intent_entry(
-                    fixture.connection, OperationId::new(), Some(item), None, None, 0,
+                    fixture.connection,
+                    OperationId::new(),
+                    Some(item),
+                    None,
+                    None,
+                    0,
                     &SyncIntent::Content {
                         item_id: *item.as_uuid(),
                         content: PendingContent {
@@ -5079,9 +8999,14 @@ mod tests {
                             modified_at: "2026-11-17T00:00:00Z".to_owned(),
                         },
                     },
-                ).unwrap();
+                )
+                .unwrap();
                 queued.push(entry.operation_id);
-                fixture.account.record_observed_work(None, entry, None).await.unwrap();
+                fixture
+                    .account
+                    .record_observed_work(None, entry, None)
+                    .await
+                    .unwrap();
             }
             operations.push(queued);
             runtimes.push(runtime);
@@ -5103,17 +9028,39 @@ mod tests {
         });
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while scheduler.stats().queued_by_class.iter().sum::<usize>() < 2 {
-                assert_eq!(window.started().len(), 2, "the second connection bypassed global admission");
+                assert_eq!(
+                    window.started().len(),
+                    2,
+                    "the second connection bypassed global admission"
+                );
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         queued_cancel.cancel();
         second_pass.await.unwrap();
-        assert_eq!(window.started().len(), 2, "cancelled waiters never dispatch");
-        assert_eq!(window.live_now(), 2, "the first connection keeps overlapping");
+        assert_eq!(
+            window.started().len(),
+            2,
+            "cancelled waiters never dispatch"
+        );
+        assert_eq!(
+            window.live_now(),
+            2,
+            "the first connection keeps overlapping"
+        );
         for operation in &operations[1] {
-            assert_eq!(second.account.outbox_entry(second.connection, *operation).await.unwrap().unwrap().state,
-                OutboxState::Observed);
+            assert_eq!(
+                second
+                    .account
+                    .outbox_entry(second.connection, *operation)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                OutboxState::Observed
+            );
         }
 
         // A fresh pass queues behind the same global slots, then proceeds
@@ -5136,8 +9083,16 @@ mod tests {
         assert_eq!(scheduler.stats().upload_active, 0);
         for (fixture, queued) in [&first, &second].into_iter().zip(&operations) {
             for operation in queued {
-                assert_eq!(fixture.account.outbox_entry(fixture.connection, *operation).await.unwrap().unwrap().state,
-                    OutboxState::PayloadReady);
+                assert_eq!(
+                    fixture
+                        .account
+                        .outbox_entry(fixture.connection, *operation)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .state,
+                    OutboxState::PayloadReady
+                );
             }
         }
         for runtime in runtimes {

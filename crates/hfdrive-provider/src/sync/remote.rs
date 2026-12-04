@@ -17,13 +17,21 @@
 
 use hfdrive_core::format::HeadV1;
 use hfdrive_core::ids::{CommitId, ItemId, OperationId, WorkspaceId};
-use hfdrive_core::storage::{ByteRange, ObjectRef, StableSnapshot};
+use hfdrive_core::storage::{ByteRange, ObjectRef, OrdinaryPath, StableSnapshot};
 use hfdrive_hf::{CasCommitCheckpoint, IngestionCheckpoint, NativeError};
 use hfdrive_publication::ancestry::AncestryCursor;
-use hfdrive_publication::coordinator::{InitOutcome, PublicationCandidate, PublishResult, UncertainResolution};
-use hfdrive_publication::{MetadataRecord, OpaqueEtag, PublicationError};
+use hfdrive_publication::coordinator::{
+    InitOutcome, PublicationCandidate, PublishResult, UncertainResolution,
+};
+use hfdrive_publication::transport::{ControlKey, ControlRecord, MAX_CONTROL_RECORD_BYTES};
+use hfdrive_publication::{MetadataRecord, OpaqueEtag, OrdinaryTransport, PublicationError};
 use hfdrive_state::RetryClass;
 use tokio_util::sync::CancellationToken;
+
+use crate::sync::ordinary_remote::{
+    self, OrdinaryCursor, OrdinaryEntry, OrdinaryGuard, OrdinaryListing, OrdinaryObject,
+    OrdinaryWriteOutcome, SyncRecord,
+};
 
 /// Unified, non-secret remote failure. Retry classification is explicit so
 /// the outbox can park work instead of spinning.
@@ -64,7 +72,9 @@ impl RemoteError {
             RemoteError::NeedsSignIn => RetryClass::NeedsAuth,
             RemoteError::PermissionDenied | RemoteError::ReadOnly => RetryClass::NeedsUser,
             RemoteError::StorageSetupRequired => RetryClass::NeedsUser,
-            RemoteError::RateLimited { .. } | RemoteError::Transport | RemoteError::SearchIncomplete => RetryClass::Backoff,
+            RemoteError::RateLimited { .. }
+            | RemoteError::Transport
+            | RemoteError::SearchIncomplete => RetryClass::Backoff,
             RemoteError::RemoteContentUnavailable => RetryClass::Backoff,
             RemoteError::Cancelled => RetryClass::None,
             RemoteError::UnsupportedFormat
@@ -77,9 +87,9 @@ impl RemoteError {
     /// Next attempt hint in milliseconds, when the service supplied one.
     pub fn retry_after_ms(&self) -> Option<u64> {
         match self {
-            RemoteError::RateLimited { retry_after_seconds } => {
-                retry_after_seconds.map(|s| s.saturating_mul(1000))
-            }
+            RemoteError::RateLimited {
+                retry_after_seconds,
+            } => retry_after_seconds.map(|s| s.saturating_mul(1000)),
             _ => None,
         }
     }
@@ -98,6 +108,7 @@ impl From<PublicationError> for RemoteError {
                 RemoteError::InvalidResponse
             }
             PublicationError::Transport => RemoteError::Transport,
+            PublicationError::SourceChanged => RemoteError::SourceChanged,
             PublicationError::SearchIncomplete => RemoteError::SearchIncomplete,
             PublicationError::XetRequired => RemoteError::Rejected {
                 detail: "native Xet capability is required for this object".to_owned(),
@@ -109,7 +120,9 @@ impl From<PublicationError> for RemoteError {
                 detail: "publication identity, binding, and credentials do not agree".to_owned(),
             },
             PublicationError::RecordTooLarge | PublicationError::KeyOutOfScope => {
-                RemoteError::Rejected { detail: "publication record out of scope".to_owned() }
+                RemoteError::Rejected {
+                    detail: "publication record out of scope".to_owned(),
+                }
             }
             PublicationError::InvalidCredentialRecord => RemoteError::StorageSetupRequired,
         }
@@ -122,9 +135,11 @@ impl From<NativeError> for RemoteError {
             NativeError::NeedsSignIn => RemoteError::NeedsSignIn,
             NativeError::PermissionDenied => RemoteError::PermissionDenied,
             NativeError::RemoteContentUnavailable => RemoteError::RemoteContentUnavailable,
-            NativeError::RateLimited { retry_after_seconds } => {
-                RemoteError::RateLimited { retry_after_seconds }
-            }
+            NativeError::RateLimited {
+                retry_after_seconds,
+            } => RemoteError::RateLimited {
+                retry_after_seconds,
+            },
             NativeError::Transport => RemoteError::Transport,
             NativeError::Cancelled => RemoteError::Cancelled,
             NativeError::SourceChanged => RemoteError::SourceChanged,
@@ -187,6 +202,15 @@ pub trait RangeSource: Send + 'static {
     fn cancel(&mut self);
 }
 
+/// Native metadata from one direct exact-key ordinary-object observation.
+/// Unlike an inventory entry, this evidence is captured at the instant the
+/// caller proves a cleanup premise; no supplemental object transport is used.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeOrdinaryMetadata {
+    pub size: u64,
+    pub content_id: Option<String>,
+}
+
 /// The remote effect boundary for one connection.
 ///
 /// The three payload stages are separate calls so the caller can persist each
@@ -197,6 +221,8 @@ pub trait RangeSource: Send + 'static {
 pub trait RemoteOps: Send + Sync + 'static {
     type Reader: RangeSource;
     type Events: crate::remote_watch::RemoteEvents;
+    /// The bounded chunk source ordinary object reads stream through.
+    type OrdinaryReader: hfdrive_publication::OrdinaryChunks;
 
     /// The drive-bound event source for remote invalidations.
     fn event_source(&self) -> Result<Self::Events, RemoteError>;
@@ -305,6 +331,96 @@ pub trait RemoteOps: Send + Sync + 'static {
         &self,
         cancel: &CancellationToken,
     ) -> impl Future<Output = Result<(), RemoteError>> + Send;
+
+    /// One page of the raw ordinary bucket tree (the whole tree, including
+    /// the managed `.hfdrive/` namespace — classification is the caller's).
+    /// A walk that reaches `next: None` covered the whole tree; a listing gap
+    /// is never an absence and never a deletion.
+    fn list_ordinary(
+        &self,
+        cursor: Option<OrdinaryCursor>,
+        cancel: &CancellationToken,
+    ) -> impl Future<Output = Result<OrdinaryListing, RemoteError>> + Send;
+
+    /// Direct native metadata observation of one exact ordinary key. `None`
+    /// is the observed absence of this key at this instant. This proof never
+    /// uses an inventory snapshot or the supplemental object transport.
+    /// Boundaries without native metadata support fail closed for cleanup.
+    fn observe_ordinary_native(
+        &self,
+        path: &OrdinaryPath,
+        cancel: &CancellationToken,
+    ) -> impl Future<Output = Result<Option<NativeOrdinaryMetadata>, RemoteError>> + Send {
+        let _ = (path, cancel);
+        async { Err(RemoteError::ReadOnly) }
+    }
+
+    /// Direct observation of one exact ordinary key. `None` is the observed
+    /// absence of this key at this instant — never a listing gap and never a
+    /// deletion proof. The returned object carries the exact size and the
+    /// strong validator of the single response observed.
+    fn observe_ordinary(
+        &self,
+        path: &OrdinaryPath,
+        cancel: &CancellationToken,
+    ) -> impl Future<Output = Result<Option<OrdinaryObject>, RemoteError>> + Send;
+
+    /// Whole-object `GET` streamed in bounded chunks (never whole-file
+    /// buffering). The reader's `observed()` evidence is captured from the
+    /// very response carrying the bytes; a body that disagrees with it is
+    /// [`RemoteError::InvalidResponse`], never a quiet success. A `GET` 404
+    /// is the path-scoped disappearance of this exact key at this instant —
+    /// [`RemoteError::RemoteContentUnavailable`] here, never a deletion proof
+    /// and never an invalid response; every other malformed answer stays
+    /// [`RemoteError::InvalidResponse`].
+    fn open_ordinary(
+        &self,
+        path: &OrdinaryPath,
+        cancel: &CancellationToken,
+    ) -> impl Future<Output = Result<Self::OrdinaryReader, RemoteError>> + Send;
+
+    /// One guarded ordinary write from a flushed stable capture. Creation is
+    /// `If-None-Match: *`; replacement is exactly one `If-Match` on the
+    /// strong validator captured when the write was planned (or the preserved
+    /// guard evidence of its transition) — never a freshly observed ETag,
+    /// which could authorize overwriting an intervening Hub edit. There is
+    /// no unguarded fallback and no delete/rename-cleanup.
+    /// [`OrdinaryWriteOutcome::Committed`] carries matched destination
+    /// evidence; an answer that did not identify the destination is
+    /// `Ambiguous` and is settled against actual destination bytes before
+    /// anything is recorded.
+    fn write_ordinary(
+        &self,
+        path: &OrdinaryPath,
+        guard: OrdinaryGuard,
+        source: &StableSnapshot,
+        cancel: &CancellationToken,
+    ) -> impl Future<Output = Result<OrdinaryWriteOutcome, RemoteError>> + Send;
+
+    /// One bounded read of the per-path sync agreement record
+    /// (`.hfdrive/sync/entries/<path-hash>.json`). Body and strong validator
+    /// come from the one GET response when a supplemental transport exists; a
+    /// native-only read carries `validator: None` and can never authorize a
+    /// conditional write. A missing record means the path was never uploaded —
+    /// never a deletion.
+    fn read_sync_record(
+        &self,
+        path: &OrdinaryPath,
+        cancel: &CancellationToken,
+    ) -> impl Future<Output = Result<Option<SyncRecord>, RemoteError>> + Send;
+
+    /// One guarded write of the per-path sync agreement record. Creation is
+    /// `If-None-Match: *`; replacement is exactly one `If-Match` on the
+    /// preserved record validator. The control answers carry no destination
+    /// evidence, so an unevidenced success surfaces as `Ambiguous` and is
+    /// settled against the record object's actual bytes. There is no DELETE.
+    fn write_sync_record(
+        &self,
+        path: &OrdinaryPath,
+        guard: OrdinaryGuard,
+        bytes: Bytes,
+        cancel: &CancellationToken,
+    ) -> impl Future<Output = Result<OrdinaryWriteOutcome, RemoteError>> + Send;
 }
 
 // ---------------------------------------------------------------------------
@@ -321,16 +437,17 @@ use hfdrive_hf::{HeadRead, NativeBucketStore, NativeControl, NativeLease};
 /// the connection has supplemental publication credentials. Read-only
 /// connections carry no coordinator: committed state is materialized through
 /// the native bounded record reads and range streams.
-pub struct LiveRemote<T: hfdrive_auth::TokenSource, S: hfdrive_publication::coordinator::PublicationStore>
-{
+pub struct LiveRemote<
+    T: hfdrive_auth::TokenSource,
+    S: hfdrive_publication::coordinator::PublicationStore,
+> {
     native: NativeBucketStore<T>,
     control: NativeControl<T>,
     publication: Option<PublicationCoordinator<NativeBucketStore<T>, S>>,
     /// Live sessions bridge ordinary ingestion and CAS commit. A cache miss
     /// after restart follows the durable-checkpoint recovery path below.
-    pending_ingested: tokio::sync::Mutex<
-        std::collections::HashMap<String, hfdrive_hf::StagedIngested<T>>,
-    >,
+    pending_ingested:
+        tokio::sync::Mutex<std::collections::HashMap<String, hfdrive_hf::StagedIngested<T>>>,
     /// Weak per-target locks serialize check/ingest/insert without blocking
     /// unrelated uploads. Entries disappear when no attempt holds a lock.
     ingest_locks: tokio::sync::Mutex<
@@ -382,22 +499,38 @@ where
     /// The drive-bound event source for one remote watch worker.
     pub fn event_source(&self) -> Result<crate::remote_watch::StoreEvents<T>, RemoteError> {
         let lease = self.lease()?;
-        Ok(crate::remote_watch::StoreEvents::new(self.native.clone(), lease))
+        Ok(crate::remote_watch::StoreEvents::new(
+            self.native.clone(),
+            lease,
+        ))
     }
 
     fn lease(&self) -> Result<NativeLease, RemoteError> {
         self.native.capture_lease().map_err(Into::into)
     }
 
-    fn publication(
-        &self,
-    ) -> Result<&PublicationCoordinator<NativeBucketStore<T>, S>, RemoteError> {
+    fn publication(&self) -> Result<&PublicationCoordinator<NativeBucketStore<T>, S>, RemoteError> {
         self.publication
             .as_ref()
             .ok_or(RemoteError::StorageSetupRequired)
     }
 
-    fn metadata_key(record: MetadataRecord, prefix: &RemotePrefix) -> hfdrive_core::storage::RelativeKey {
+    /// The supplemental S3 store that drives every ordinary object and sync
+    /// control operation. A connection without supplemental publication
+    /// capability (a read-only attach) never receives one: every ordinary
+    /// operation that needs it reports [`RemoteError::ReadOnly`] and
+    /// dispatches nothing at all.
+    fn ordinary_store(&self) -> Result<&S, RemoteError> {
+        self.publication
+            .as_ref()
+            .map(|publication| publication.store())
+            .ok_or(RemoteError::ReadOnly)
+    }
+
+    fn metadata_key(
+        record: MetadataRecord,
+        prefix: &RemotePrefix,
+    ) -> hfdrive_core::storage::RelativeKey {
         prefix.immutable_key(match record {
             MetadataRecord::Version(id) => ImmutableKey::Version(id),
             MetadataRecord::Catalog(id) => ImmutableKey::Catalog(id),
@@ -451,6 +584,21 @@ fn same_ingestion(left: &IngestionCheckpoint, right: &IngestionCheckpoint) -> bo
         && left.sha256 == right.sha256
 }
 
+/// The failure of one ordinary `GET` at the remote boundary. A 404 is the
+/// path-scoped disappearance of that exact key at that instant — the
+/// listed-object race where the key vanished before the read — and maps to
+/// [`RemoteError::RemoteContentUnavailable`] so the caller can isolate it to
+/// that one path. It is never a deletion proof, and every other invalid
+/// answer keeps its exact classification: a malformed response is still
+/// [`RemoteError::InvalidResponse`], a transport failure still
+/// [`RemoteError::Transport`].
+fn ordinary_get_error(error: PublicationError) -> RemoteError {
+    match error {
+        PublicationError::Absent => RemoteError::RemoteContentUnavailable,
+        other => other.into(),
+    }
+}
+
 /// Reader over `hf-hf`'s bounded ordered range stream.
 pub struct NativeRangeReader {
     inner: hfdrive_hf::RangeReader,
@@ -469,23 +617,29 @@ impl RangeSource for NativeRangeReader {
     }
 }
 
-impl<T, S> RemoteOps for LiveRemote<T, S>
+impl<T> RemoteOps for LiveRemote<T, hfdrive_publication::S3Transport>
 where
     T: hfdrive_auth::TokenSource + 'static,
-    S: hfdrive_publication::coordinator::PublicationStore + 'static,
 {
     type Reader = NativeRangeReader;
     type Events = crate::remote_watch::StoreEvents<T>;
+    type OrdinaryReader = hfdrive_publication::OrdinaryRead;
 
     fn event_source(&self) -> Result<Self::Events, RemoteError> {
         LiveRemote::event_source(self)
     }
 
-    async fn read_head(&self, cancel: &CancellationToken) -> Result<Option<RemoteHead>, RemoteError> {
+    async fn read_head(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<RemoteHead>, RemoteError> {
         match self.publication.as_ref() {
             Some(publication) => {
                 let head = publication.read_head_with_etag(cancel).await?;
-                Ok(head.map(|head| RemoteHead { head: head.head, etag: Some(head.etag) }))
+                Ok(head.map(|head| RemoteHead {
+                    head: head.head,
+                    etag: Some(head.etag),
+                }))
             }
             None => {
                 // Native validated small-record read; no ETag exists on this
@@ -505,7 +659,9 @@ where
                             hfdrive_hf::HeadFormat::Newer { .. } => {
                                 return Err(RemoteError::UnsupportedFormat);
                             }
-                            hfdrive_hf::HeadFormat::Foreign => return Err(RemoteError::InvalidResponse),
+                            hfdrive_hf::HeadFormat::Foreign => {
+                                return Err(RemoteError::InvalidResponse);
+                            }
                         }
                         let head = hfdrive_core::format::from_head_bytes(&record.bytes)
                             .map_err(|_| RemoteError::InvalidResponse)?;
@@ -521,7 +677,10 @@ where
         candidate: PublicationCandidate,
         cancel: &CancellationToken,
     ) -> Result<InitOutcome, RemoteError> {
-        Ok(self.publication()?.initialize_if_absent(candidate, cancel).await?)
+        Ok(self
+            .publication()?
+            .initialize_if_absent(candidate, cancel)
+            .await?)
     }
 
     async fn publish(
@@ -541,7 +700,10 @@ where
             head: expected.head.clone(),
             etag: etag.clone(),
         };
-        Ok(self.publication()?.publish_if_match(&base, candidate, cancel).await?)
+        Ok(self
+            .publication()?
+            .publish_if_match(&base, candidate, cancel)
+            .await?)
     }
 
     async fn resolve_uncertain(
@@ -550,7 +712,10 @@ where
         cursor: Option<AncestryCursor>,
         cancel: &CancellationToken,
     ) -> Result<UncertainResolution, RemoteError> {
-        Ok(self.publication()?.resolve_uncertain_write(candidate, cursor, cancel).await?)
+        Ok(self
+            .publication()?
+            .resolve_uncertain_write(candidate, cursor, cancel)
+            .await?)
     }
 
     async fn find_committed_operation(
@@ -622,7 +787,9 @@ where
             const MAX_PENDING_INGESTED: usize = 8;
             let mut pending = self.pending_ingested.lock().await;
             while pending.len() >= MAX_PENDING_INGESTED {
-                let Some(idle) = pending.keys().next().cloned() else { break };
+                let Some(idle) = pending.keys().next().cloned() else {
+                    break;
+                };
                 if let Some(evicted) = pending.remove(&idle) {
                     let _ = evicted.abort();
                 }
@@ -648,9 +815,13 @@ where
         // commit; the SDK task id is session-local and never compared.
         let cached = {
             let mut pending = self.pending_ingested.lock().await;
-            let parked = pending.get(&ingested.target_key).map(|stage| stage.checkpoint());
+            let parked = pending
+                .get(&ingested.target_key)
+                .map(|stage| stage.checkpoint());
             match parked {
-                Some(live) if same_ingestion(&live, ingested) => pending.remove(&ingested.target_key),
+                Some(live) if same_ingestion(&live, ingested) => {
+                    pending.remove(&ingested.target_key)
+                }
                 Some(_) => {
                     // Stale session under this key: release it explicitly and
                     // recover from the durable checkpoint below.
@@ -664,7 +835,11 @@ where
         };
         let ingested_stage = match cached {
             Some(stage) => stage,
-            None => self.reingest_verified(snapshot, Some(ingested), cancel).await?.0,
+            None => {
+                self.reingest_verified(snapshot, Some(ingested), cancel)
+                    .await?
+                    .0
+            }
         };
         let (_committed, checkpoint) = ingested_stage.commit_cas(cancel).await?;
         Ok(checkpoint)
@@ -679,7 +854,9 @@ where
         let lease = self.lease()?;
         let staged = self.native.resume_committed(&lease, snapshot, committed)?;
         let bound = staged.bind(cancel).await?;
-        bound.payload_ref(&self.native.binding().prefix).map_err(Into::into)
+        bound
+            .payload_ref(&self.native.binding().prefix)
+            .map_err(Into::into)
     }
 
     async fn open_range(
@@ -705,6 +882,186 @@ where
     async fn probe_write(&self, cancel: &CancellationToken) -> Result<(), RemoteError> {
         let lease = self.lease()?;
         Ok(self.native.check_native_write(&lease, cancel).await?)
+    }
+
+    async fn list_ordinary(
+        &self,
+        cursor: Option<OrdinaryCursor>,
+        cancel: &CancellationToken,
+    ) -> Result<OrdinaryListing, RemoteError> {
+        // The raw bucket tree, everything included: classification into the
+        // ordinary tree (and the reserved `.hfdrive/` namespace) is the
+        // caller's. A page walk that ends without a continuation covered the
+        // whole tree; nothing here infers absence from a gap.
+        let lease = self.lease()?;
+        let cursor = cursor
+            .map(|cursor| hfdrive_hf::PageCursor::new(cursor.as_str().to_owned()))
+            .transpose()
+            .map_err(|_| RemoteError::InvalidResponse)?;
+        let page = self
+            .native
+            .list_tree_page(&lease, None, true, 1000, cursor, cancel)
+            .await?;
+        Ok(OrdinaryListing {
+            entries: page
+                .entries
+                .into_iter()
+                .map(|entry| OrdinaryEntry {
+                    key: entry.key,
+                    size: entry.size,
+                    is_file: matches!(entry.kind, hfdrive_hf::PathKind::File),
+                    modified: entry.mtime,
+                    // The native read-only content identity (Xet id) travels
+                    // with the listing: unchanged and same-size changed bytes
+                    // are distinguished without reading — or writing — any
+                    // object.
+                    content_id: entry.xet_file_id.map(|id| id.as_str().to_owned()),
+                })
+                .collect(),
+            next: page
+                .next
+                .map(|next| OrdinaryCursor::new(next.as_str().to_owned())),
+        })
+    }
+
+    async fn observe_ordinary_native(
+        &self,
+        path: &OrdinaryPath,
+        cancel: &CancellationToken,
+    ) -> Result<Option<NativeOrdinaryMetadata>, RemoteError> {
+        let lease = self.lease()?;
+        let Some(metadata) = self
+            .native
+            .ordinary_file_metadata(&lease, path, cancel)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if metadata.key != *path {
+            return Err(RemoteError::InvalidResponse);
+        }
+        Ok(Some(NativeOrdinaryMetadata {
+            size: metadata.size,
+            content_id: metadata.xet_file_id.map(|id| id.as_str().to_owned()),
+        }))
+    }
+
+    async fn observe_ordinary(
+        &self,
+        path: &OrdinaryPath,
+        cancel: &CancellationToken,
+    ) -> Result<Option<OrdinaryObject>, RemoteError> {
+        let store = self.ordinary_store()?;
+        let lease = self.lease()?;
+        match OrdinaryTransport::observe(store, &lease, path, cancel).await {
+            Ok(observation) => Ok(Some(OrdinaryObject::from_observation(&observation))),
+            // Observed absence of this exact key at this instant.
+            Err(PublicationError::Absent) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn open_ordinary(
+        &self,
+        path: &OrdinaryPath,
+        cancel: &CancellationToken,
+    ) -> Result<Self::OrdinaryReader, RemoteError> {
+        let store = self.ordinary_store()?;
+        let lease = self.lease()?;
+        match OrdinaryTransport::open(store, &lease, path, ordinary_remote::chunk_bound(), cancel)
+            .await
+        {
+            Ok(reader) => Ok(reader),
+            Err(error) => Err(ordinary_get_error(error)),
+        }
+    }
+
+    async fn write_ordinary(
+        &self,
+        path: &OrdinaryPath,
+        guard: OrdinaryGuard,
+        source: &StableSnapshot,
+        cancel: &CancellationToken,
+    ) -> Result<OrdinaryWriteOutcome, RemoteError> {
+        let store = self.ordinary_store()?;
+        let lease = self.lease()?;
+        let write = match guard {
+            OrdinaryGuard::Create => {
+                OrdinaryTransport::create(store, &lease, path, source, cancel).await?
+            }
+            OrdinaryGuard::Replace(expected) => {
+                OrdinaryTransport::replace(store, &lease, path, source, &expected, cancel).await?
+            }
+        };
+        Ok(ordinary_remote::write_outcome(write))
+    }
+
+    async fn read_sync_record(
+        &self,
+        path: &OrdinaryPath,
+        cancel: &CancellationToken,
+    ) -> Result<Option<SyncRecord>, RemoteError> {
+        if !ordinary_remote::check_entry_grammar(path) {
+            return Err(RemoteError::InvalidResponse);
+        }
+        let key = ControlKey::path_entry(path);
+        let lease = self.lease()?;
+        match self.publication.as_ref() {
+            Some(publication) => match publication.store().read_control(&lease, &key, cancel).await
+            {
+                Ok(record) => {
+                    // Body and strong validator come from the one response.
+                    let validator = Some(record.etag().clone());
+                    Ok(Some(SyncRecord {
+                        bytes: record.into_body(),
+                        validator,
+                    }))
+                }
+                Err(PublicationError::Absent) => Ok(None),
+                Err(error) => Err(error.into()),
+            },
+            None => {
+                // Native validated small-record read for read-only
+                // connections; no validator exists on this path and none is
+                // ever fabricated.
+                let body = self
+                    .native
+                    .read_record(&lease, key.relative(), MAX_CONTROL_RECORD_BYTES, cancel)
+                    .await?;
+                Ok(body.map(|bytes| SyncRecord {
+                    bytes,
+                    validator: None,
+                }))
+            }
+        }
+    }
+
+    async fn write_sync_record(
+        &self,
+        path: &OrdinaryPath,
+        guard: OrdinaryGuard,
+        bytes: Bytes,
+        cancel: &CancellationToken,
+    ) -> Result<OrdinaryWriteOutcome, RemoteError> {
+        if !ordinary_remote::check_entry_grammar(path) {
+            return Err(RemoteError::InvalidResponse);
+        }
+        let store = self.ordinary_store()?;
+        let key = ControlKey::path_entry(path);
+        let body = ControlRecord::new(bytes)?;
+        let lease = self.lease()?;
+        let outcome = match guard {
+            OrdinaryGuard::Create => store.create_control(&lease, &key, body, cancel).await?,
+            OrdinaryGuard::Replace(expected) => {
+                store
+                    .replace_control(&lease, &key, &expected, body, cancel)
+                    .await?
+            }
+        };
+        // The control answers carry no destination evidence: an unevidenced
+        // success surfaces as Ambiguous and is settled against the record
+        // object's actual bytes before anything is recorded.
+        Ok(ordinary_remote::control_outcome(outcome))
     }
 }
 
@@ -762,15 +1119,17 @@ mod tests {
 
     use super::*;
 
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use hfdrive_auth::{
-        AuthorizationAuthority, AuthorizationError, AuthorizationLease, SecretAccessToken, TokenSource,
+        AuthorizationAuthority, AuthorizationError, AuthorizationLease, SecretAccessToken,
+        TokenSource,
     };
     use hfdrive_core::ids::{AccountKey, UploadId, WorkspaceId};
     use hfdrive_core::storage::{
-        BucketBinding, BucketId, BucketName, DriveBinding, Namespace, OwnerId, OwnerKind, PayloadKey, Sha256Digest,
+        BucketBinding, BucketId, BucketName, DriveBinding, Namespace, OwnerId, OwnerKind,
+        PayloadKey, Sha256Digest,
     };
     use hfdrive_hf::{NativeApi, NativeConfig};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -788,7 +1147,8 @@ mod tests {
         fn access_token(
             &self,
             _account: AccountKey,
-        ) -> impl Future<Output = Result<Arc<SecretAccessToken>, AuthorizationError>> + Send {
+        ) -> impl Future<Output = Result<Arc<SecretAccessToken>, AuthorizationError>> + Send
+        {
             let account = self.account;
             async move {
                 Ok(Arc::new(SecretAccessToken::new(
@@ -804,7 +1164,8 @@ mod tests {
             &self,
             _account: AccountKey,
             _rejected_generation: u64,
-        ) -> impl Future<Output = Result<Arc<SecretAccessToken>, AuthorizationError>> + Send {
+        ) -> impl Future<Output = Result<Arc<SecretAccessToken>, AuthorizationError>> + Send
+        {
             let account = self.account;
             async move {
                 Ok(Arc::new(SecretAccessToken::new(
@@ -816,7 +1177,10 @@ mod tests {
             }
         }
 
-        fn authorization_lease(&self, _account: AccountKey) -> Result<AuthorizationLease, AuthorizationError> {
+        fn authorization_lease(
+            &self,
+            _account: AccountKey,
+        ) -> Result<AuthorizationLease, AuthorizationError> {
             Ok(self.lease.clone())
         }
     }
@@ -887,13 +1251,20 @@ mod tests {
                             "accessToken": "fixture-cas-token",
                         })
                         .to_string();
-                        format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                        format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
                     } else if method == "POST" && path.ends_with("/batch") {
                         batches.fetch_add(1, Ordering::SeqCst);
                         let body = r#"{"success":true,"processed":1,"succeeded":1,"failed":[]}"#;
-                        format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                        format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
                     } else {
-                        "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}".to_owned()
+                        "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}"
+                            .to_owned()
                     };
                     let _ = socket.write_all(response.as_bytes()).await;
                     let _ = socket.flush().await;
@@ -901,7 +1272,12 @@ mod tests {
                 }
             }
         });
-        Fixture { addr, token_refreshes, batches, _task: task }
+        Fixture {
+            addr,
+            token_refreshes,
+            batches,
+            _task: task,
+        }
     }
 
     fn drive_binding(account: AccountKey) -> DriveBinding {
@@ -914,7 +1290,7 @@ mod tests {
                 owner_kind: OwnerKind::Personal,
                 owner_namespace: Namespace::new("ns".to_owned()).unwrap(),
             },
-            prefix: RemotePrefix::new("hfdrive/test-workspace".to_owned()).unwrap(),
+            prefix: RemotePrefix::workspace(),
             workspace_id: WorkspaceId::new(),
         }
     }
@@ -924,10 +1300,16 @@ mod tests {
         binding: DriveBinding,
         cache_dir: std::path::PathBuf,
     ) -> LiveRemote<Stub, hfdrive_publication::S3Transport> {
-        let config = NativeConfig { endpoint: endpoint.clone(), xet_cache_dir: cache_dir, ..NativeConfig::default() };
+        let config = NativeConfig {
+            endpoint: endpoint.clone(),
+            xet_cache_dir: cache_dir,
+            ..NativeConfig::default()
+        };
         let account = binding.account_key;
         let tokens = Arc::new(Stub {
-            lease: AuthorizationAuthority::new(account, 1).activate().expect("fresh authority activates"),
+            lease: AuthorizationAuthority::new(account, 1)
+                .activate()
+                .expect("fresh authority activates"),
             account,
         });
         let api = NativeApi::new(tokens, account, endpoint).unwrap();
@@ -959,17 +1341,35 @@ mod tests {
 
         // Ordinary path: ingestion parks the live StagedIngested session and
         // the CAS commit consumes it. One ingestion, no abort-then-re-ingest.
-        let live = live_remote(endpoint.clone(), binding.clone(), temp.path().join("cache-live"));
+        let live = live_remote(
+            endpoint.clone(),
+            binding.clone(),
+            temp.path().join("cache-live"),
+        );
         let checkpoint = live.ingest_payload(&snapshot, &cancel).await.unwrap();
-        assert_eq!(server.token_refreshes.load(Ordering::SeqCst), 1, "ingestion crosses its boundary exactly once");
-        assert_eq!(checkpoint.target_key, format!("hfdrive/test-workspace/objects/{upload_id}"));
+        assert_eq!(
+            server.token_refreshes.load(Ordering::SeqCst),
+            1,
+            "ingestion crosses its boundary exactly once"
+        );
+        assert_eq!(
+            checkpoint.target_key,
+            format!(".hfdrive/objects/{upload_id}")
+        );
         assert_eq!(checkpoint.size, snapshot.size);
         assert_eq!(checkpoint.sha256, snapshot.sha256);
         let retried = live.ingest_payload(&snapshot, &cancel).await.unwrap();
         assert!(same_ingestion(&checkpoint, &retried));
-        assert_eq!(server.token_refreshes.load(Ordering::SeqCst), 1, "a checkpoint-save retry reuses the live ingestion");
+        assert_eq!(
+            server.token_refreshes.load(Ordering::SeqCst),
+            1,
+            "a checkpoint-save retry reuses the live ingestion"
+        );
 
-        let committed = live.commit_payload_cas(&snapshot, &checkpoint, &cancel).await.unwrap();
+        let committed = live
+            .commit_payload_cas(&snapshot, &checkpoint, &cancel)
+            .await
+            .unwrap();
         assert_eq!(
             server.token_refreshes.load(Ordering::SeqCst),
             1,
@@ -980,20 +1380,34 @@ mod tests {
         assert_eq!(committed.size, checkpoint.size);
         assert_eq!(committed.sha256, checkpoint.sha256);
 
-        let object = live.bind_payload(&snapshot, &committed, &cancel).await.unwrap();
+        let object = live
+            .bind_payload(&snapshot, &committed, &cancel)
+            .await
+            .unwrap();
         assert_eq!(object.key, PayloadKey::new(upload_id));
         assert_eq!(object.xet_file_id, checkpoint.xet_file_id);
         assert_eq!(object.size, snapshot.size);
         assert_eq!(object.sha256, snapshot.sha256);
-        assert_eq!(server.batches.load(Ordering::SeqCst), 1, "binding posts exactly one exact-key batch operation");
+        assert_eq!(
+            server.batches.load(Ordering::SeqCst),
+            1,
+            "binding posts exactly one exact-key batch operation"
+        );
 
         // Crash recovery: a fresh boundary holds no live staged session, so the
         // durable checkpoint is re-ingested exactly once and re-verified before
         // its commit. The SDK task id is session-local and never compared.
         let mut journal = checkpoint.clone();
         journal.sdk_task_id += 1;
-        let recovered = live_remote(endpoint.clone(), binding.clone(), temp.path().join("cache-recovered"));
-        let resumed = recovered.commit_payload_cas(&snapshot, &journal, &cancel).await.unwrap();
+        let recovered = live_remote(
+            endpoint.clone(),
+            binding.clone(),
+            temp.path().join("cache-recovered"),
+        );
+        let resumed = recovered
+            .commit_payload_cas(&snapshot, &journal, &cancel)
+            .await
+            .unwrap();
         assert_eq!(
             server.token_refreshes.load(Ordering::SeqCst),
             2,
@@ -1015,11 +1429,70 @@ mod tests {
         assert!(matches!(error, RemoteError::SourceChanged));
     }
 
+    /// A connection without supplemental publication capability (a read-only
+    /// attach) refuses every ordinary operation that needs the S3 transport
+    /// before anything is dispatched; native listing/record reads stay on
+    /// their own paths.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn read_only_live_remote_refuses_ordinary_operations_explicitly() {
+        let temp = tempfile::tempdir().unwrap();
+        let account = AccountKey::from_subject("https://huggingface.co", "remote-read-only");
+        let server = fixture(format!("local://{}", temp.path().join("cas").display())).await;
+        let live = live_remote(
+            format!("http://{}", server.addr),
+            drive_binding(account),
+            temp.path().join("cache-read-only"),
+        );
+        let cancel = CancellationToken::new();
+        let path = OrdinaryPath::new("photos/cat.jpg".to_owned()).unwrap();
+        let payload = b"never dispatched".to_vec();
+        let source = temp.path().join("source.bin");
+        std::fs::write(&source, &payload).unwrap();
+        let snapshot = StableSnapshot {
+            snapshot_id: hfdrive_core::ids::SnapshotId::new(),
+            upload_id: UploadId::new(),
+            path: source,
+            size: payload.len() as u64,
+            sha256: Sha256Digest::of(&payload),
+        };
+
+        assert!(matches!(
+            live.observe_ordinary(&path, &cancel).await,
+            Err(RemoteError::ReadOnly)
+        ));
+        assert!(matches!(
+            live.open_ordinary(&path, &cancel).await,
+            Err(RemoteError::ReadOnly)
+        ));
+        assert!(matches!(
+            live.write_ordinary(&path, OrdinaryGuard::Create, &snapshot, &cancel)
+                .await,
+            Err(RemoteError::ReadOnly)
+        ));
+        assert!(matches!(
+            live.write_sync_record(
+                &path,
+                OrdinaryGuard::Create,
+                bytes::Bytes::from_static(b"{}"),
+                &cancel
+            )
+            .await,
+            Err(RemoteError::ReadOnly)
+        ));
+        // The refusals are produced locally: no request ever reached the
+        // fixture (its only routes are the Xet token refresh and batch bind).
+        assert_eq!(server.token_refreshes.load(Ordering::SeqCst), 0);
+        assert_eq!(server.batches.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn head_identity_requires_the_established_workspace_and_root() {
         let workspace = WorkspaceId::new();
         let root_item = ItemId::new();
-        let identity = RemoteIdentity { workspace, root_item };
+        let identity = RemoteIdentity {
+            workspace,
+            root_item,
+        };
         let head = HeadV1 {
             format: "hfdrive".to_owned(),
             schema_version: 1,
@@ -1027,15 +1500,21 @@ mod tests {
             root_item_id: root_item,
             commit_id: CommitId::new(),
             generation: hfdrive_core::ids::GenerationId::new(),
-            required_features: Vec::new(),
+            required_features: hfdrive_core::format::required_features(),
         };
         identity.check_head(&head).unwrap();
         let mut wrong_workspace = head.clone();
         wrong_workspace.workspace_id = WorkspaceId::new();
-        assert!(matches!(identity.check_head(&wrong_workspace), Err(RemoteError::InvalidResponse)));
+        assert!(matches!(
+            identity.check_head(&wrong_workspace),
+            Err(RemoteError::InvalidResponse)
+        ));
         let mut wrong_root = head;
         wrong_root.root_item_id = ItemId::new();
-        assert!(matches!(identity.check_head(&wrong_root), Err(RemoteError::InvalidResponse)));
+        assert!(matches!(
+            identity.check_head(&wrong_root),
+            Err(RemoteError::InvalidResponse)
+        ));
     }
 
     #[tokio::test]
@@ -1065,6 +1544,35 @@ mod tests {
         assert!(matches!(
             version_record(&remote, workspace, requested, &CancellationToken::new()).await,
             Err(RemoteError::InvalidResponse)
+        ));
+    }
+
+    /// A GET 404 is the path-scoped disappearance of one exact key — the
+    /// listed-object race where the key vanished before the read — and never
+    /// an invalid response.
+    #[test]
+    fn ordinary_get_404_maps_to_path_scoped_disappearance() {
+        assert!(matches!(
+            ordinary_get_error(PublicationError::Absent),
+            RemoteError::RemoteContentUnavailable
+        ));
+    }
+
+    /// Every other ordinary GET failure keeps its exact classification:
+    /// the 404 mapping never weakens invalid-response handling.
+    #[test]
+    fn ordinary_get_invalid_responses_stay_invalid() {
+        assert!(matches!(
+            ordinary_get_error(PublicationError::InvalidResponse),
+            RemoteError::InvalidResponse
+        ));
+        assert!(matches!(
+            ordinary_get_error(PublicationError::Transport),
+            RemoteError::Transport
+        ));
+        assert!(matches!(
+            ordinary_get_error(PublicationError::PermissionDenied),
+            RemoteError::PermissionDenied
         ));
     }
 }
