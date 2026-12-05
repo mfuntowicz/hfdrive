@@ -120,6 +120,16 @@ pub struct ConnectionHealth {
     /// [`ConnectionHealth::last_error`] always names it meanwhile, so the
     /// status layer never projects `UpToDate` from an incomplete inventory.
     pub ordinary_incomplete: bool,
+    /// Current ordinary evidence: true only after a publication round
+    /// observed a complete ordinary inventory with zero known drift and zero
+    /// exact-path issues. It is the one gate under which a completed local
+    /// scan may clear [`ConnectionHealth::last_error`]: without it the scan
+    /// never clears a standing error and projects the incomplete-inventory
+    /// message when none stands, so a local scan alone can never reach
+    /// `UpToDate` after a failed, incomplete or drifting ordinary round.
+    /// Round and listing failures, and every drift, issue or
+    /// incomplete-inventory outcome, leave it false.
+    pub ordinary_current: bool,
     pub last_error: Option<String>,
     /// The remote observation worker (SSE/poll) recorded a failure. The
     /// connection's own drive loop and CFAPI runtime are unaffected; remote
@@ -2218,12 +2228,19 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             Ok(()) => {
                 self.local_ready.store(true, Ordering::Release);
                 let mut health = self.health.borrow().clone();
-                // A completed local scan proves nothing about the remote: an
-                // incomplete ordinary inventory keeps its work error — and
-                // the projection out of `UpToDate` — until a complete
-                // ordinary pass succeeds.
-                if !health.ordinary_incomplete {
+                // A completed local scan proves nothing about the remote. It
+                // clears the work error only under current ordinary evidence
+                // — an observed complete ordinary inventory with zero known
+                // drift and zero exact-path issues. Without that evidence
+                // nothing is cleared: a standing runtime error is preserved
+                // as recorded, and when no error stands the incomplete-
+                // inventory message is projected instead. That is the
+                // invariant keeping the status projection out of `UpToDate`
+                // after a failed, incomplete or drifting ordinary round.
+                if health.ordinary_current {
                     health.last_error = None;
+                } else if health.last_error.is_none() {
+                    health.last_error = Some(Self::ORDINARY_INVENTORY_INCOMPLETE.to_owned());
                 }
                 self.health.send_replace(health);
             }
@@ -2257,6 +2274,10 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             Ok(work) => work,
             Err(error) => {
                 let mut health = self.health.borrow().clone();
+                // A round that could not gather its work is a round failure:
+                // it never confirms ordinary currency, so a later local scan
+                // preserves this error instead of clearing it.
+                health.ordinary_current = false;
                 health.last_error = Some(error.to_string());
                 self.health.send_replace(health);
                 return;
@@ -2308,6 +2329,10 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                         }
                         Err(error) => {
                             let mut health = self.health.borrow().clone();
+                            // A round whose observation could not settle
+                            // durably is a round failure: currency is never
+                            // confirmed by it.
+                            health.ordinary_current = false;
                             health.last_error = Some(error.to_string());
                             self.health.send_replace(health);
                         }
@@ -2321,6 +2346,10 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             }
             Err(error) => {
                 let mut health = self.health.borrow().clone();
+                // A failed round is never current ordinary evidence: it
+                // clears the tri-state so a later local scan preserves this
+                // error instead of clearing it back toward `UpToDate`.
+                health.ordinary_current = false;
                 health.last_error = Some(error.to_string());
                 self.health.send_replace(health);
             }
@@ -2357,6 +2386,16 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
         // yet the pages it never returned are unknown. Zero known drift over
         // partial pages is never a synced tree.
         health.ordinary_incomplete = outcome.ordinary_incomplete;
+        // The invariant: ordinary evidence is current only after an observed
+        // complete ordinary inventory with zero known drift and zero
+        // exact-path issues. Every weaker outcome — unobserved, incomplete,
+        // drifting or issue-bearing — leaves it false, and the round failure
+        // arms clear it, so `scan_local` can never clear the work error back
+        // to `UpToDate` on stale or partial evidence.
+        health.ordinary_current = outcome.ordinary_inventory_observed
+            && !outcome.ordinary_incomplete
+            && outcome.ordinary_drift == 0
+            && outcome.ordinary_issues.is_empty();
         if outcome.ordinary_drift > 0
             || !outcome.ordinary_issues.is_empty()
             || health.ordinary_incomplete
@@ -5179,6 +5218,12 @@ mod tests {
         head: Option<crate::sync::remote::RemoteHead>,
         records: Vec<(hfdrive_publication::MetadataRecord, bytes::Bytes)>,
         listing_down: AtomicBool,
+        /// The very first listing page fails like a transport error: the
+        /// walk observes no inventory page at all and the round fails.
+        fail_first_page: AtomicBool,
+        /// One complete listing page carrying a single ordinary file that no
+        /// committed catalog names: full inventory coverage with known drift.
+        drift_walk: AtomicBool,
         fail_second_head: bool,
         head_reads: std::sync::atomic::AtomicUsize,
     }
@@ -5195,6 +5240,8 @@ mod tests {
                 head: Some(head),
                 records,
                 listing_down: AtomicBool::new(true),
+                fail_first_page: AtomicBool::new(false),
+                drift_walk: AtomicBool::new(false),
                 fail_second_head: false,
                 head_reads: std::sync::atomic::AtomicUsize::new(0),
             }
@@ -5248,6 +5295,26 @@ mod tests {
         {
             use crate::sync::ordinary_remote::{OrdinaryCursor, OrdinaryEntry, OrdinaryListing};
             if cursor.is_none() {
+                if self.fail_first_page.load(Ordering::SeqCst) {
+                    // The very first listing page fails like a transport
+                    // error: no inventory page is ever observed.
+                    return Err(crate::sync::remote::RemoteError::Transport);
+                }
+                if self.drift_walk.load(Ordering::SeqCst) {
+                    // One complete page carrying one ordinary file no
+                    // committed catalog names: full inventory coverage with
+                    // known, unabsorbed drift.
+                    return Ok(OrdinaryListing {
+                        entries: vec![OrdinaryEntry {
+                            key: "photos/cat.jpg".to_owned(),
+                            size: 7,
+                            is_file: true,
+                            modified: None,
+                            content_id: None,
+                        }],
+                        next: None,
+                    });
+                }
                 // Page one: only managed control objects, which never join
                 // the ordinary tree.
                 return Ok(OrdinaryListing {
@@ -5412,7 +5479,9 @@ mod tests {
             Option<crate::sync::ordinary_remote::SyncRecord>,
             crate::sync::remote::RemoteError,
         > {
-            panic!("unexpected sync-record read in the partial-inventory scenario")
+            // This fixture holds no shared agreement records: an absent
+            // record is the honest read answer. Every write stays refused.
+            Ok(None)
         }
 
         async fn write_sync_record(
@@ -5505,6 +5574,7 @@ mod tests {
             health.ordinary_incomplete,
             "the projection carries the incomplete inventory"
         );
+        assert!(!health.ordinary_current);
         assert_eq!(
             health.last_error.as_deref(),
             Some(
@@ -5523,6 +5593,7 @@ mod tests {
         .await
         .unwrap();
         let health = runtime.health().await;
+        assert!(!health.ordinary_current);
         assert_eq!(
             health.last_error.as_deref(),
             Some(
@@ -5535,6 +5606,201 @@ mod tests {
         runtime.drive().await;
         let health = runtime.health().await;
         assert!(!health.ordinary_incomplete);
+        assert!(health.ordinary_current);
+        assert!(health.last_error.is_none());
+
+        cancel.cancel();
+        runtime.disconnect().await.unwrap();
+        fixture.state.close().await.unwrap();
+    }
+
+    /// The first-page twin of the partial-inventory regression: the listing's
+    /// very first page fails like a transport error, so the round fails
+    /// before any ordinary inventory is observed and `ordinary_incomplete`
+    /// never even saw the walk. A completed local scan still proves nothing
+    /// about the remote tree and must keep the round's work error (the input
+    /// that keeps the status projection off `UpToDate`) instead of clearing
+    /// it back toward `UpToDate`.
+    #[tokio::test]
+    async fn first_page_listing_failure_then_local_scan_never_projects_up_to_date() {
+        use crate::sync::plan;
+        use crate::sync::test_support::connection_fixture;
+        use hfdrive_core::format::{ItemKind, ItemRecord};
+        let fixture = connection_fixture().await;
+        let revision = OperationId::new();
+        let applied = hfdrive_core::ids::CommitId::new();
+        let root = ItemRecord {
+            item_id: fixture.root_item,
+            parent_id: None,
+            name: String::new(),
+            kind: ItemKind::Directory,
+            item_revision: revision,
+            content_version_id: None,
+            deleted: false,
+            content_operation: revision,
+            location_operation: revision,
+            deletion_operation: None,
+        };
+        let records = std::slice::from_ref(&root);
+        plan::record_common_bases(&fixture.account, fixture.connection, applied, records)
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(
+                fixture.connection,
+                hfdrive_state::BaselineKind::Applied,
+                Some(applied),
+            )
+            .await
+            .unwrap();
+        let remote = PartialInventoryRemote::catalog(fixture.workspace, applied, records).await;
+        remote.fail_first_page.store(true, Ordering::SeqCst);
+        let cancel = CancellationToken::new();
+        let (_notifications, receiver) = mpsc::channel(1);
+        let runtime = ConnectionRuntime::start(
+            ConnectionConfig {
+                connection_id: fixture.connection,
+                workspace: fixture.workspace,
+                root_item_id: fixture.root_item,
+                device_id: DeviceId::new(),
+                root: fixture.root.clone(),
+                staging_dir: fixture.directory.path().join("snapshots"),
+                recovery_dir: fixture.directory.path().join("recovery"),
+                mode: hfdrive_state::ConnectionMode::Writable,
+                start_paused: true,
+            },
+            fixture.account.clone(),
+            remote,
+            Arc::new(Scheduler::new(Default::default())),
+            Arc::new(crate::sync::activity::ActivityRegistry::new()),
+            cancel.clone(),
+            receiver,
+        );
+        runtime.resume();
+        runtime.drive().await;
+
+        // The round failed before observing any ordinary inventory: no
+        // current evidence exists and the round's error stands.
+        let health = runtime.health().await;
+        assert!(!health.ordinary_incomplete);
+        assert!(!health.ordinary_current);
+        let round_error = health.last_error.expect("the failed round is named");
+
+        // A completed local scan must preserve the round's error: it never
+        // clears a standing error without current ordinary evidence.
+        runtime.start_observer().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !runtime.local_ready.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let health = runtime.health().await;
+        assert!(!health.ordinary_current);
+        assert_eq!(health.last_error.as_deref(), Some(round_error.as_str()));
+
+        cancel.cancel();
+        runtime.disconnect().await.unwrap();
+        fixture.state.close().await.unwrap();
+    }
+
+    /// A complete ordinary inventory with known drift: the walk covers the
+    /// whole tree in one page, yet one listed ordinary file is neither
+    /// absorbed nor settled on this read-only connection and stays pending.
+    /// The complete walk must not let a local scan clear the drift error back
+    /// toward `UpToDate`; only a later complete zero-drift inventory is
+    /// current evidence again and clears the ordinary error as before.
+    #[tokio::test]
+    async fn complete_inventory_with_known_ordinary_drift_never_projects_up_to_date() {
+        use crate::sync::plan;
+        use crate::sync::test_support::connection_fixture;
+        use hfdrive_core::format::{ItemKind, ItemRecord};
+        let fixture = connection_fixture().await;
+        let revision = OperationId::new();
+        let applied = hfdrive_core::ids::CommitId::new();
+        let root = ItemRecord {
+            item_id: fixture.root_item,
+            parent_id: None,
+            name: String::new(),
+            kind: ItemKind::Directory,
+            item_revision: revision,
+            content_version_id: None,
+            deleted: false,
+            content_operation: revision,
+            location_operation: revision,
+            deletion_operation: None,
+        };
+        let records = std::slice::from_ref(&root);
+        plan::record_common_bases(&fixture.account, fixture.connection, applied, records)
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(
+                fixture.connection,
+                hfdrive_state::BaselineKind::Applied,
+                Some(applied),
+            )
+            .await
+            .unwrap();
+        let remote = PartialInventoryRemote::catalog(fixture.workspace, applied, records).await;
+        remote.drift_walk.store(true, Ordering::SeqCst);
+        let cancel = CancellationToken::new();
+        let (_notifications, receiver) = mpsc::channel(1);
+        let runtime = ConnectionRuntime::start(
+            ConnectionConfig {
+                connection_id: fixture.connection,
+                workspace: fixture.workspace,
+                root_item_id: fixture.root_item,
+                device_id: DeviceId::new(),
+                root: fixture.root.clone(),
+                staging_dir: fixture.directory.path().join("snapshots"),
+                recovery_dir: fixture.directory.path().join("recovery"),
+                mode: hfdrive_state::ConnectionMode::ReadOnly,
+                start_paused: true,
+            },
+            fixture.account.clone(),
+            remote,
+            Arc::new(Scheduler::new(Default::default())),
+            Arc::new(crate::sync::activity::ActivityRegistry::new()),
+            cancel.clone(),
+            receiver,
+        );
+        runtime.resume();
+        runtime.drive().await;
+
+        // Full inventory coverage with one unabsorbed ordinary change: the
+        // walk is complete — and still not current evidence.
+        let health = runtime.health().await;
+        assert!(!health.ordinary_incomplete);
+        assert!(!health.ordinary_current);
+        let drift_error = "ordinary synchronization has 1 unresolved change(s) and 0 exact-path issue(s) pending";
+        assert_eq!(health.last_error.as_deref(), Some(drift_error));
+
+        // A completed local scan must keep the drift pending instead of
+        // clearing the error that holds the projection off `UpToDate`.
+        runtime.start_observer().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !runtime.local_ready.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let health = runtime.health().await;
+        assert!(!health.ordinary_current);
+        assert_eq!(health.last_error.as_deref(), Some(drift_error));
+
+        // The ordinary file leaves the bucket: the next complete zero-drift
+        // inventory is current evidence again and clears the ordinary error
+        // as before.
+        runtime.remote().drift_walk.store(false, Ordering::SeqCst);
+        runtime.remote().finish_walk();
+        runtime.drive().await;
+        let health = runtime.health().await;
+        assert!(health.ordinary_current);
         assert!(health.last_error.is_none());
 
         cancel.cancel();
@@ -5856,6 +6122,7 @@ mod tests {
         runtime.drive().await;
         let health = runtime.health().await;
         assert!(!health.ordinary_incomplete);
+        assert!(health.ordinary_current);
         assert!(health.last_error.is_none());
         assert!(
             !fixture
