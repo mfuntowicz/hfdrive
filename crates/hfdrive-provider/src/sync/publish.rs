@@ -330,9 +330,7 @@ fn plan_enqueue_only_updates<R: RemoteOps>(
                 "the actual local base for enqueue-only item {item} is missing"
             )))
         })?;
-        if recovered
-            && let Some((parent, name)) = physical_locations.get(&item)
-        {
+        if recovered && let Some((parent, name)) = physical_locations.get(&item) {
             expected.parent_id = *parent;
             expected.name = name.clone();
         }
@@ -399,7 +397,7 @@ fn plan_enqueue_only_updates<R: RemoteOps>(
                         .concat(),
                     ))
                     .map_err(|_| PublishError::UnsupportedFormat)?
-                },
+                }
             };
             let mut update_expected = expected;
             if relocate {
@@ -804,12 +802,7 @@ async fn recover_ready_capture<R: RemoteOps>(
             });
         }
         ctx.state
-            .complete_snapshot(
-                ctx.connection,
-                snapshot.snapshot_id,
-                size,
-                captured_sha256,
-            )
+            .complete_snapshot(ctx.connection, snapshot.snapshot_id, size, captured_sha256)
             .await?;
     }
     if snapshot.status != hfdrive_state::SnapshotStatus::Ready
@@ -1147,12 +1140,7 @@ async fn run_round_inner<R: RemoteOps>(
     // placeholder merely because its old registry path no longer exists.
     let base = plan::recovered_candidate_base(base, &recovered_candidate_items)?;
     if !recovered_candidate_items.is_empty() {
-        defer_pending_move_subtrees(
-            &base,
-            &remote,
-            &pending_moves,
-            &mut recovery_deferred,
-        );
+        defer_pending_move_subtrees(&base, &remote, &pending_moves, &mut recovery_deferred);
     }
     missing_materializations.retain(|item| {
         !recovered_candidate_items.contains_key(item) && !recovery_deferred.contains(item)
@@ -3083,10 +3071,8 @@ async fn settle_committed_group<R: RemoteOps>(
         return Err(PublishError::UnsupportedFormat);
     }
     let dispatched_operations: BTreeSet<OperationId> = commit.operation_ids.into_iter().collect();
-    let mut observed_location_claims: HashMap<
-        ItemId,
-        Vec<(Option<ItemId>, String, OperationId)>,
-    > = HashMap::new();
+    let mut observed_location_claims: HashMap<ItemId, Vec<(Option<ItemId>, String, OperationId)>> =
+        HashMap::new();
     for entry in &group {
         if crate::sync::outbox::is_directory_conflict_resolution(entry) {
             continue;
@@ -3102,10 +3088,7 @@ async fn settle_committed_group<R: RemoteOps>(
             | SyncIntent::MoveAndContent {
                 parent_id, name, ..
             } => Some((
-                Some(
-                    ItemId::from_uuid(*parent_id)
-                        .map_err(|_| PublishError::UnsupportedFormat)?,
-                ),
+                Some(ItemId::from_uuid(*parent_id).map_err(|_| PublishError::UnsupportedFormat)?),
                 name.clone(),
                 entry.operation_id,
             )),
@@ -3878,6 +3861,89 @@ async fn applied_descendant_proof<R: RemoteOps>(
         .is_some_and(|row| applied_action_proves_current(&row, current, item)))
 }
 
+/// Seals the successfully materialized namespace while preserving every
+/// unresolved replacement's previous base record (or absence). In particular,
+/// a first-attach parent directory is available to the next plan even when its
+/// child occupant still needs a separate local creation.
+async fn advance_base_with_requeued<R: RemoteOps>(
+    ctx: &RoundContext<'_, R>,
+    commit_id: CommitId,
+    committed_ops: &[hfdrive_core::reconcile::RemoteOp],
+    planned: &PlannedRound,
+    committed: &CatalogView,
+) -> Result<(), PublishError> {
+    let mut retain_base = planned.retain_base.clone();
+    let mut parents: HashMap<ItemId, Option<ItemId>> = committed
+        .iter()
+        .map(|item| (item.item_id, item.parent_id))
+        .collect();
+    let mut kinds: HashMap<ItemId, ItemKind> = committed
+        .iter()
+        .map(|item| (item.item_id, item.kind))
+        .collect();
+    // Batch operations replace, rather than append to, the committed parent
+    // assignment. A child moved out of an unresolved directory must not be
+    // retained beneath that directory's old ancestry.
+    for op in committed_ops {
+        parents.insert(op.record.item_id, op.record.parent_id);
+        kinds.insert(op.record.item_id, op.record.kind);
+    }
+    let mut children: HashMap<ItemId, Vec<ItemId>> = HashMap::new();
+    for (item, parent) in parents {
+        if let Some(parent) = parent {
+            children.entry(parent).or_default().push(item);
+        }
+    }
+    for action in ctx
+        .state
+        .list_local_actions(ctx.connection, Some(LocalActionState::Requeued))
+        .await?
+    {
+        let operation = OperationId::from_uuid(*action.action_id.as_uuid())
+            .map_err(|_| PublishError::UnsupportedFormat)?;
+        let unresolved = ctx
+            .state
+            .outbox_entry(ctx.connection, operation)
+            .await?
+            .is_none_or(|entry| entry.state != OutboxState::Complete);
+        if unresolved {
+            let Some(item) = action.item_id else {
+                return Ok(());
+            };
+            retain_base.insert(item);
+            // A deferred directory's descendants must make the same base
+            // transition as the directory: retaining a child while removing
+            // its parent would make the next CatalogView reject the ancestry.
+            if action.kind == StateActionKind::CreatePlaceholder
+                && kinds
+                    .get(&item)
+                    .is_some_and(|kind| *kind == ItemKind::Directory)
+            {
+                let mut pending = vec![item];
+                while let Some(parent) = pending.pop() {
+                    if let Some(descendants) = children.get(&parent) {
+                        for descendant in descendants {
+                            if retain_base.insert(*descendant) {
+                                pending.push(*descendant);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let retained = PlannedRound {
+        plan: planned.plan.clone(),
+        outcomes: planned.outcomes.clone(),
+        retain_base,
+    };
+    advance_base(ctx, commit_id, committed_ops, &retained, committed).await?;
+    ctx.state
+        .set_baseline(ctx.connection, BaselineKind::Applied, Some(commit_id))
+        .await?;
+    Ok(())
+}
+
 async fn finish_remote_application<R: RemoteOps>(
     ctx: &RoundContext<'_, R>,
     entries: &[OutboxEntry],
@@ -3935,6 +4001,7 @@ async fn finish_remote_application<R: RemoteOps>(
     if actions.requeued != 0
         && !requeued_intents_settled_or_retained(ctx, &planned.retain_base).await?
     {
+        advance_base_with_requeued(ctx, head.head.commit_id, &[], planned, committed).await?;
         return Ok(());
     }
     // Nothing was published in this round: the actual committed view is the
@@ -3957,13 +4024,19 @@ async fn finish_remote_application<R: RemoteOps>(
 async fn require_namespace_application<R: RemoteOps>(
     ctx: &RoundContext<'_, R>,
 ) -> Result<(), PublishError> {
+    let requeued = ctx
+        .state
+        .list_local_actions(ctx.connection, Some(LocalActionState::Requeued))
+        .await?;
+    let deferred_paths = deferred_create_paths(ctx, &requeued).await?;
     if ctx
         .state
         .pending_local_actions(ctx.connection)
         .await?
         .iter()
         .any(|action| {
-            action.state != LocalActionState::Requeued
+            !deferred_action(action, &deferred_paths)
+                && action.state != LocalActionState::Requeued
                 && matches!(
                     action.kind,
                     StateActionKind::Other
@@ -4136,6 +4209,7 @@ async fn finish_commit<R: RemoteOps>(
     if actions.requeued != 0
         && !requeued_intents_settled_or_retained(ctx, &planned.retain_base).await?
     {
+        advance_base_with_requeued(ctx, commit_id, &batch.remote_ops, planned, committed).await?;
         return Ok(());
     }
 
@@ -4267,7 +4341,14 @@ async fn advance_base<R: RemoteOps>(
                     (digest, size, modified_at)
                 }
             };
-            registry_item(ctx.connection, record, digest, size, modified_at)
+            let mut row = registry_item(ctx.connection, record, digest, size, modified_at);
+            if let Some(file_id) = prior
+                .get(&record.item_id)
+                .and_then(|row| row.metadata_json.get("file_id").cloned())
+            {
+                row.metadata_json["file_id"] = file_id;
+            }
+            row
         })
         .collect();
     let written = ctx.state.upsert_items(registry).await?;
@@ -4315,8 +4396,9 @@ async fn completed_conversion_usn<R: RemoteOps>(
     let read_identity = hfdrive_windows::cfapi::read_placeholder_identity;
     #[cfg(test)]
     let read_identity = tests::identity_reader(read_identity);
-    let converted = read_identity(path, Some(ctx.workspace))
-        .map_err(|_| PublishError::LocalApply("the converted publication identity could not be read"))?;
+    let converted = read_identity(path, Some(ctx.workspace)).map_err(|_| {
+        PublishError::LocalApply("the converted publication identity could not be read")
+    })?;
     if converted.as_ref() != Some(identity) {
         return Ok(None);
     }
@@ -4533,6 +4615,52 @@ pub struct LocalActionOutcome {
     pub requeued: usize,
 }
 
+fn local_action_path(action: &LocalAction) -> Option<std::path::PathBuf> {
+    action
+        .target_path
+        .as_ref()
+        .or(action.source_path.as_ref())
+        .cloned()
+}
+
+fn strictly_descendant(path: &std::path::Path, parent: &std::path::Path) -> bool {
+    path != parent && path.starts_with(parent)
+}
+
+fn deferred_action(action: &LocalAction, parents: &[std::path::PathBuf]) -> bool {
+    let Some(path) = local_action_path(action) else {
+        return false;
+    };
+    parents
+        .iter()
+        .any(|parent| strictly_descendant(&path, parent))
+}
+
+async fn deferred_create_paths<R: RemoteOps>(
+    ctx: &RoundContext<'_, R>,
+    actions: &[LocalAction],
+) -> Result<Vec<std::path::PathBuf>, PublishError> {
+    let mut paths = Vec::new();
+    for action in actions {
+        if action.state != LocalActionState::Requeued
+            || action.kind != StateActionKind::CreatePlaceholder
+        {
+            continue;
+        }
+        let operation = OperationId::from_uuid(*action.action_id.as_uuid())
+            .map_err(|_| PublishError::UnsupportedFormat)?;
+        let pending = ctx
+            .state
+            .outbox_entry(ctx.connection, operation)
+            .await?
+            .is_none_or(|entry| entry.state != OutboxState::Complete);
+        if pending && let Some(path) = local_action_path(action) {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
 /// Executes pending local actions with durable `InProgress` coverage before
 /// any filesystem effect, then hands successful actions to the observer's
 /// echo table. Execution failures return to `Pending`; a changed guard keeps
@@ -4554,13 +4682,21 @@ pub async fn execute_pending_actions<R: RemoteOps>(
     // Resume a crash between retiring an action and recording its replacement.
     // The action UUID also identifies that replacement, so retries do not
     // duplicate work, even after the replacement has completed.
-    pending.extend(
-        ctx.state
-            .list_local_actions(ctx.connection, Some(LocalActionState::Requeued))
-            .await?,
-    );
+    let requeued = ctx
+        .state
+        .list_local_actions(ctx.connection, Some(LocalActionState::Requeued))
+        .await?;
+    let mut deferred_paths = deferred_create_paths(ctx, &requeued).await?;
+    pending.extend(requeued);
     let mut outcome = LocalActionOutcome::default();
     while let Some(row) = pending.pop_front() {
+        // A refused directory create leaves its descendants pending for the
+        // next plan. Running them now would create a mixed tree inside the
+        // foreign occupant; requeuing them would invent deletions for paths
+        // that were never materialized.
+        if deferred_action(&row, &deferred_paths) {
+            continue;
+        }
         if row.state == LocalActionState::Requeued {
             let operation = OperationId::from_uuid(*row.action_id.as_uuid())
                 .map_err(|_| PublishError::UnsupportedFormat)?;
@@ -4641,7 +4777,14 @@ pub async fn execute_pending_actions<R: RemoteOps>(
                     .await;
                 }
                 match record_requeued_intent(ctx, &row).await {
-                    Ok(true) => outcome.requeued += 1,
+                    Ok(true) => {
+                        outcome.requeued += 1;
+                        if row.kind == StateActionKind::CreatePlaceholder
+                            && let Some(path) = local_action_path(&row)
+                        {
+                            deferred_paths.push(path);
+                        }
+                    }
                     Ok(false) => {}
                     Err(error) => {
                         crate::sync::work_errors::record_action_failure(
@@ -4775,6 +4918,11 @@ async fn record_requeued_intent<R: RemoteOps>(
                     .parent_id
                     .ok_or(PublishError::LocalApply("the sync root cannot be requeued"))?;
                 let modified_at = display_timestamp(now_100ns());
+                let live =
+                    hfdrive_windows::filesystem::volume::query_file_state(&ctx.root.join(path))
+                        .map_err(|_| {
+                            PublishError::LocalApply("the requeued file identity could not be read")
+                        })?;
                 let creation = hfdrive_state::ItemRecord {
                     connection_id: ctx.connection,
                     item_id: ItemId::new(),
@@ -4786,7 +4934,11 @@ async fn record_requeued_intent<R: RemoteOps>(
                     revision: operation,
                     content_version_id: None,
                     deleted: false,
-                    metadata_json: serde_json::json!({ "size": metadata.len(), "modified_at": modified_at }),
+                    metadata_json: serde_json::json!({
+                        "size": metadata.len(),
+                        "modified_at": modified_at,
+                        "file_id": hex::encode(live.identity.file_id),
+                    }),
                 };
                 let intent = SyncIntent::Create {
                     item_id: *creation.item_id.as_uuid(),
@@ -4820,13 +4972,56 @@ async fn record_requeued_intent<R: RemoteOps>(
                     .ok_or(PublishError::LocalApply(
                         "requeued directory is not registered",
                     ))?;
-            SyncIntent::Move {
-                item_id: *item_id.as_uuid(),
-                parent_id: *item
-                    .parent_id
-                    .ok_or(PublishError::LocalApply("the sync root cannot be requeued"))?
-                    .as_uuid(),
-                name: item.name,
+            let parent_id = item
+                .parent_id
+                .ok_or(PublishError::LocalApply("the sync root cannot be requeued"))?;
+            let occupied_create = row.kind == StateActionKind::CreatePlaceholder && {
+                let (identity, _, _) = placeholder_identity(ctx, row).await?;
+                !matches!(
+                    apply::occupant_at(&ctx.root.join(path), ctx.workspace, &identity),
+                    apply::Occupant::Owned
+                )
+            };
+            if occupied_create {
+                let modified_at = display_timestamp(now_100ns());
+                let live =
+                    hfdrive_windows::filesystem::volume::query_file_state(&ctx.root.join(path))
+                        .map_err(|_| {
+                            PublishError::LocalApply(
+                                "the requeued directory identity could not be read",
+                            )
+                        })?;
+                let creation = hfdrive_state::ItemRecord {
+                    connection_id: ctx.connection,
+                    item_id: ItemId::new(),
+                    parent_id: Some(parent_id),
+                    name: item.name.clone(),
+                    name_key: String::from_utf8(hfdrive_core::names::collision_key(&item.name))
+                        .expect("collision keys are UTF-8"),
+                    kind: hfdrive_state::ItemKind::Directory,
+                    revision: operation,
+                    content_version_id: None,
+                    deleted: false,
+                    metadata_json: serde_json::json!({
+                        "modified_at": modified_at,
+                        "file_id": hex::encode(live.identity.file_id),
+                    }),
+                };
+                let intent = SyncIntent::Create {
+                    item_id: *creation.item_id.as_uuid(),
+                    parent_id: *parent_id.as_uuid(),
+                    name: item.name,
+                    kind: IntentKind::Directory,
+                    content: None,
+                };
+                created = Some(creation);
+                intent
+            } else {
+                SyncIntent::Move {
+                    item_id: *item_id.as_uuid(),
+                    parent_id: *parent_id.as_uuid(),
+                    name: item.name,
+                }
             }
         }
         Ok(_) => {
@@ -5054,9 +5249,7 @@ async fn execute_one_action<R: RemoteOps>(
                         hfdrive_windows::filesystem::snapshot::read_hashed_coherent(&target)
                     })
                     .await
-                    .map_err(|_| {
-                        PublishError::LocalApply("the post-rename proof was interrupted")
-                    })?
+                    .map_err(|_| PublishError::LocalApply("the post-rename proof was interrupted"))?
                     .map_err(|_| {
                         PublishError::LocalApply(
                             "the post-rename destination could not be inspected",
@@ -5588,9 +5781,7 @@ async fn upload_entry_inner<R: RemoteOps>(
             staged
         }
         None => {
-            if journal.capture.is_some()
-                && bound_snapshot.is_some()
-                && entry.snapshot_id.is_none()
+            if journal.capture.is_some() && bound_snapshot.is_some() && entry.snapshot_id.is_none()
             {
                 return Err(PublishError::Capture {
                     code: crate::sync::work_errors::codes::SNAPSHOT_UNAVAILABLE,
@@ -5600,12 +5791,12 @@ async fn upload_entry_inner<R: RemoteOps>(
             }
             let source = match capture_source {
                 Some(source) => source,
-                None => item_path(ctx, item_id).await.ok_or_else(|| {
-                    PublishError::Capture {
+                None => item_path(ctx, item_id)
+                    .await
+                    .ok_or_else(|| PublishError::Capture {
                         code: crate::sync::work_errors::codes::SOURCE_UNAVAILABLE,
                         detail: "the source path is unknown".to_owned(),
-                    }
-                })?,
+                    })?,
             };
             let snapshot_id = if let Some(snapshot_id) = bound_snapshot {
                 snapshot_id
@@ -5950,7 +6141,9 @@ async fn save_capture_source(
     operation: OperationId,
     path: &std::path::Path,
 ) -> Result<(), PublishError> {
-    let existing = state.transfer(connection, transfer_id_for(operation)).await?;
+    let existing = state
+        .transfer(connection, transfer_id_for(operation))
+        .await?;
     let mut sdk_resume_json = match existing
         .as_ref()
         .and_then(|row| row.sdk_resume_json.clone())
@@ -11851,9 +12044,10 @@ mod tests {
             ),
             intents: Vec::new(),
         };
-        let quarantined = BTreeSet::from([
-            hfdrive_core::storage::OrdinaryPath::new("Photos".to_owned()).unwrap(),
-        ]);
+        let quarantined =
+            BTreeSet::from([
+                hfdrive_core::storage::OrdinaryPath::new("Photos".to_owned()).unwrap(),
+            ]);
 
         exclude_quarantined_operations(&mut planned, &sources, &quarantined).unwrap();
 
@@ -12021,16 +12215,17 @@ mod tests {
         assert!(deferred.contains(&child.item_id));
 
         let mut planned = planned_round(workspace, Vec::new());
-        planned.plan.local_actions.push(
-            hfdrive_core::reconcile::LocalAction {
+        planned
+            .plan
+            .local_actions
+            .push(hfdrive_core::reconcile::LocalAction {
                 action_id: ActionId::new(),
                 item_id: child.item_id,
                 action: hfdrive_core::reconcile::LocalActionKind::UpdatePlaceholder,
                 expected: Some(child_state.clone()),
                 target: Some(child_state),
                 local_alias: None,
-            },
-        );
+            });
         defer_recovery_only_items(&mut planned, &deferred);
         assert!(planned.plan.local_actions.is_empty());
         assert!(planned.retain_base.contains(&directory.item_id));
@@ -12115,10 +12310,9 @@ mod tests {
                 .unwrap();
         }
         std::fs::write(fixture.root.join("same.txt"), b"local").unwrap();
-        let live = hfdrive_windows::filesystem::volume::query_file_state(
-            &fixture.root.join("same.txt"),
-        )
-        .unwrap();
+        let live =
+            hfdrive_windows::filesystem::volume::query_file_state(&fixture.root.join("same.txt"))
+                .unwrap();
         let observation = fixture
             .account
             .bump_observation(
@@ -12184,11 +12378,7 @@ mod tests {
                 workspace: fixture.workspace,
                 size: 4,
                 directory: false,
-                identity: Some(apply::file_identity(
-                    fixture.workspace,
-                    peer,
-                    peer_version,
-                )),
+                identity: Some(apply::file_identity(fixture.workspace, peer, peer_version)),
             });
         });
 
@@ -12330,15 +12520,11 @@ mod tests {
         for completion in [LocalActionState::Applied, LocalActionState::Recovered] {
             let mut completed = action(descendant_version);
             completed.state = completion;
-            assert!(applied_action_proves_current(
-                &completed, &current, item
-            ));
+            assert!(applied_action_proves_current(&completed, &current, item));
         }
         let mut requeued = action(descendant_version);
         requeued.state = LocalActionState::Requeued;
-        assert!(!applied_action_proves_current(
-            &requeued, &current, item
-        ));
+        assert!(!applied_action_proves_current(&requeued, &current, item));
     }
 
     #[tokio::test]
@@ -12418,274 +12604,275 @@ mod tests {
     #[tokio::test]
     async fn recovered_equal_bytes_newer_version_marks_selected_identity_without_history() {
         for deferred_conversion in [false, true] {
-        let fixture = connection_fixture().await;
-        let old_commit = CommitId::new();
-        let current_commit = CommitId::new();
-        let old_revision = OperationId::new();
-        let current_revision = OperationId::new();
-        let old_version = VersionId::new();
-        let current_version = VersionId::new();
-        let item = ItemId::new();
-        let bytes = b"same B bytes after B-C-B";
-        let root = item_record(
-            fixture.root_item,
-            None,
-            "",
-            ItemKind::Directory,
-            None,
-            old_revision,
-        );
-        let old_record = item_record(
-            item,
-            Some(fixture.root_item),
-            "equal.txt",
-            ItemKind::File,
-            Some(old_version),
-            old_revision,
-        );
-        let current_record = ItemRecord {
-            item_revision: current_revision,
-            content_version_id: Some(current_version),
-            content_operation: current_revision,
-            location_operation: current_revision,
-            ..old_record.clone()
-        };
-        let digest = hfdrive_core::storage::Sha256Digest::of(bytes);
-        let old_state = hfdrive_core::reconcile::ItemState::from_record(
-            &old_record,
-            Some(digest),
-            Some(bytes.len() as u64),
-        )
-        .unwrap();
-        let current_state = hfdrive_core::reconcile::ItemState::from_record(
-            &current_record,
-            Some(digest),
-            Some(bytes.len() as u64),
-        )
-        .unwrap();
-        let candidate =
-            Arc::new(CatalogView::new(vec![item_state(&root), old_state.clone()]).unwrap());
-        let committed =
-            Arc::new(CatalogView::new(vec![item_state(&root), current_state.clone()]).unwrap());
-        let (metadata, catalog_root, head) = committed_catalog(
-            fixture.workspace,
-            current_commit,
-            &[root.clone(), current_record],
-        )
-        .await;
-        let remote = HeadOnlyRemote {
-            head: Some(head.clone()),
-            records: metadata,
-            ..Default::default()
-        };
-        record_common_bases(
-            &fixture.account,
-            fixture.connection,
-            old_commit,
-            &[root, old_record],
-        )
-        .await
-        .unwrap();
-        fixture
-            .account
-            .set_baseline(fixture.connection, BaselineKind::Applied, Some(old_commit))
-            .await
-            .unwrap();
-        fixture
-            .account
-            .upsert_item(plan::target_registry_item(
-                fixture.connection,
-                &old_state,
-                &[],
-            ))
-            .await
-            .unwrap();
-        std::fs::write(fixture.root.join("equal.txt"), bytes).unwrap();
-        let observation = fixture
-            .account
-            .bump_observation(fixture.connection, item, None)
-            .await
-            .unwrap();
-        let operation = OperationId::new();
-        let version_body = version_content_metadata(fixture.workspace, old_version, bytes);
-        let version_record = format::from_version_bytes(&version_body).unwrap();
-        let entry = intent_entry(
-            fixture.connection,
-            operation,
-            Some(item),
-            Some(old_commit),
-            None,
-            observation.generation,
-            &SyncIntent::Content {
-                item_id: *item.as_uuid(),
-                content: PendingContent {
-                    upload_id: *UploadId::new().as_uuid(),
-                    version_id: *old_version.as_uuid(),
-                    modified_at: "2026-12-04T00:00:00Z".to_owned(),
-                },
-            },
-        )
-        .unwrap();
-        fixture.account.record_outbox(entry).await.unwrap();
-        let object = ObjectRef {
-            key: version_record.object_key,
-            sha256: version_record.sha256,
-            size: version_record.size,
-            xet_file_id: version_record.xet_file_id.unwrap(),
-        };
-        let snapshot_id = SnapshotId::new();
-        let snapshot_path = fixture.directory.path().join("equal-capture.snap");
-        std::fs::write(&snapshot_path, bytes).unwrap();
-        fixture
-            .account
-            .begin_snapshot(fixture.connection, snapshot_id, snapshot_path)
-            .await
-            .unwrap();
-        fixture
-            .account
-            .bind_snapshot_operation(fixture.connection, snapshot_id, operation)
-            .await
-            .unwrap();
-        fixture
-            .account
-            .complete_snapshot(fixture.connection, snapshot_id, bytes.len() as u64, digest)
-            .await
-            .unwrap();
-        let candidate_head_json = to_json(&CandidateBundle {
-            head: to_json(&head_record(
-                fixture.workspace,
+            let fixture = connection_fixture().await;
+            let old_commit = CommitId::new();
+            let current_commit = CommitId::new();
+            let old_revision = OperationId::new();
+            let current_revision = OperationId::new();
+            let old_version = VersionId::new();
+            let current_version = VersionId::new();
+            let item = ItemId::new();
+            let bytes = b"same B bytes after B-C-B";
+            let root = item_record(
                 fixture.root_item,
-                old_commit,
-            ))
-            .unwrap(),
-            commit: to_json(&commit_record(
+                None,
+                "",
+                ItemKind::Directory,
+                None,
+                old_revision,
+            );
+            let old_record = item_record(
+                item,
+                Some(fixture.root_item),
+                "equal.txt",
+                ItemKind::File,
+                Some(old_version),
+                old_revision,
+            );
+            let current_record = ItemRecord {
+                item_revision: current_revision,
+                content_version_id: Some(current_version),
+                content_operation: current_revision,
+                location_operation: current_revision,
+                ..old_record.clone()
+            };
+            let digest = hfdrive_core::storage::Sha256Digest::of(bytes);
+            let old_state = hfdrive_core::reconcile::ItemState::from_record(
+                &old_record,
+                Some(digest),
+                Some(bytes.len() as u64),
+            )
+            .unwrap();
+            let current_state = hfdrive_core::reconcile::ItemState::from_record(
+                &current_record,
+                Some(digest),
+                Some(bytes.len() as u64),
+            )
+            .unwrap();
+            let candidate =
+                Arc::new(CatalogView::new(vec![item_state(&root), old_state.clone()]).unwrap());
+            let committed =
+                Arc::new(CatalogView::new(vec![item_state(&root), current_state.clone()]).unwrap());
+            let (metadata, catalog_root, head) = committed_catalog(
                 fixture.workspace,
+                current_commit,
+                &[root.clone(), current_record],
+            )
+            .await;
+            let remote = HeadOnlyRemote {
+                head: Some(head.clone()),
+                records: metadata,
+                ..Default::default()
+            };
+            record_common_bases(
+                &fixture.account,
+                fixture.connection,
                 old_commit,
-                catalog_root.digest(),
-            ))
-            .unwrap(),
-            versions: Vec::new(),
-        })
-        .unwrap();
-        for transition in [
-            OutboxTransition::SnapshotReady { snapshot_id },
-            OutboxTransition::PayloadReady { object_ref: object },
-            OutboxTransition::MetadataReady {
-                candidate_commit: old_commit,
-                candidate_head_json,
-                expected_etag: "\"fixture\"".to_owned(),
-            },
-            OutboxTransition::Published,
-            OutboxTransition::LocalApplyPending,
-        ] {
+                &[root, old_record],
+            )
+            .await
+            .unwrap();
             fixture
                 .account
-                .transition_outbox(fixture.connection, operation, transition)
+                .set_baseline(fixture.connection, BaselineKind::Applied, Some(old_commit))
                 .await
                 .unwrap();
-        }
-        let entry = fixture
-            .account
-            .outbox_entry(fixture.connection, operation)
-            .await
-            .unwrap()
-            .unwrap();
-        let live =
-            hfdrive_windows::filesystem::volume::query_file_state(&fixture.root.join("equal.txt"))
-                .unwrap();
-        save_journal(
-            &fixture.account,
-            fixture.connection,
-            operation,
-            &PayloadCheckpoints {
-                capture: Some(CaptureEvidence {
-                    volume_serial_number: live.identity.volume_serial_number,
-                    file_id: live.identity.file_id,
-                    size: live.size,
-                    last_write_time_100ns: live.last_write_time_100ns,
-                    usn: live.usn,
-                }),
-                ..Default::default()
-            },
-            TransferState::Succeeded,
-        )
-        .await
-        .unwrap();
-        let scheduler = crate::scheduler::Scheduler::new(Default::default());
-        let cancel = CancellationToken::new();
-        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
-        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
-        let planned = planned_round(fixture.workspace, Vec::new());
-        let marks = RecoveredMarks::from([(
-            operation,
-            RecoveredMark {
-                entry,
-                item,
-                candidate,
-                deferred_conversion,
-            },
-        )]);
-        MARK_TARGET.with(|expected| {
-            assert!(
-                expected
-                    .borrow_mut()
-                    .replace((
-                        fixture.root.join("equal.txt"),
-                        apply::file_identity(fixture.workspace, item, current_version),
-                    ))
-                    .is_none()
-            );
-        });
-        take_action_proof_queries();
-
-        finish_remote_application(
-            &context,
-            &[],
-            &planned,
-            &committed,
-            RemoteViewKey {
-                connection: fixture.connection,
-                workspace: fixture.workspace,
-                commit: current_commit,
-                catalog_root,
-            },
-            &head,
-            &mut RoundOutcome::default(),
-            &marks,
-        )
-        .await
-        .unwrap();
-
-        assert!(MARK_TARGET.with(|expected| expected.borrow().is_none()));
-        assert_eq!(
-            take_action_proof_queries(),
-            0,
-            "equal bytes need no descendant action proof or history scan"
-        );
-        assert_eq!(
             fixture
+                .account
+                .upsert_item(plan::target_registry_item(
+                    fixture.connection,
+                    &old_state,
+                    &[],
+                ))
+                .await
+                .unwrap();
+            std::fs::write(fixture.root.join("equal.txt"), bytes).unwrap();
+            let observation = fixture
+                .account
+                .bump_observation(fixture.connection, item, None)
+                .await
+                .unwrap();
+            let operation = OperationId::new();
+            let version_body = version_content_metadata(fixture.workspace, old_version, bytes);
+            let version_record = format::from_version_bytes(&version_body).unwrap();
+            let entry = intent_entry(
+                fixture.connection,
+                operation,
+                Some(item),
+                Some(old_commit),
+                None,
+                observation.generation,
+                &SyncIntent::Content {
+                    item_id: *item.as_uuid(),
+                    content: PendingContent {
+                        upload_id: *UploadId::new().as_uuid(),
+                        version_id: *old_version.as_uuid(),
+                        modified_at: "2026-12-04T00:00:00Z".to_owned(),
+                    },
+                },
+            )
+            .unwrap();
+            fixture.account.record_outbox(entry).await.unwrap();
+            let object = ObjectRef {
+                key: version_record.object_key,
+                sha256: version_record.sha256,
+                size: version_record.size,
+                xet_file_id: version_record.xet_file_id.unwrap(),
+            };
+            let snapshot_id = SnapshotId::new();
+            let snapshot_path = fixture.directory.path().join("equal-capture.snap");
+            std::fs::write(&snapshot_path, bytes).unwrap();
+            fixture
+                .account
+                .begin_snapshot(fixture.connection, snapshot_id, snapshot_path)
+                .await
+                .unwrap();
+            fixture
+                .account
+                .bind_snapshot_operation(fixture.connection, snapshot_id, operation)
+                .await
+                .unwrap();
+            fixture
+                .account
+                .complete_snapshot(fixture.connection, snapshot_id, bytes.len() as u64, digest)
+                .await
+                .unwrap();
+            let candidate_head_json = to_json(&CandidateBundle {
+                head: to_json(&head_record(
+                    fixture.workspace,
+                    fixture.root_item,
+                    old_commit,
+                ))
+                .unwrap(),
+                commit: to_json(&commit_record(
+                    fixture.workspace,
+                    old_commit,
+                    catalog_root.digest(),
+                ))
+                .unwrap(),
+                versions: Vec::new(),
+            })
+            .unwrap();
+            for transition in [
+                OutboxTransition::SnapshotReady { snapshot_id },
+                OutboxTransition::PayloadReady { object_ref: object },
+                OutboxTransition::MetadataReady {
+                    candidate_commit: old_commit,
+                    candidate_head_json,
+                    expected_etag: "\"fixture\"".to_owned(),
+                },
+                OutboxTransition::Published,
+                OutboxTransition::LocalApplyPending,
+            ] {
+                fixture
+                    .account
+                    .transition_outbox(fixture.connection, operation, transition)
+                    .await
+                    .unwrap();
+            }
+            let entry = fixture
                 .account
                 .outbox_entry(fixture.connection, operation)
                 .await
                 .unwrap()
-                .unwrap()
-                .state,
-            OutboxState::Complete,
-            "the selected-version identity proof retires the obsolete capture"
-        );
-        let sealed = fixture
-            .account
-            .get_common_base(fixture.connection, item, current_commit)
-            .await
-            .unwrap()
+                .unwrap();
+            let live = hfdrive_windows::filesystem::volume::query_file_state(
+                &fixture.root.join("equal.txt"),
+            )
             .unwrap();
-        assert_eq!(
-            format::from_item_record_bytes(sealed.item_json.as_bytes())
+            save_journal(
+                &fixture.account,
+                fixture.connection,
+                operation,
+                &PayloadCheckpoints {
+                    capture: Some(CaptureEvidence {
+                        volume_serial_number: live.identity.volume_serial_number,
+                        file_id: live.identity.file_id,
+                        size: live.size,
+                        last_write_time_100ns: live.last_write_time_100ns,
+                        usn: live.usn,
+                    }),
+                    ..Default::default()
+                },
+                TransferState::Succeeded,
+            )
+            .await
+            .unwrap();
+            let scheduler = crate::scheduler::Scheduler::new(Default::default());
+            let cancel = CancellationToken::new();
+            let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+            let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+            let planned = planned_round(fixture.workspace, Vec::new());
+            let marks = RecoveredMarks::from([(
+                operation,
+                RecoveredMark {
+                    entry,
+                    item,
+                    candidate,
+                    deferred_conversion,
+                },
+            )]);
+            MARK_TARGET.with(|expected| {
+                assert!(
+                    expected
+                        .borrow_mut()
+                        .replace((
+                            fixture.root.join("equal.txt"),
+                            apply::file_identity(fixture.workspace, item, current_version),
+                        ))
+                        .is_none()
+                );
+            });
+            take_action_proof_queries();
+
+            finish_remote_application(
+                &context,
+                &[],
+                &planned,
+                &committed,
+                RemoteViewKey {
+                    connection: fixture.connection,
+                    workspace: fixture.workspace,
+                    commit: current_commit,
+                    catalog_root,
+                },
+                &head,
+                &mut RoundOutcome::default(),
+                &marks,
+            )
+            .await
+            .unwrap();
+
+            assert!(MARK_TARGET.with(|expected| expected.borrow().is_none()));
+            assert_eq!(
+                take_action_proof_queries(),
+                0,
+                "equal bytes need no descendant action proof or history scan"
+            );
+            assert_eq!(
+                fixture
+                    .account
+                    .outbox_entry(fixture.connection, operation)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                OutboxState::Complete,
+                "the selected-version identity proof retires the obsolete capture"
+            );
+            let sealed = fixture
+                .account
+                .get_common_base(fixture.connection, item, current_commit)
+                .await
                 .unwrap()
-                .content_version_id,
-            Some(current_version)
-        );
-        fixture.state.close().await.unwrap();
+                .unwrap();
+            assert_eq!(
+                format::from_item_record_bytes(sealed.item_json.as_bytes())
+                    .unwrap()
+                    .content_version_id,
+                Some(current_version)
+            );
+            fixture.state.close().await.unwrap();
         }
     }
 
@@ -12791,22 +12978,20 @@ mod tests {
         let committed = CatalogView::new(vec![item_state(&root), state]).unwrap();
         let planned = planned_round(fixture.workspace, Vec::new());
         CONVERTED_TARGET.with(|target| {
-            assert!(target.borrow_mut().replace((
-                fixture.root.join("converted.txt"),
-                apply::file_identity(fixture.workspace, item, version),
-            )).is_none());
+            assert!(
+                target
+                    .borrow_mut()
+                    .replace((
+                        fixture.root.join("converted.txt"),
+                        apply::file_identity(fixture.workspace, item, version),
+                    ))
+                    .is_none()
+            );
         });
 
-        mark_capture_in_sync(
-            &context,
-            &entry,
-            item,
-            &planned.plan,
-            &committed,
-            &[],
-        )
-        .await
-        .unwrap();
+        mark_capture_in_sync(&context, &entry, item, &planned.plan, &committed, &[])
+            .await
+            .unwrap();
 
         CONVERTED_TARGET.with(|target| {
             assert!(target.borrow_mut().take().is_some());
@@ -13131,16 +13316,17 @@ mod tests {
         let mut ids = Vec::new();
         for _ in 0..2 {
             let mut planned = planned_round(fixture.workspace, Vec::new());
-            planned.plan.local_actions.push(
-                hfdrive_core::reconcile::LocalAction {
+            planned
+                .plan
+                .local_actions
+                .push(hfdrive_core::reconcile::LocalAction {
                     action_id: ActionId::new(),
                     item_id: copy,
                     action: hfdrive_core::reconcile::LocalActionKind::Rename,
                     expected: Some(physical_state.clone()),
                     target: Some(target_state.clone()),
                     local_alias: None,
-                },
-            );
+                });
             stabilize_recovered_action_ids(&context, &mut planned.plan, &committed, &marks)
                 .unwrap();
             ids.push(planned.plan.local_actions[0].action_id);
@@ -13151,9 +13337,7 @@ mod tests {
             ids[0],
             ActionFacts {
                 source_path: Some(std::path::PathBuf::from("same.txt")),
-                target_path: Some(std::path::PathBuf::from(
-                    "same (conflict 01234567).txt",
-                )),
+                target_path: Some(std::path::PathBuf::from("same (conflict 01234567).txt")),
                 expected_file_id: None,
                 expected_generation: None,
                 expected_usn: None,
@@ -13161,16 +13345,17 @@ mod tests {
         )]);
         let rename_plan = || {
             let mut planned = planned_round(fixture.workspace, Vec::new());
-            planned.plan.local_actions.push(
-                hfdrive_core::reconcile::LocalAction {
+            planned
+                .plan
+                .local_actions
+                .push(hfdrive_core::reconcile::LocalAction {
                     action_id: ids[0],
                     item_id: copy,
                     action: hfdrive_core::reconcile::LocalActionKind::Rename,
                     expected: Some(physical_state.clone()),
                     target: Some(target_state.clone()),
                     local_alias: None,
-                },
-            );
+                });
             planned
         };
         let first = rename_plan();
@@ -13182,11 +13367,7 @@ mod tests {
             .set_local_action_state(fixture.connection, ids[0], LocalActionState::Applied)
             .await
             .unwrap();
-        std::fs::write(
-            fixture.root.join("same (conflict 01234567).txt"),
-            b"local",
-        )
-        .unwrap();
+        std::fs::write(fixture.root.join("same (conflict 01234567).txt"), b"local").unwrap();
         assert!(!fixture.root.join("same.txt").exists());
 
         // A later conversion failure replans against the same committed
@@ -13493,14 +13674,8 @@ mod tests {
         };
         let mut planned = planned_round(fixture.workspace, Vec::new());
 
-        plan_enqueue_only_updates(
-            &context,
-            &[command],
-            &sources,
-            &mut planned.plan,
-            false,
-        )
-        .unwrap();
+        plan_enqueue_only_updates(&context, &[command], &sources, &mut planned.plan, false)
+            .unwrap();
 
         assert_eq!(planned.plan.local_actions.len(), 1);
         let rename = &planned.plan.local_actions[0];
@@ -15003,10 +15178,9 @@ mod tests {
         let damaged = b"damaged staged bytes!";
         assert_eq!(original.len(), damaged.len());
         std::fs::write(fixture.root.join("source.txt"), original).unwrap();
-        let live = hfdrive_windows::filesystem::volume::query_file_state(
-            &fixture.root.join("source.txt"),
-        )
-        .unwrap();
+        let live =
+            hfdrive_windows::filesystem::volume::query_file_state(&fixture.root.join("source.txt"))
+                .unwrap();
         let entry = intent_entry(
             fixture.connection,
             operation,
@@ -15084,7 +15258,9 @@ mod tests {
             .unwrap();
         let mut entries = vec![entry];
 
-        recover_ready_captures(&context, &mut entries).await.unwrap();
+        recover_ready_captures(&context, &mut entries)
+            .await
+            .unwrap();
 
         assert_eq!(entries[0].snapshot_id, None);
         assert_eq!(
@@ -15279,7 +15455,10 @@ mod tests {
         run_round(&context, true).await.unwrap();
         let latest = VersionId::new();
         publish_descendant_content(&context, &remote, item, latest, bytes).await;
-        for transition in [OutboxTransition::Published, OutboxTransition::LocalApplyPending] {
+        for transition in [
+            OutboxTransition::Published,
+            OutboxTransition::LocalApplyPending,
+        ] {
             fixture
                 .account
                 .transition_outbox(fixture.connection, operation, transition)
@@ -16581,16 +16760,19 @@ mod tests {
             change: format::ChangeKind::Content,
         };
         let mut planned = planned_round(context.workspace, vec![operation]);
-        planned.plan.versions.push(hfdrive_core::reconcile::PlannedVersion {
-            version_id: version,
-            object: ObjectRef {
-                key: version_record.object_key,
-                sha256: version_record.sha256,
-                size: version_record.size,
-                xet_file_id: version_record.xet_file_id.unwrap(),
-            },
-            display: version_record.display,
-        });
+        planned
+            .plan
+            .versions
+            .push(hfdrive_core::reconcile::PlannedVersion {
+                version_id: version,
+                object: ObjectRef {
+                    key: version_record.object_key,
+                    sha256: version_record.sha256,
+                    size: version_record.size,
+                    xet_file_id: version_record.xet_file_id.unwrap(),
+                },
+                display: version_record.display,
+            });
         planned.plan.changes = vec![format::ItemChange {
             item_id: item,
             change: format::ChangeKind::Content,
@@ -16608,7 +16790,8 @@ mod tests {
         .unwrap();
         remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
         assert!(matches!(
-            remote.publish(&parent, candidate.clone(), context.cancel)
+            remote
+                .publish(&parent, candidate.clone(), context.cancel)
                 .await
                 .unwrap(),
             PublishResult::Committed(_)
@@ -16896,8 +17079,7 @@ mod tests {
             intents: Vec::new(),
         };
 
-        plan_enqueue_only_updates(&context, &[entry], &sources, &mut planned.plan, false)
-            .unwrap();
+        plan_enqueue_only_updates(&context, &[entry], &sources, &mut planned.plan, false).unwrap();
         assert_eq!(
             planned.plan.local_actions.len(),
             2,
@@ -17314,10 +17496,9 @@ mod tests {
         let action_id = ActionId::new();
         let operation = OperationId::from_uuid(*action_id.as_uuid()).unwrap();
         std::fs::write(fixture.root.join("old.txt"), b"before").unwrap();
-        let before = hfdrive_windows::filesystem::volume::query_file_state(
-            &fixture.root.join("old.txt"),
-        )
-        .unwrap();
+        let before =
+            hfdrive_windows::filesystem::volume::query_file_state(&fixture.root.join("old.txt"))
+                .unwrap();
         let observation = fixture
             .account
             .bump_observation(
@@ -21665,6 +21846,884 @@ mod tests {
             std::fs::read(fixture.root.join("occupied.txt")).unwrap(),
             bytes
         );
+        fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_attach_nested_occupied_file_reconciles_after_parent_materializes() {
+        use hfdrive_core::reconcile::{CatalogView, LocalOrigin};
+        let fixture = connection_fixture().await;
+        let revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            revision,
+        );
+        let docs = item_record(
+            ItemId::new(),
+            Some(fixture.root_item),
+            "docs",
+            ItemKind::Directory,
+            None,
+            revision,
+        );
+        let child = item_record(
+            ItemId::new(),
+            Some(docs.item_id),
+            "occupied.txt",
+            ItemKind::File,
+            Some(VersionId::new()),
+            revision,
+        );
+        let remote_view = Arc::new(
+            CatalogView::new(vec![
+                item_state(&root),
+                item_state(&docs),
+                item_state(&child),
+            ])
+            .unwrap(),
+        );
+        std::fs::create_dir(fixture.root.join("docs")).unwrap();
+        std::fs::write(fixture.root.join(rel(&["docs", "occupied.txt"])), b"local").unwrap();
+        fixture
+            .account
+            .upsert_items(vec![
+                plan::target_registry_item(fixture.connection, &item_state(&docs), &[]),
+                plan::target_registry_item(fixture.connection, &item_state(&child), &[]),
+            ])
+            .await
+            .unwrap();
+        let action_id = ActionId::new();
+        let row = LocalAction {
+            connection_id: fixture.connection,
+            action_id,
+            item_id: Some(child.item_id),
+            kind: StateActionKind::CreatePlaceholder,
+            expected_file_id: None,
+            expected_generation: None,
+            expected_usn: None,
+            old_version: None,
+            new_version: child.content_version_id,
+            source_path: None,
+            target_path: Some(rel(&["docs", "occupied.txt"])),
+            recovery_path: None,
+            state: LocalActionState::Requeued,
+        };
+        fixture
+            .account
+            .record_local_action(row.clone())
+            .await
+            .unwrap();
+        let remote = HeadOnlyRemote::default();
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let ctx = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        assert!(record_requeued_intent(&ctx, &row).await.unwrap());
+        let operation = OperationId::from_uuid(*action_id.as_uuid()).unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, operation)
+            .await
+            .unwrap()
+            .unwrap();
+        let created = entry.item_id.unwrap();
+        assert_ne!(created, child.item_id);
+        let planned = PlannedRound {
+            plan: ReconcilePlan {
+                workspace_id: fixture.workspace,
+                mode: ReconcileMode::Writable,
+                remote_ops: Vec::new(),
+                versions: Vec::new(),
+                changes: Vec::new(),
+                operation_ids: Vec::new(),
+                local_actions: Vec::new(),
+                conflicts: Vec::new(),
+                aliases: Vec::new(),
+                intents: Vec::new(),
+            },
+            outcomes: Vec::new(),
+            retain_base: HashSet::new(),
+        };
+        let head = CommitId::new();
+        advance_base_with_requeued(&ctx, head, &[], &planned, &remote_view)
+            .await
+            .unwrap();
+        let sealed = fixture
+            .account
+            .list_common_bases(fixture.connection, head)
+            .await
+            .unwrap();
+        let names: BTreeMap<_, _> = sealed
+            .iter()
+            .map(|row| {
+                let record = format::from_item_record_bytes(row.item_json.as_bytes()).unwrap();
+                (record.name.clone(), record.item_id)
+            })
+            .collect();
+        assert!(names.contains_key("docs"));
+        assert!(!names.contains_key("occupied.txt"));
+        let (object, _snapshot) = staged_object(&fixture, b"local");
+        let intent = parse_intent(&entry).unwrap();
+        let local = intent
+            .to_local_intent(
+                operation,
+                LocalOrigin::LocalEdit,
+                0,
+                "occupied.txt",
+                Some(&object),
+            )
+            .unwrap();
+        let sources = PlanSources {
+            base: Arc::new(CatalogView::new(vec![item_state(&root), item_state(&docs)]).unwrap()),
+            remote: remote_view,
+            intents: vec![local],
+        };
+        let next = plan::plan_round(
+            &fixture.account,
+            fixture.connection,
+            fixture.workspace,
+            ReconcileMode::Writable,
+            &sources,
+        )
+        .await
+        .unwrap();
+        assert!(
+            next.plan
+                .remote_ops
+                .iter()
+                .any(|op| op.record.item_id == created)
+        );
+        fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_attach_occupied_directory_requeues_as_separate_directory_create() {
+        let fixture = connection_fixture().await;
+        let item = item_record(
+            ItemId::new(),
+            Some(fixture.root_item),
+            "occupied",
+            ItemKind::Directory,
+            None,
+            OperationId::new(),
+        );
+        fixture
+            .account
+            .upsert_item(plan::target_registry_item(
+                fixture.connection,
+                &item_state(&item),
+                &[],
+            ))
+            .await
+            .unwrap();
+        std::fs::create_dir(fixture.root.join("occupied")).unwrap();
+        std::fs::write(fixture.root.join(rel(&["occupied", "local.txt"])), b"keep").unwrap();
+        let action_id = ActionId::new();
+        let row = LocalAction {
+            connection_id: fixture.connection,
+            action_id,
+            item_id: Some(item.item_id),
+            kind: StateActionKind::CreatePlaceholder,
+            expected_file_id: None,
+            expected_generation: None,
+            expected_usn: None,
+            old_version: None,
+            new_version: None,
+            source_path: None,
+            target_path: Some(std::path::PathBuf::from("occupied")),
+            recovery_path: None,
+            state: LocalActionState::Requeued,
+        };
+        fixture
+            .account
+            .record_local_action(row.clone())
+            .await
+            .unwrap();
+        let remote = HeadOnlyRemote::default();
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let ctx = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        assert!(record_requeued_intent(&ctx, &row).await.unwrap());
+        let entry = fixture
+            .account
+            .outbox_entry(
+                fixture.connection,
+                OperationId::from_uuid(*action_id.as_uuid()).unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let created = match parse_intent(&entry).unwrap() {
+            SyncIntent::Create {
+                item_id,
+                parent_id,
+                name,
+                kind,
+                content,
+            } => {
+                assert_eq!(parent_id, *fixture.root_item.as_uuid());
+                assert_eq!(name, "occupied");
+                assert_eq!(kind, IntentKind::Directory);
+                assert!(content.is_none());
+                ItemId::from_uuid(item_id).unwrap()
+            }
+            other => panic!("foreign directory must be a fresh Create, got {other:?}"),
+        };
+        assert_ne!(created, item.item_id);
+        let registered = fixture
+            .account
+            .item(fixture.connection, created)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(registered.kind, hfdrive_state::ItemKind::Directory);
+        assert_eq!(registered.content_version_id, None);
+        assert_eq!(
+            std::fs::read(fixture.root.join(rel(&["occupied", "local.txt"]))).unwrap(),
+            b"keep"
+        );
+        fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refused_first_attach_directory_create_defers_descendant_actions() {
+        let fixture = connection_fixture().await;
+        let revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            revision,
+        );
+        let docs = item_record(
+            ItemId::new(),
+            Some(fixture.root_item),
+            "docs",
+            ItemKind::Directory,
+            None,
+            revision,
+        );
+        let child = item_record(
+            ItemId::new(),
+            Some(docs.item_id),
+            "child.txt",
+            ItemKind::File,
+            Some(VersionId::new()),
+            revision,
+        );
+        std::fs::create_dir(fixture.root.join("docs")).unwrap();
+        std::fs::write(fixture.root.join(rel(&["docs", "foreign.txt"])), b"keep").unwrap();
+        let parent_action = ActionId::new();
+        let child_action = ActionId::new();
+        let parent_core = hfdrive_core::reconcile::LocalAction {
+            action_id: parent_action,
+            item_id: docs.item_id,
+            action: hfdrive_core::reconcile::LocalActionKind::CreatePlaceholder,
+            expected: None,
+            target: Some(item_state(&docs)),
+            local_alias: None,
+        };
+        let child_core = hfdrive_core::reconcile::LocalAction {
+            action_id: child_action,
+            item_id: child.item_id,
+            action: hfdrive_core::reconcile::LocalActionKind::CreatePlaceholder,
+            expected: None,
+            target: Some(item_state(&child)),
+            local_alias: None,
+        };
+        let plan = ReconcilePlan {
+            workspace_id: fixture.workspace,
+            mode: ReconcileMode::Writable,
+            remote_ops: Vec::new(),
+            versions: Vec::new(),
+            changes: Vec::new(),
+            operation_ids: Vec::new(),
+            local_actions: vec![child_core, parent_core],
+            conflicts: Vec::new(),
+            aliases: Vec::new(),
+            intents: Vec::new(),
+        };
+        let facts = HashMap::from([
+            (
+                parent_action,
+                plan::ActionFacts {
+                    source_path: None,
+                    target_path: Some(std::path::PathBuf::from("docs")),
+                    expected_file_id: None,
+                    expected_generation: None,
+                    expected_usn: None,
+                },
+            ),
+            (
+                child_action,
+                plan::ActionFacts {
+                    source_path: None,
+                    target_path: Some(rel(&["docs", "child.txt"])),
+                    expected_file_id: None,
+                    expected_generation: None,
+                    expected_usn: None,
+                },
+            ),
+        ]);
+        plan::persist_plan_records(&fixture.account, fixture.connection, &plan, &facts)
+            .await
+            .unwrap();
+        let remote = HeadOnlyRemote::default();
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let ctx = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        CREATE_TARGET.with(|expectation| {
+            expectation.borrow_mut().extend([
+                ExpectedCreation {
+                    base: fixture.root.clone(),
+                    workspace: fixture.workspace,
+                    size: 0,
+                    directory: true,
+                    identity: Some(apply::directory_identity(fixture.workspace, docs.item_id)),
+                },
+                ExpectedCreation {
+                    base: fixture.root.join("docs"),
+                    workspace: fixture.workspace,
+                    size: 4,
+                    directory: false,
+                    identity: Some(apply::file_identity(
+                        fixture.workspace,
+                        child.item_id,
+                        child.content_version_id.unwrap(),
+                    )),
+                },
+            ]);
+        });
+        CREATED_PLACEHOLDERS.with(|created| assert!(created.borrow().is_empty()));
+        assert_eq!(
+            execute_pending_actions(&ctx).await.unwrap(),
+            LocalActionOutcome {
+                applied: 0,
+                requeued: 1,
+            }
+        );
+        require_namespace_application(&ctx).await.unwrap();
+        assert_eq!(
+            CREATE_TARGET.with(|expectation| expectation.borrow().len()),
+            1,
+            "the child create was never attempted"
+        );
+        assert!(CREATED_PLACEHOLDERS.with(|created| created.borrow().is_empty()));
+        let child_row = fixture
+            .account
+            .local_action(fixture.connection, child_action)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(child_row.state, LocalActionState::Pending);
+        let entries = fixture
+            .account
+            .list_active_outbox(fixture.connection, u32::MAX)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1, "only the parent replacement is recorded");
+        assert_ne!(entries[0].item_id, Some(docs.item_id));
+        assert_eq!(
+            std::fs::read(fixture.root.join(rel(&["docs", "foreign.txt"]))).unwrap(),
+            b"keep"
+        );
+        let remote_view = Arc::new(
+            hfdrive_core::reconcile::CatalogView::new(vec![item_state(&root), item_state(&docs)])
+                .unwrap(),
+        );
+        let retained = PlannedRound {
+            plan: plan.clone(),
+            outcomes: Vec::new(),
+            retain_base: HashSet::new(),
+        };
+        let head = CommitId::new();
+        let batch_ops = [hfdrive_core::reconcile::RemoteOp {
+            record: child.clone(),
+            change: format::ChangeKind::Create,
+            old_revision: None,
+        }];
+        advance_base_with_requeued(&ctx, head, &batch_ops, &retained, &remote_view)
+            .await
+            .unwrap();
+        let sealed = fixture
+            .account
+            .list_common_bases(fixture.connection, head)
+            .await
+            .unwrap();
+        let states = sealed
+            .iter()
+            .map(|row| {
+                let record = format::from_item_record_bytes(row.item_json.as_bytes()).unwrap();
+                item_state(&record)
+            })
+            .collect::<Vec<_>>();
+        let base = hfdrive_core::reconcile::CatalogView::new(states).unwrap();
+        assert!(base.get(docs.item_id).is_none());
+        assert!(base.get(child.item_id).is_none());
+        CREATE_TARGET.with(|expectation| expectation.borrow_mut().clear());
+        fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn requeued_old_parent_does_not_retain_batch_reparented_child() {
+        let fixture = connection_fixture().await;
+        let revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            revision,
+        );
+        let old_parent = item_record(
+            ItemId::new(),
+            Some(fixture.root_item),
+            "old",
+            ItemKind::Directory,
+            None,
+            revision,
+        );
+        let new_parent = item_record(
+            ItemId::new(),
+            Some(fixture.root_item),
+            "new",
+            ItemKind::Directory,
+            None,
+            revision,
+        );
+        let child = item_record(
+            ItemId::new(),
+            Some(old_parent.item_id),
+            "child.txt",
+            ItemKind::File,
+            Some(VersionId::new()),
+            revision,
+        );
+        std::fs::create_dir(fixture.root.join("old")).unwrap();
+        fixture
+            .account
+            .upsert_item(plan::target_registry_item(
+                fixture.connection,
+                &item_state(&old_parent),
+                &[],
+            ))
+            .await
+            .unwrap();
+        let action_id = ActionId::new();
+        let row = LocalAction {
+            connection_id: fixture.connection,
+            action_id,
+            item_id: Some(old_parent.item_id),
+            kind: StateActionKind::CreatePlaceholder,
+            expected_file_id: None,
+            expected_generation: None,
+            expected_usn: None,
+            old_version: None,
+            new_version: None,
+            source_path: None,
+            target_path: Some(std::path::PathBuf::from("old")),
+            recovery_path: None,
+            state: LocalActionState::Requeued,
+        };
+        fixture
+            .account
+            .record_local_action(row.clone())
+            .await
+            .unwrap();
+        let remote = HeadOnlyRemote::default();
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let ctx = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        assert!(record_requeued_intent(&ctx, &row).await.unwrap());
+        let remote_view = Arc::new(
+            hfdrive_core::reconcile::CatalogView::new(vec![
+                item_state(&root),
+                item_state(&old_parent),
+                item_state(&new_parent),
+                item_state(&child),
+            ])
+            .unwrap(),
+        );
+        let planned = PlannedRound {
+            plan: ReconcilePlan {
+                workspace_id: fixture.workspace,
+                mode: ReconcileMode::Writable,
+                remote_ops: Vec::new(),
+                versions: Vec::new(),
+                changes: Vec::new(),
+                operation_ids: Vec::new(),
+                local_actions: Vec::new(),
+                conflicts: Vec::new(),
+                aliases: Vec::new(),
+                intents: Vec::new(),
+            },
+            outcomes: Vec::new(),
+            retain_base: HashSet::new(),
+        };
+        let moved = ItemRecord {
+            parent_id: Some(new_parent.item_id),
+            ..child.clone()
+        };
+        let batch_ops = [hfdrive_core::reconcile::RemoteOp {
+            record: moved,
+            change: format::ChangeKind::Location,
+            old_revision: Some(child.item_revision),
+        }];
+        let head = CommitId::new();
+        advance_base_with_requeued(&ctx, head, &batch_ops, &planned, &remote_view)
+            .await
+            .unwrap();
+        let sealed = fixture
+            .account
+            .list_common_bases(fixture.connection, head)
+            .await
+            .unwrap();
+        let states = sealed
+            .iter()
+            .map(|row| {
+                let record = format::from_item_record_bytes(row.item_json.as_bytes()).unwrap();
+                item_state(&record)
+            })
+            .collect::<Vec<_>>();
+        let base = hfdrive_core::reconcile::CatalogView::new(states).unwrap();
+        assert!(base.get(old_parent.item_id).is_none());
+        assert_eq!(
+            base.get(child.item_id).and_then(|state| state.parent_id),
+            Some(new_parent.item_id)
+        );
+        fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn requeued_batch_only_directory_retains_batch_descendants() {
+        let fixture = connection_fixture().await;
+        let revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            revision,
+        );
+        let docs = item_record(
+            ItemId::new(),
+            Some(fixture.root_item),
+            "docs",
+            ItemKind::Directory,
+            None,
+            revision,
+        );
+        let child = item_record(
+            ItemId::new(),
+            Some(docs.item_id),
+            "child.txt",
+            ItemKind::File,
+            Some(VersionId::new()),
+            revision,
+        );
+        std::fs::create_dir(fixture.root.join("docs")).unwrap();
+        fixture
+            .account
+            .upsert_item(plan::target_registry_item(
+                fixture.connection,
+                &item_state(&docs),
+                &[],
+            ))
+            .await
+            .unwrap();
+        let action_id = ActionId::new();
+        let row = LocalAction {
+            connection_id: fixture.connection,
+            action_id,
+            item_id: Some(docs.item_id),
+            kind: StateActionKind::CreatePlaceholder,
+            expected_file_id: None,
+            expected_generation: None,
+            expected_usn: None,
+            old_version: None,
+            new_version: None,
+            source_path: None,
+            target_path: Some(std::path::PathBuf::from("docs")),
+            recovery_path: None,
+            state: LocalActionState::Requeued,
+        };
+        fixture
+            .account
+            .record_local_action(row.clone())
+            .await
+            .unwrap();
+        let remote = HeadOnlyRemote::default();
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let ctx = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        assert!(record_requeued_intent(&ctx, &row).await.unwrap());
+        let remote_view =
+            Arc::new(hfdrive_core::reconcile::CatalogView::new(vec![item_state(&root)]).unwrap());
+        let planned = PlannedRound {
+            plan: ReconcilePlan {
+                workspace_id: fixture.workspace,
+                mode: ReconcileMode::Writable,
+                remote_ops: Vec::new(),
+                versions: Vec::new(),
+                changes: Vec::new(),
+                operation_ids: Vec::new(),
+                local_actions: Vec::new(),
+                conflicts: Vec::new(),
+                aliases: Vec::new(),
+                intents: Vec::new(),
+            },
+            outcomes: Vec::new(),
+            retain_base: HashSet::new(),
+        };
+        let batch_ops = [
+            hfdrive_core::reconcile::RemoteOp {
+                record: docs.clone(),
+                change: format::ChangeKind::Create,
+                old_revision: None,
+            },
+            hfdrive_core::reconcile::RemoteOp {
+                record: child.clone(),
+                change: format::ChangeKind::Create,
+                old_revision: None,
+            },
+        ];
+        let head = CommitId::new();
+        advance_base_with_requeued(&ctx, head, &batch_ops, &planned, &remote_view)
+            .await
+            .unwrap();
+        let sealed = fixture
+            .account
+            .list_common_bases(fixture.connection, head)
+            .await
+            .unwrap();
+        let states = sealed
+            .iter()
+            .map(|row| {
+                let record = format::from_item_record_bytes(row.item_json.as_bytes()).unwrap();
+                item_state(&record)
+            })
+            .collect::<Vec<_>>();
+        let base = hfdrive_core::reconcile::CatalogView::new(states).unwrap();
+        assert!(base.get(docs.item_id).is_none());
+        assert!(base.get(child.item_id).is_none());
+        fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn completed_replacement_identity_survives_base_advance() {
+        let fixture = connection_fixture().await;
+        let target = item_record(
+            ItemId::new(),
+            Some(fixture.root_item),
+            "occupied.txt",
+            ItemKind::File,
+            Some(VersionId::new()),
+            OperationId::new(),
+        );
+        fixture
+            .account
+            .upsert_item(plan::target_registry_item(
+                fixture.connection,
+                &item_state(&target),
+                &[],
+            ))
+            .await
+            .unwrap();
+        std::fs::write(fixture.root.join("occupied.txt"), b"local").unwrap();
+        let action_id = ActionId::new();
+        let row = LocalAction {
+            connection_id: fixture.connection,
+            action_id,
+            item_id: Some(target.item_id),
+            kind: StateActionKind::CreatePlaceholder,
+            expected_file_id: None,
+            expected_generation: None,
+            expected_usn: None,
+            old_version: None,
+            new_version: target.content_version_id,
+            source_path: None,
+            target_path: Some(std::path::PathBuf::from("occupied.txt")),
+            recovery_path: None,
+            state: LocalActionState::Requeued,
+        };
+        fixture
+            .account
+            .record_local_action(row.clone())
+            .await
+            .unwrap();
+        let remote = HeadOnlyRemote::default();
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let ctx = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        assert!(record_requeued_intent(&ctx, &row).await.unwrap());
+        let operation = OperationId::from_uuid(*action_id.as_uuid()).unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, operation)
+            .await
+            .unwrap()
+            .unwrap();
+        let created = entry.item_id.unwrap();
+        for transition in [
+            hfdrive_state::OutboxTransition::MetadataReady {
+                candidate_commit: CommitId::new(),
+                candidate_head_json: serde_json::json!({}),
+                expected_etag: String::new(),
+            },
+            hfdrive_state::OutboxTransition::Published,
+            hfdrive_state::OutboxTransition::LocalApplyPending,
+        ] {
+            fixture
+                .account
+                .transition_outbox(fixture.connection, operation, transition)
+                .await
+                .unwrap();
+        }
+        apply::complete_publication(&fixture.account, fixture.connection, operation)
+            .await
+            .unwrap();
+        let created_row = fixture
+            .account
+            .item(fixture.connection, created)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut created_record = hfdrive_core::format::ItemRecord {
+            item_id: created_row.item_id,
+            parent_id: created_row.parent_id,
+            name: created_row.name.clone(),
+            kind: match created_row.kind {
+                hfdrive_state::ItemKind::File => ItemKind::File,
+                hfdrive_state::ItemKind::Directory => ItemKind::Directory,
+            },
+            item_revision: created_row.revision,
+            content_version_id: created_row.content_version_id,
+            deleted: created_row.deleted,
+            content_operation: created_row.revision,
+            location_operation: created_row.revision,
+            deletion_operation: None,
+        };
+        created_record.content_version_id = Some(VersionId::new());
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            OperationId::new(),
+        );
+        let committed = Arc::new(
+            hfdrive_core::reconcile::CatalogView::new(vec![
+                item_state(&root),
+                item_state(&created_record),
+            ])
+            .unwrap(),
+        );
+        let planned = PlannedRound {
+            plan: ReconcilePlan {
+                workspace_id: fixture.workspace,
+                mode: ReconcileMode::Writable,
+                remote_ops: Vec::new(),
+                versions: Vec::new(),
+                changes: Vec::new(),
+                operation_ids: Vec::new(),
+                local_actions: Vec::new(),
+                conflicts: Vec::new(),
+                aliases: Vec::new(),
+                intents: Vec::new(),
+            },
+            outcomes: Vec::new(),
+            retain_base: HashSet::new(),
+        };
+        let commit = CommitId::new();
+        advance_base(&ctx, commit, &[], &planned, &committed)
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(fixture.connection, BaselineKind::Applied, Some(commit))
+            .await
+            .unwrap();
+        let refreshed = fixture
+            .account
+            .item(fixture.connection, created)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            refreshed.metadata_json.get("file_id"),
+            created_row.metadata_json.get("file_id")
+        );
+        let live = hfdrive_windows::filesystem::volume::query_file_state(
+            &fixture.root.join("occupied.txt"),
+        )
+        .unwrap();
+        assert!(matches!(
+            crate::sync::observe::create_target_occupant(
+                &fixture.account,
+                fixture.connection,
+                fixture.root_item,
+                std::path::Path::new("occupied.txt"),
+                &live,
+            )
+            .await,
+            Some(crate::sync::observe::CreateTargetOccupant::ReplacementContent {
+                item_id,
+                completed: true,
+                same_object: true,
+            }) if item_id == created
+        ));
+        std::fs::write(fixture.root.join("occupied.txt"), b"edited").unwrap();
+        let edited = crate::sync::observe::classify_observation(
+            &fixture.account,
+            fixture.connection,
+            fixture.root_item,
+            &fixture.root,
+            &crate::sync::observe::EchoTable::default(),
+            std::path::Path::new("occupied.txt"),
+            hfdrive_windows::filesystem::WatchAction::Modified,
+            0,
+        )
+        .await;
+        assert!(matches!(
+            edited,
+            crate::sync::observe::Classification::ContentChanged { item_id, .. }
+                if item_id == created
+        ));
+        std::fs::remove_file(fixture.root.join("occupied.txt")).unwrap();
+        std::fs::write(fixture.root.join("occupied.txt"), b"new occupant").unwrap();
+        let replaced = crate::sync::observe::classify_observation(
+            &fixture.account,
+            fixture.connection,
+            fixture.root_item,
+            &fixture.root,
+            &crate::sync::observe::EchoTable::default(),
+            std::path::Path::new("occupied.txt"),
+            hfdrive_windows::filesystem::WatchAction::Modified,
+            0,
+        )
+        .await;
+        assert!(matches!(
+            replaced,
+            crate::sync::observe::Classification::Created {
+                item_id,
+                replaces: None,
+                ..
+            } if item_id != created
+        ));
         fixture.state.close().await.unwrap();
     }
 

@@ -5,10 +5,10 @@
 use hfdrive_core::format::{DisplayMetadata, ItemKind, MAX_COMMIT_OPERATIONS};
 use hfdrive_core::ids::{ItemId, OperationId, UploadId, VersionId, WorkspaceId};
 use hfdrive_core::reconcile::{
-    conflict_identity, conflict_name, reconcile, CatalogView, CommitBatch, ConflictKind,
-    ConflictNames, ConflictOutcome, DeterministicIds, IntentOutcomeKind, ItemState, LocalActionKind,
-    LocalChange, LocalIntent, LocalOrigin, MissingRef, NewContent, NtfsNameCompare, OrdinalIgnoreCase,
-    ReconcileError, ReconcileInput, ReconcileMode, ReconcilePlan,
+    CatalogView, CommitBatch, ConflictKind, ConflictNames, ConflictOutcome, DeterministicIds,
+    IntentOutcomeKind, ItemState, LocalActionKind, LocalChange, LocalIntent, LocalOrigin,
+    MissingRef, NewContent, NtfsNameCompare, OrdinalIgnoreCase, ReconcileError, ReconcileInput,
+    ReconcileMode, ReconcilePlan, conflict_identity, conflict_name, reconcile,
 };
 use hfdrive_core::storage::{ObjectRef, PayloadKey, Sha256Digest, XetFileId};
 use uuid::Uuid;
@@ -141,7 +141,12 @@ fn edit(op_id: OperationId, item: ItemId, change: LocalChange) -> LocalIntent {
     }
 }
 
-fn run(mode: ReconcileMode, base: &CatalogView, local: &[LocalIntent], remote: &CatalogView) -> ReconcilePlan {
+fn run(
+    mode: ReconcileMode,
+    base: &CatalogView,
+    local: &[LocalIntent],
+    remote: &CatalogView,
+) -> ReconcilePlan {
     let mut ids = DeterministicIds::new(NS);
     let input = ReconcileInput {
         workspace_id: ws(),
@@ -155,7 +160,10 @@ fn run(mode: ReconcileMode, base: &CatalogView, local: &[LocalIntent], remote: &
 }
 
 fn op_count(plan: &ReconcilePlan, item: ItemId) -> usize {
-    plan.remote_ops.iter().filter(|o| o.item_id() == item).count()
+    plan.remote_ops
+        .iter()
+        .filter(|o| o.item_id() == item)
+        .count()
 }
 
 fn outcome_of(plan: &ReconcilePlan, operation: OperationId) -> IntentOutcomeKind {
@@ -183,15 +191,17 @@ fn batch_ids(batch: &CommitBatch) -> Vec<OperationId> {
 }
 
 fn assert_batch_commits(batches: &[CommitBatch]) {
-    let mut parent_commit_id = hfdrive_core::ids::CommitId::from_uuid(Uuid::from_u128(0xc000)).unwrap();
+    let mut parent_commit_id =
+        hfdrive_core::ids::CommitId::from_uuid(Uuid::from_u128(0xc000)).unwrap();
     for batch in batches {
         let commit = hfdrive_core::format::CommitV1 {
             format: hfdrive_core::format::FORMAT_NAME.to_owned(),
             schema_version: hfdrive_core::format::SCHEMA_VERSION,
             workspace_id: ws(),
-            commit_id: hfdrive_core::ids::CommitId::from_uuid(
-                Uuid::from_u128(0xc001 + batch.index as u128),
-            ).unwrap(),
+            commit_id: hfdrive_core::ids::CommitId::from_uuid(Uuid::from_u128(
+                0xc001 + batch.index as u128,
+            ))
+            .unwrap(),
             parent_commit_id: Some(parent_commit_id),
             catalog_root: digest(0),
             operation_ids: batch.operation_ids.clone(),
@@ -203,7 +213,10 @@ fn assert_batch_commits(batches: &[CommitBatch]) {
         // both the record-count and encoded-byte bounds.
         let bytes = hfdrive_core::format::to_commit_bytes(&commit)
             .unwrap_or_else(|error| panic!("invalid batch {} commit: {error}", batch.index));
-        assert_eq!(hfdrive_core::format::from_commit_bytes(&bytes).unwrap(), commit);
+        assert_eq!(
+            hfdrive_core::format::from_commit_bytes(&bytes).unwrap(),
+            commit
+        );
         assert_eq!(commit.operation_ids, batch_ids(batch));
         parent_commit_id = commit.commit_id;
     }
@@ -216,28 +229,45 @@ fn assert_batch_namespaces(
     max_changes: usize,
     max_operations: usize,
 ) -> CatalogView {
-    let mut items: std::collections::BTreeMap<_, _> =
-        remote.iter().map(|state| (state.item_id, state.clone())).collect();
+    let mut items: std::collections::BTreeMap<_, _> = remote
+        .iter()
+        .map(|state| (state.item_id, state.clone()))
+        .collect();
     let mut versions: std::collections::BTreeMap<_, _> = remote
         .iter()
         .filter_map(|state| {
             state.content_version_id.map(|version| {
-                (version, (state.content_sha256.unwrap(), state.content_size.unwrap()))
+                (
+                    version,
+                    (state.content_sha256.unwrap(), state.content_size.unwrap()),
+                )
             })
         })
         .collect();
     for version in &plan.versions {
-        versions.insert(version.version_id, (version.object.sha256, version.object.size));
+        versions.insert(
+            version.version_id,
+            (version.object.sha256, version.object.size),
+        );
     }
-    let batches = plan.commit_batches(max_changes, max_operations).expect("bounded batches");
+    let batches = plan
+        .commit_batches(max_changes, max_operations)
+        .expect("bounded batches");
     assert_batch_commits(&batches);
     let mut committed = remote.clone();
     for batch in &batches {
         assert!(batch.remote_ops.len() <= max_changes);
         assert!(batch.operation_ids.len() <= max_operations);
-        assert_eq!(batch.operation_ids, batch_ids(batch), "batch-local provenance only");
+        assert_eq!(
+            batch.operation_ids,
+            batch_ids(batch),
+            "batch-local provenance only"
+        );
         for operation in &batch.remote_ops {
-            let content = operation.record.content_version_id.map(|version| versions[&version]);
+            let content = operation
+                .record
+                .content_version_id
+                .map(|version| versions[&version]);
             let state = ItemState::from_record(
                 &operation.record,
                 content.map(|(digest, _)| digest),
@@ -262,29 +292,61 @@ fn compatible_content_and_location_compose_without_conflict() {
     // takes each component from its own side with explicit provenance.
     let base = view(vec![
         root_state(),
-        file_state(uid(ITEM_A), uid(ROOT), "old.txt", ver("v0"), digest(0), 10, op(0x2000)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "old.txt",
+            ver("v0"),
+            digest(0),
+            10,
+            op(0x2000),
+        ),
     ]);
     let remote = view(vec![
         root_state(),
-        file_state(uid(ITEM_A), uid(ROOT), "new.txt", ver("v0"), digest(0), 10, op(0x3000)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "new.txt",
+            ver("v0"),
+            digest(0),
+            10,
+            op(0x3000),
+        ),
     ]);
     let local = vec![edit(
         op(0x0001),
         uid(ITEM_A),
-        LocalChange::Content { content: new_content("v1", 1, 11) },
+        LocalChange::Content {
+            content: new_content("v1", 1, 11),
+        },
     )];
     let plan = run(ReconcileMode::Writable, &base, &local, &remote);
 
-    assert_eq!(plan.conflicts.len(), 0, "compatible composition is not a conflict");
+    assert_eq!(
+        plan.conflicts.len(),
+        0,
+        "compatible composition is not a conflict"
+    );
     assert_eq!(plan.remote_ops.len(), 1);
     let record = &plan.remote_ops[0].record;
-    assert_eq!(record.name, "new.txt", "location comes from the remote rename");
-    assert_eq!(record.content_version_id, Some(ver("v1")), "content comes from the local edit");
+    assert_eq!(
+        record.name, "new.txt",
+        "location comes from the remote rename"
+    );
+    assert_eq!(
+        record.content_version_id,
+        Some(ver("v1")),
+        "content comes from the local edit"
+    );
     assert_eq!(record.content_operation, op(0x0001));
     assert_eq!(record.location_operation, op(0x3000));
     // Both components changed; the change kind names the revision's
     // responsible component (content wins the single-valued kind).
-    assert_eq!(plan.remote_ops[0].change, hfdrive_core::format::ChangeKind::Content);
+    assert_eq!(
+        plan.remote_ops[0].change,
+        hfdrive_core::format::ChangeKind::Content
+    );
     assert_eq!(plan.remote_ops[0].old_revision, Some(op(0x3000)));
     // The local file keeps its bytes; only the remote rename applies to it.
     assert_eq!(plan.local_actions.len(), 1);
@@ -297,16 +359,34 @@ fn compatible_content_and_location_compose_without_conflict() {
 fn divergent_content_edits_keep_both_with_stable_identity() {
     let base = view(vec![
         root_state(),
-        file_state(uid(ITEM_A), uid(ROOT), "report.txt", ver("v0"), digest(0), 10, op(0x2000)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "report.txt",
+            ver("v0"),
+            digest(0),
+            10,
+            op(0x2000),
+        ),
     ]);
     let remote = view(vec![
         root_state(),
-        file_state(uid(ITEM_A), uid(ROOT), "report.txt", ver("v2"), digest(2), 22, op(0x0002)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "report.txt",
+            ver("v2"),
+            digest(2),
+            22,
+            op(0x0002),
+        ),
     ]);
     let local = vec![edit(
         op(0x0001),
         uid(ITEM_A),
-        LocalChange::Content { content: new_content("v1", 1, 11) },
+        LocalChange::Content {
+            content: new_content("v1", 1, 11),
+        },
     )];
     let plan = run(ReconcileMode::Writable, &base, &local, &remote);
 
@@ -335,7 +415,10 @@ fn divergent_content_edits_keep_both_with_stable_identity() {
         .expect("copy upsert");
     assert_eq!(copy.record.content_version_id, Some(ver("v2")));
     assert_eq!(copy.record.name, "report (conflict 2ea6eb6c228c).txt");
-    assert_eq!(conflict.preserved_name.as_deref(), Some("report (conflict 2ea6eb6c228c).txt"));
+    assert_eq!(
+        conflict.preserved_name.as_deref(),
+        Some("report (conflict 2ea6eb6c228c).txt")
+    );
     assert_eq!(conflict.preserved_version_id, Some(ver("v2")));
 
     // Deterministic identity is pinned to the exact tuple (regression
@@ -346,8 +429,14 @@ fn divergent_content_edits_keep_both_with_stable_identity() {
         &[uid(ITEM_A)],
         &[op(0x0001), op(0x0002)],
     );
-    assert_eq!(ident.conflict_id.to_string(), "2ea6eb6c-228c-57be-8fa9-2364145bbd40");
-    assert_eq!(ident.copy_item_id.to_string(), "a51ec676-b2e2-5993-8ad3-5d0c0aae8fe5");
+    assert_eq!(
+        ident.conflict_id.to_string(),
+        "2ea6eb6c-228c-57be-8fa9-2364145bbd40"
+    );
+    assert_eq!(
+        ident.copy_item_id.to_string(),
+        "a51ec676-b2e2-5993-8ad3-5d0c0aae8fe5"
+    );
     assert_eq!(copy_id, ident.copy_item_id);
 
     // The losing local... local won, so no local replacement; only the copy
@@ -371,11 +460,22 @@ fn conflict_identity_and_name_are_run_stable() {
     let items = [uid(ITEM_A)];
     let ops = [op(0x0002), op(0x0001)];
     let a = conflict_identity(ws(), ConflictKind::RenameRace, &items, &ops);
-    let b = conflict_identity(ws(), ConflictKind::RenameRace, &items, &[op(0x0001), op(0x0002)]);
+    let b = conflict_identity(
+        ws(),
+        ConflictKind::RenameRace,
+        &items,
+        &[op(0x0001), op(0x0002)],
+    );
     assert_eq!(a, b, "input ordering does not leak into the tuple");
     let c = conflict_identity(ws(), ConflictKind::ContentDivergence, &items, &ops);
-    assert_ne!(a.conflict_id, c.conflict_id, "conflict kind is part of the tuple");
-    assert_eq!(conflict_name("x.txt", a.conflict_id).len() > "x.txt".len(), true);
+    assert_ne!(
+        a.conflict_id, c.conflict_id,
+        "conflict kind is part of the tuple"
+    );
+    assert_eq!(
+        conflict_name("x.txt", a.conflict_id).len() > "x.txt".len(),
+        true
+    );
     // Extension candidates never repeat the canonical spelling.
     let mut names = ConflictNames::new("x.txt", a.conflict_id);
     let first = names.next().unwrap();
@@ -392,18 +492,37 @@ fn rename_rename_race_preserves_both_location_claims() {
     let base = view(vec![
         root_state(),
         dir_state(uid(ITEM_B), uid(ROOT), "dir-b", op(0x2001)),
-        file_state(uid(ITEM_A), uid(ROOT), "f.txt", ver("v0"), digest(0), 10, op(0x2000)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "f.txt",
+            ver("v0"),
+            digest(0),
+            10,
+            op(0x2000),
+        ),
     ]);
     // Remote moves f.txt into dir-b; local renames it to g.txt at root.
     let remote = view(vec![
         root_state(),
         dir_state(uid(ITEM_B), uid(ROOT), "dir-b", op(0x2001)),
-        file_state(uid(ITEM_A), uid(ITEM_B), "f.txt", ver("v0"), digest(0), 10, op(0x0002)),
+        file_state(
+            uid(ITEM_A),
+            uid(ITEM_B),
+            "f.txt",
+            ver("v0"),
+            digest(0),
+            10,
+            op(0x0002),
+        ),
     ]);
     let local = vec![edit(
         op(0x0001),
         uid(ITEM_A),
-        LocalChange::Move { parent_id: uid(ROOT), name: "g.txt".to_owned() },
+        LocalChange::Move {
+            parent_id: uid(ROOT),
+            name: "g.txt".to_owned(),
+        },
     )];
     let plan = run(ReconcileMode::Writable, &base, &local, &remote);
 
@@ -434,13 +553,24 @@ fn rename_rename_race_preserves_both_location_claims() {
 
 #[test]
 fn move_versus_remote_delete_recovers_the_move() {
-    let f = file_state(uid(ITEM_A), uid(ROOT), "f.txt", ver("v0"), digest(0), 10, op(0x2000));
+    let f = file_state(
+        uid(ITEM_A),
+        uid(ROOT),
+        "f.txt",
+        ver("v0"),
+        digest(0),
+        10,
+        op(0x2000),
+    );
     let base = view(vec![root_state(), f.clone()]);
     let remote = view(vec![root_state(), tombstone(&f, op(0x0002))]);
     let local = vec![edit(
         op(0x0001),
         uid(ITEM_A),
-        LocalChange::Move { parent_id: uid(ROOT), name: "moved.txt".to_owned() },
+        LocalChange::Move {
+            parent_id: uid(ROOT),
+            name: "moved.txt".to_owned(),
+        },
     )];
     let plan = run(ReconcileMode::Writable, &base, &local, &remote);
 
@@ -451,7 +581,10 @@ fn move_versus_remote_delete_recovers_the_move() {
     assert!(!record.deleted);
     assert_eq!(record.deletion_operation, None);
     assert_eq!(record.name, "moved.txt");
-    assert_eq!(plan.remote_ops[0].change, hfdrive_core::format::ChangeKind::Undelete);
+    assert_eq!(
+        plan.remote_ops[0].change,
+        hfdrive_core::format::ChangeKind::Undelete
+    );
     assert_eq!(plan.conflicts.len(), 1);
     assert_eq!(plan.conflicts[0].kind, ConflictKind::DeleteVsChange);
     assert_eq!(plan.conflicts[0].outcome, ConflictOutcome::Recovered);
@@ -460,11 +593,27 @@ fn move_versus_remote_delete_recovers_the_move() {
 
 #[test]
 fn local_delete_versus_remote_edit_preserves_the_edit() {
-    let f = file_state(uid(ITEM_A), uid(ROOT), "f.txt", ver("v0"), digest(0), 10, op(0x2000));
+    let f = file_state(
+        uid(ITEM_A),
+        uid(ROOT),
+        "f.txt",
+        ver("v0"),
+        digest(0),
+        10,
+        op(0x2000),
+    );
     let base = view(vec![root_state(), f.clone()]);
     let remote = view(vec![
         root_state(),
-        file_state(uid(ITEM_A), uid(ROOT), "f.txt", ver("v2"), digest(2), 22, op(0x0002)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "f.txt",
+            ver("v2"),
+            digest(2),
+            22,
+            op(0x0002),
+        ),
     ]);
     let local = vec![edit(op(0x0001), uid(ITEM_A), LocalChange::Delete)];
     let plan = run(ReconcileMode::Writable, &base, &local, &remote);
@@ -477,15 +626,24 @@ fn local_delete_versus_remote_edit_preserves_the_edit() {
     assert_eq!(plan.conflicts[0].outcome, ConflictOutcome::Recovered);
     assert_eq!(outcome_of(&plan, op(0x0001)), IntentOutcomeKind::Conflicted);
     // The local file was removed; the surviving edit is re-materialized.
-    assert!(plan
-        .local_actions
-        .iter()
-        .any(|a| a.action == LocalActionKind::CreatePlaceholder && a.item_id == uid(ITEM_A)));
+    assert!(
+        plan.local_actions
+            .iter()
+            .any(|a| a.action == LocalActionKind::CreatePlaceholder && a.item_id == uid(ITEM_A))
+    );
 }
 
 #[test]
 fn delete_versus_delete_converges_without_conflict() {
-    let f = file_state(uid(ITEM_A), uid(ROOT), "f.txt", ver("v0"), digest(0), 10, op(0x2000));
+    let f = file_state(
+        uid(ITEM_A),
+        uid(ROOT),
+        "f.txt",
+        ver("v0"),
+        digest(0),
+        10,
+        op(0x2000),
+    );
     let base = view(vec![root_state(), f.clone()]);
     let remote = view(vec![root_state(), tombstone(&f, op(0x0002))]);
     let local = vec![edit(op(0x0001), uid(ITEM_A), LocalChange::Delete)];
@@ -500,7 +658,15 @@ fn delete_versus_delete_converges_without_conflict() {
 #[test]
 fn directory_delete_tombstones_unchanged_descendants() {
     let d = dir_state(uid(ITEM_B), uid(ROOT), "docs", op(0x2001));
-    let f = file_state(uid(ITEM_A), uid(ITEM_B), "a.txt", ver("v0"), digest(0), 10, op(0x2000));
+    let f = file_state(
+        uid(ITEM_A),
+        uid(ITEM_B),
+        "a.txt",
+        ver("v0"),
+        digest(0),
+        10,
+        op(0x2000),
+    );
     let base = view(vec![root_state(), d.clone(), f.clone()]);
     let remote = base.clone();
     let local = vec![edit(op(0x0001), uid(ITEM_B), LocalChange::Delete)];
@@ -512,7 +678,10 @@ fn directory_delete_tombstones_unchanged_descendants() {
     // Deepest tombstone applies first.
     assert_eq!(plan.remote_ops[0].item_id(), uid(ITEM_A));
     assert_eq!(plan.remote_ops[1].item_id(), uid(ITEM_B));
-    assert_eq!(plan.remote_ops[0].record.deletion_operation, Some(op(0x0001)));
+    assert_eq!(
+        plan.remote_ops[0].record.deletion_operation,
+        Some(op(0x0001))
+    );
     assert_batch_namespaces(&remote, &plan, 1, 2);
 }
 
@@ -524,7 +693,15 @@ fn directory_delete_preserves_new_descendants_under_recovered_directory() {
     let remote = view(vec![
         root_state(),
         d.clone(),
-        file_state(uid(ITEM_A), uid(ITEM_B), "new.txt", ver("v9"), digest(9), 9, op(0x0002)),
+        file_state(
+            uid(ITEM_A),
+            uid(ITEM_B),
+            "new.txt",
+            ver("v9"),
+            digest(9),
+            9,
+            op(0x0002),
+        ),
     ]);
     let local = vec![edit(op(0x0001), uid(ITEM_B), LocalChange::Delete)];
     let plan = run(ReconcileMode::Writable, &base, &local, &remote);
@@ -573,7 +750,10 @@ fn ancestor_move_cycle_is_redirected_to_root_recovered_directory() {
     let local = vec![edit(
         op(0x0001),
         uid(ITEM_A),
-        LocalChange::Move { parent_id: uid(ITEM_B), name: "a".to_owned() },
+        LocalChange::Move {
+            parent_id: uid(ITEM_B),
+            name: "a".to_owned(),
+        },
     )];
     let plan = run(ReconcileMode::Writable, &base, &local, &remote);
 
@@ -598,7 +778,11 @@ fn ancestor_move_cycle_is_redirected_to_root_recovered_directory() {
         .iter()
         .find(|o| o.item_id() == parent)
         .expect("recovered dir upsert");
-    assert_eq!(parent_op.record.parent_id, Some(uid(ROOT)), "recovered dir is root-level");
+    assert_eq!(
+        parent_op.record.parent_id,
+        Some(uid(ROOT)),
+        "recovered dir is root-level"
+    );
     assert!(parent_op.record.name.starts_with("Recovered (conflict "));
     // a keeps its intended location under b.
     let a_op = plan
@@ -630,9 +814,16 @@ fn directory_recreation_after_delete_takes_the_freed_name() {
     ];
     let plan = run(ReconcileMode::Writable, &base, &local, &remote);
 
-    assert_eq!(plan.conflicts.len(), 0, "recreation after delete is not a conflict");
+    assert_eq!(
+        plan.conflicts.len(),
+        0,
+        "recreation after delete is not a conflict"
+    );
     assert_eq!(plan.remote_ops.len(), 2);
-    assert!(plan.remote_ops[0].is_tombstone(), "the tombstone frees the name first");
+    assert!(
+        plan.remote_ops[0].is_tombstone(),
+        "the tombstone frees the name first"
+    );
     assert_eq!(plan.remote_ops[1].item_id(), uid(ITEM_A));
     assert_eq!(plan.remote_ops[1].record.name, "docs");
     assert_batch_namespaces(&remote, &plan, 1, 2);
@@ -642,16 +833,35 @@ fn directory_recreation_after_delete_takes_the_freed_name() {
 fn case_only_rename_composes_with_remote_content_edit() {
     let base = view(vec![
         root_state(),
-        file_state(uid(ITEM_A), uid(ROOT), "Report.txt", ver("v0"), digest(0), 10, op(0x2000)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "Report.txt",
+            ver("v0"),
+            digest(0),
+            10,
+            op(0x2000),
+        ),
     ]);
     let remote = view(vec![
         root_state(),
-        file_state(uid(ITEM_A), uid(ROOT), "Report.txt", ver("v2"), digest(2), 22, op(0x0002)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "Report.txt",
+            ver("v2"),
+            digest(2),
+            22,
+            op(0x0002),
+        ),
     ]);
     let local = vec![edit(
         op(0x0001),
         uid(ITEM_A),
-        LocalChange::Move { parent_id: uid(ROOT), name: "report.txt".to_owned() },
+        LocalChange::Move {
+            parent_id: uid(ROOT),
+            name: "report.txt".to_owned(),
+        },
     )];
     let plan = run(ReconcileMode::Writable, &base, &local, &remote);
 
@@ -663,10 +873,11 @@ fn case_only_rename_composes_with_remote_content_edit() {
     assert_eq!(record.location_operation, op(0x0001));
     // The local file keeps its bytes; only content replacement is needed
     // once the rename is applied.
-    assert!(plan
-        .local_actions
-        .iter()
-        .any(|a| a.action == LocalActionKind::UpdatePlaceholder && a.item_id == uid(ITEM_A)));
+    assert!(
+        plan.local_actions
+            .iter()
+            .any(|a| a.action == LocalActionKind::UpdatePlaceholder && a.item_id == uid(ITEM_A))
+    );
 }
 
 #[test]
@@ -674,7 +885,15 @@ fn portable_name_collision_renames_the_higher_operation_loser() {
     // "straße" and "strasse" share one portable collision key.
     let base = view(vec![
         root_state(),
-        file_state(uid(ITEM_A), uid(ROOT), "straße", ver("v0"), digest(0), 10, op(0x0002)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "straße",
+            ver("v0"),
+            digest(0),
+            10,
+            op(0x0002),
+        ),
     ]);
     let remote = base.clone();
     let local = vec![edit(
@@ -694,7 +913,11 @@ fn portable_name_collision_renames_the_higher_operation_loser() {
         .iter()
         .find(|c| c.kind == ConflictKind::NameCollision)
         .expect("name collision record");
-    assert_eq!(collision.preserved_item_id, Some(uid(ITEM_A)), "the higher op loses");
+    assert_eq!(
+        collision.preserved_item_id,
+        Some(uid(ITEM_A)),
+        "the higher op loses"
+    );
     // The lower operation keeps its spelling; the loser keeps its spelling
     // plus the deterministic marker.
     let loser = plan
@@ -702,7 +925,11 @@ fn portable_name_collision_renames_the_higher_operation_loser() {
         .iter()
         .find(|o| o.item_id() == uid(ITEM_A))
         .expect("loser upsert");
-    assert!(loser.record.name.starts_with("straße (conflict "), "{}", loser.record.name);
+    assert!(
+        loser.record.name.starts_with("straße (conflict "),
+        "{}",
+        loser.record.name
+    );
     assert_eq!(loser.record.location_operation, op(0x0001));
     assert_eq!(loser.record.item_revision, op(0x0001));
     assert_eq!(loser.old_revision, Some(op(0x0002)));
@@ -719,9 +946,84 @@ fn portable_name_collision_renames_the_higher_operation_loser() {
 }
 
 #[test]
+fn exact_name_collision_never_displaces_a_committed_name() {
+    // A remote addition already owns the exact name in the committed catalog.
+    // The local creation's **lower** operation does not buy that published
+    // name away from it: the creation is published under its deterministic
+    // conflict name — one remote op, both claims preserved.
+    let base = view(vec![root_state()]);
+    let remote = view(vec![
+        root_state(),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "taken.txt",
+            ver("v0"),
+            digest(0),
+            10,
+            op(0x0002),
+        ),
+    ]);
+    let local = vec![edit(
+        op(0x0001),
+        uid(ITEM_B),
+        LocalChange::Create {
+            parent_id: uid(ROOT),
+            name: "taken.txt".to_owned(),
+            kind: ItemKind::File,
+            content: Some(new_content("v1", 1, 11)),
+        },
+    )];
+    let plan = run(ReconcileMode::Writable, &base, &local, &remote);
+
+    let collision = plan
+        .conflicts
+        .iter()
+        .find(|c| c.kind == ConflictKind::NameCollision)
+        .expect("name collision record");
+    assert_eq!(collision.item_id, uid(ITEM_A), "the committed name is kept");
+    assert_eq!(
+        collision.preserved_item_id,
+        Some(uid(ITEM_B)),
+        "the unpublished creation yields"
+    );
+    assert_eq!(collision.outcome, ConflictOutcome::KeepBoth);
+    assert_eq!(
+        op_count(&plan, uid(ITEM_A)),
+        0,
+        "the committed claim needs no mutation"
+    );
+    assert_eq!(plan.remote_ops.len(), 1, "only the creation publishes");
+    let published = &plan.remote_ops[0];
+    assert_eq!(published.item_id(), uid(ITEM_B));
+    assert!(
+        published.record.name.starts_with("taken (conflict "),
+        "{}",
+        published.record.name
+    );
+    assert_eq!(
+        collision.preserved_name.as_deref(),
+        Some(published.record.name.as_str())
+    );
+    assert_eq!(collision.preserved_parent_id, Some(uid(ROOT)));
+    let committed = assert_batch_namespaces(&remote, &plan, 1, 1);
+    assert_eq!(committed.get(uid(ITEM_A)).unwrap().name, "taken.txt");
+    assert_eq!(
+        committed.get(uid(ITEM_B)).unwrap().name,
+        published.record.name
+    );
+}
+
+#[test]
 fn generated_name_relocation_keeps_remote_content_and_uses_the_competing_cause() {
     let original = file_state(
-        uid(ITEM_A), uid(ROOT), "straße", ver("before-content-edit"), digest(0), 10, op(2),
+        uid(ITEM_A),
+        uid(ROOT),
+        "straße",
+        ver("before-content-edit"),
+        digest(0),
+        10,
+        op(2),
     );
     let base = view(vec![root_state(), original.clone()]);
     let mut changed = original;
@@ -731,20 +1033,31 @@ fn generated_name_relocation_keeps_remote_content_and_uses_the_competing_cause()
     changed.content_operation = op(0x3000);
     changed.item_revision = op(0x3000);
     let remote = view(vec![root_state(), changed]);
-    let local = vec![edit(op(1), uid(ITEM_B), LocalChange::Create {
-        parent_id: uid(ROOT),
-        name: "strasse".to_owned(),
-        kind: ItemKind::File,
-        content: Some(new_content("new-colliding-file", 1, 11)),
-    })];
+    let local = vec![edit(
+        op(1),
+        uid(ITEM_B),
+        LocalChange::Create {
+            parent_id: uid(ROOT),
+            name: "strasse".to_owned(),
+            kind: ItemKind::File,
+            content: Some(new_content("new-colliding-file", 1, 11)),
+        },
+    )];
     let plan = run(ReconcileMode::Writable, &base, &local, &remote);
-    let relocated = plan.remote_ops.iter().find(|operation| operation.item_id() == uid(ITEM_A)).unwrap();
+    let relocated = plan
+        .remote_ops
+        .iter()
+        .find(|operation| operation.item_id() == uid(ITEM_A))
+        .unwrap();
     assert_eq!(relocated.old_revision, Some(op(0x3000)));
     assert_eq!(relocated.record.content_operation, op(0x3000));
     assert_eq!(relocated.record.location_operation, op(1));
     assert_eq!(relocated.record.item_revision, op(1));
     let committed = assert_batch_namespaces(&remote, &plan, 1, 2);
-    assert_eq!(committed.get(uid(ITEM_A)).unwrap().content_sha256, Some(digest(3)));
+    assert_eq!(
+        committed.get(uid(ITEM_A)).unwrap().content_sha256,
+        Some(digest(3))
+    );
     let replay = run(ReconcileMode::Writable, &base, &local, &committed);
     assert!(replay.remote_ops.is_empty());
 }
@@ -763,8 +1076,24 @@ fn ntfs_only_collision_plans_a_deterministic_local_alias() {
     let base = view(vec![root_state()]);
     let remote = view(vec![
         root_state(),
-        file_state(uid(ITEM_A), uid(ROOT), "ma\u{131}", ver("v0"), digest(0), 10, op(0x0002)),
-        file_state(uid(ITEM_B), uid(ROOT), "mai", ver("v0"), digest(0), 10, op(0x0001)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "ma\u{131}",
+            ver("v0"),
+            digest(0),
+            10,
+            op(0x0002),
+        ),
+        file_state(
+            uid(ITEM_B),
+            uid(ROOT),
+            "mai",
+            ver("v0"),
+            digest(0),
+            10,
+            op(0x0001),
+        ),
     ]);
     let local: Vec<LocalIntent> = Vec::new();
     let mut ids = DeterministicIds::new(NS);
@@ -778,12 +1107,27 @@ fn ntfs_only_collision_plans_a_deterministic_local_alias() {
     };
     let plan = reconcile(&input, &mut ids).expect("reconcile succeeds");
 
-    assert_eq!(plan.conflicts.len(), 0, "portable names are distinct: nothing to rename remotely");
+    assert_eq!(
+        plan.conflicts.len(),
+        0,
+        "portable names are distinct: nothing to rename remotely"
+    );
     assert_eq!(plan.aliases.len(), 1);
     let alias = &plan.aliases[0];
-    assert_eq!(alias.item_id, uid(ITEM_A), "the higher operation takes the alias");
-    assert_eq!(alias.remote_name, "ma\u{131}", "the remote name never changes");
-    assert!(alias.local_alias.starts_with("ma\u{131} (conflict "), "{}", alias.local_alias);
+    assert_eq!(
+        alias.item_id,
+        uid(ITEM_A),
+        "the higher operation takes the alias"
+    );
+    assert_eq!(
+        alias.remote_name, "ma\u{131}",
+        "the remote name never changes"
+    );
+    assert!(
+        alias.local_alias.starts_with("ma\u{131} (conflict "),
+        "{}",
+        alias.local_alias
+    );
     // The loser materializes under its deterministic local alias.
     let action = plan
         .local_actions
@@ -791,7 +1135,10 @@ fn ntfs_only_collision_plans_a_deterministic_local_alias() {
         .find(|a| a.item_id == uid(ITEM_A))
         .expect("loser has a local action");
     assert_eq!(action.action, LocalActionKind::CreatePlaceholder);
-    assert_eq!(action.local_alias.as_deref(), Some(alias.local_alias.as_str()));
+    assert_eq!(
+        action.local_alias.as_deref(),
+        Some(alias.local_alias.as_str())
+    );
     // The winner materializes under its remote name.
     let winner = plan
         .local_actions
@@ -809,14 +1156,25 @@ fn ntfs_only_collision_plans_a_deterministic_local_alias() {
 fn incomplete_context_is_refused_not_guessed() {
     let base = view(vec![
         root_state(),
-        file_state(uid(ITEM_A), uid(ROOT), "f.txt", ver("v0"), digest(0), 10, op(0x2000)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "f.txt",
+            ver("v0"),
+            digest(0),
+            10,
+            op(0x2000),
+        ),
     ]);
     let remote = base.clone();
     // A move into a parent that exists in no view must be refused.
     let local = vec![edit(
         op(0x0001),
         uid(ITEM_A),
-        LocalChange::Move { parent_id: uid(ITEM_B), name: "f.txt".to_owned() },
+        LocalChange::Move {
+            parent_id: uid(ITEM_B),
+            name: "f.txt".to_owned(),
+        },
     )];
     let mut ids = DeterministicIds::new(NS);
     let input = ReconcileInput {
@@ -866,22 +1224,82 @@ fn incomplete_context_is_refused_not_guessed() {
 }
 
 #[test]
+fn deleting_unpublished_local_only_item_converges_without_remote_mutation() {
+    let base = view(vec![root_state()]);
+    let remote = base.clone();
+    // The provider skips a create whose payload is not bound yet, but the
+    // watcher can already have observed the file's subsequent deletion.
+    let local = vec![edit(op(0x0001), uid(ITEM_A), LocalChange::Delete)];
+    let mut ids = DeterministicIds::new(NS);
+    let plan = reconcile(
+        &ReconcileInput {
+            workspace_id: ws(),
+            mode: ReconcileMode::Writable,
+            base: &base,
+            local: &local,
+            remote: &remote,
+            ntfs: &OrdinalIgnoreCase,
+        },
+        &mut ids,
+    )
+    .expect("an unpublished local-only deletion is already converged");
+
+    assert!(plan.is_empty());
+    assert_eq!(plan.intents.len(), 1);
+    assert_eq!(plan.intents[0].outcome, IntentOutcomeKind::Converged);
+}
+
+#[test]
 fn read_only_defers_dirty_work_and_never_publishes() {
     let base = view(vec![
         root_state(),
-        file_state(uid(ITEM_A), uid(ROOT), "f.txt", ver("v0"), digest(0), 10, op(0x2000)),
-        file_state(uid(ITEM_B), uid(ROOT), "g.txt", ver("v0"), digest(0), 10, op(0x2001)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "f.txt",
+            ver("v0"),
+            digest(0),
+            10,
+            op(0x2000),
+        ),
+        file_state(
+            uid(ITEM_B),
+            uid(ROOT),
+            "g.txt",
+            ver("v0"),
+            digest(0),
+            10,
+            op(0x2001),
+        ),
     ]);
     // Remote renames g.txt (a clean item must follow); local dirties f.txt.
     let remote = view(vec![
         root_state(),
-        file_state(uid(ITEM_A), uid(ROOT), "f.txt", ver("v0"), digest(0), 10, op(0x2000)),
-        file_state(uid(ITEM_B), uid(ROOT), "h.txt", ver("v0"), digest(0), 10, op(0x0002)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "f.txt",
+            ver("v0"),
+            digest(0),
+            10,
+            op(0x2000),
+        ),
+        file_state(
+            uid(ITEM_B),
+            uid(ROOT),
+            "h.txt",
+            ver("v0"),
+            digest(0),
+            10,
+            op(0x0002),
+        ),
     ]);
     let local = vec![edit(
         op(0x0001),
         uid(ITEM_A),
-        LocalChange::Content { content: new_content("v1", 1, 11) },
+        LocalChange::Content {
+            content: new_content("v1", 1, 11),
+        },
     )];
     let plan = run(ReconcileMode::ReadOnly, &base, &local, &remote);
 
@@ -898,11 +1316,27 @@ fn read_only_defers_dirty_work_and_never_publishes() {
 fn materialization_echo_never_publishes() {
     let base = view(vec![
         root_state(),
-        file_state(uid(ITEM_A), uid(ROOT), "f.txt", ver("v0"), digest(0), 10, op(0x2000)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "f.txt",
+            ver("v0"),
+            digest(0),
+            10,
+            op(0x2000),
+        ),
     ]);
     let remote = view(vec![
         root_state(),
-        file_state(uid(ITEM_A), uid(ROOT), "f.txt", ver("v2"), digest(2), 22, op(0x0002)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "f.txt",
+            ver("v2"),
+            digest(2),
+            22,
+            op(0x0002),
+        ),
     ]);
     let materialized = remote.get(uid(ITEM_A)).unwrap().clone();
     let local = vec![LocalIntent {
@@ -910,11 +1344,17 @@ fn materialization_echo_never_publishes() {
         item_id: uid(ITEM_A),
         origin: LocalOrigin::RemoteMaterialization,
         observed_generation: 7,
-        change: LocalChange::Materialized { state: materialized },
+        change: LocalChange::Materialized {
+            state: materialized,
+        },
     }];
     let plan = run(ReconcileMode::Writable, &base, &local, &remote);
     assert_eq!(plan.remote_ops.len(), 0, "materialization never publishes");
-    assert_eq!(plan.local_actions.len(), 0, "materialization never re-applies");
+    assert_eq!(
+        plan.local_actions.len(),
+        0,
+        "materialization never re-applies"
+    );
     assert_eq!(outcome_of(&plan, op(0x0001)), IntentOutcomeKind::Converged);
 
     // A materialization whose content is not traceable to any known binding
@@ -955,16 +1395,34 @@ fn materialization_echo_never_publishes() {
 fn retry_finds_the_same_conflict_item_instead_of_a_second_copy() {
     let base = view(vec![
         root_state(),
-        file_state(uid(ITEM_A), uid(ROOT), "report.txt", ver("v0"), digest(0), 10, op(0x2000)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "report.txt",
+            ver("v0"),
+            digest(0),
+            10,
+            op(0x2000),
+        ),
     ]);
     let remote = view(vec![
         root_state(),
-        file_state(uid(ITEM_A), uid(ROOT), "report.txt", ver("v2"), digest(2), 22, op(0x0002)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "report.txt",
+            ver("v2"),
+            digest(2),
+            22,
+            op(0x0002),
+        ),
     ]);
     let local = vec![edit(
         op(0x0001),
         uid(ITEM_A),
-        LocalChange::Content { content: new_content("v1", 1, 11) },
+        LocalChange::Content {
+            content: new_content("v1", 1, 11),
+        },
     )];
     let first = run(ReconcileMode::Writable, &base, &local, &remote);
     let copy_id = first.conflicts[0].preserved_item_id.unwrap();
@@ -986,11 +1444,21 @@ fn retry_finds_the_same_conflict_item_instead_of_a_second_copy() {
     ]);
     let second = run(ReconcileMode::Writable, &base, &local, &remote2);
 
-    assert_eq!(op_count(&second, copy_id), 0, "the retry reuses the same conflict item");
+    assert_eq!(
+        op_count(&second, copy_id),
+        0,
+        "the retry reuses the same conflict item"
+    );
     assert_eq!(second.conflicts.len(), 1);
     assert_eq!(second.conflicts[0].preserved_item_id, Some(copy_id));
-    assert_eq!(second.conflicts[0].preserved_name.as_deref(), Some(copy_name.as_str()));
-    assert_eq!(second.conflicts[0].conflict_id, first.conflicts[0].conflict_id);
+    assert_eq!(
+        second.conflicts[0].preserved_name.as_deref(),
+        Some(copy_name.as_str())
+    );
+    assert_eq!(
+        second.conflicts[0].conflict_id,
+        first.conflicts[0].conflict_id
+    );
     // The winner mutation is still planned exactly once.
     assert_eq!(op_count(&second, uid(ITEM_A)), 1);
 }
@@ -1062,7 +1530,11 @@ fn commit_batches_three_creates_split_at_the_two_two_limits() {
     assert_eq!(plan.remote_ops.len(), 3);
 
     let batches = plan.commit_batches(2, 2).expect("batches");
-    assert_eq!(batches.len(), 2, "three creates split into [2, 1] at the (2, 2) limits");
+    assert_eq!(
+        batches.len(),
+        2,
+        "three creates split into [2, 1] at the (2, 2) limits"
+    );
     assert_eq!(batches[0].index, 0);
     assert_eq!(batches[1].index, 1);
     assert_eq!(batches[0].remote_ops.len(), 2);
@@ -1087,11 +1559,17 @@ fn commit_batches_three_creates_split_at_the_two_two_limits() {
     let mut disjoint = std::collections::BTreeSet::new();
     for batch in &batches {
         for id in &batch.operation_ids {
-            assert!(disjoint.insert(*id), "each operation id is claimed by exactly one batch");
+            assert!(
+                disjoint.insert(*id),
+                "each operation id is claimed by exactly one batch"
+            );
         }
     }
     let union: Vec<OperationId> = disjoint.into_iter().collect();
-    assert_eq!(union, plan.operation_ids, "the batches claim the realized ids exactly once");
+    assert_eq!(
+        union, plan.operation_ids,
+        "the batches claim the realized ids exactly once"
+    );
 
     // Recovery semantics: contiguous prefixes in plan order, no truncation.
     let flat: Vec<_> = batches.iter().flat_map(|b| b.remote_ops.iter()).collect();
@@ -1115,11 +1593,27 @@ fn commit_batches_operation_ids_are_exact_and_disjoint_after_a_split() {
     // retaining the previous batch's ids.
     let base = view(vec![
         root_state(),
-        file_state(uid(ITEM_A), uid(ROOT), "old.txt", ver("v0"), digest(0), 10, op(0x2000)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "old.txt",
+            ver("v0"),
+            digest(0),
+            10,
+            op(0x2000),
+        ),
     ]);
     let remote = view(vec![
         root_state(),
-        file_state(uid(ITEM_A), uid(ROOT), "new.txt", ver("v0"), digest(0), 10, op(0x3000)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "new.txt",
+            ver("v0"),
+            digest(0),
+            10,
+            op(0x3000),
+        ),
     ]);
     let x1 = uid(0x1000_0000_0000_4000_8000_0000_0000_0001);
     let x2 = uid(0x1000_0000_0000_4000_8000_0000_0000_0002);
@@ -1127,7 +1621,9 @@ fn commit_batches_operation_ids_are_exact_and_disjoint_after_a_split() {
         edit(
             op(0x0001),
             uid(ITEM_A),
-            LocalChange::Content { content: new_content("v1", 1, 11) },
+            LocalChange::Content {
+                content: new_content("v1", 1, 11),
+            },
         ),
         edit(
             op(0x0002),
@@ -1168,7 +1664,11 @@ fn commit_batches_operation_ids_are_exact_and_disjoint_after_a_split() {
     assert_eq!(batches.len(), 2);
     assert_eq!(batches[0].remote_ops.len(), 2);
     assert_eq!(batches[1].remote_ops.len(), 1);
-    assert_eq!(batches[0].operation_ids, vec![op(0x0002), op(0x0003)], "the creates only");
+    assert_eq!(
+        batches[0].operation_ids,
+        vec![op(0x0002), op(0x0003)],
+        "the creates only"
+    );
     assert_eq!(
         batches[1].operation_ids,
         vec![op(0x0001), op(0x3000)],
@@ -1278,27 +1778,42 @@ fn commit_batches_relocate_new_children_before_the_999th_tombstone() {
     }
     let mut remote_items = base_items.clone();
     remote_items.push(file_state(
-        uid(ITEM_A), uid(ITEM_B), "new.txt", ver("new-child"), digest(9), 9, op(0x0002),
+        uid(ITEM_A),
+        uid(ITEM_B),
+        "new.txt",
+        ver("new-child"),
+        digest(9),
+        9,
+        op(0x0002),
     ));
     let base = view(base_items);
     let remote = view(remote_items);
     let local = vec![edit(op(0x0001), uid(ITEM_B), LocalChange::Delete)];
     let plan = run(ReconcileMode::Writable, &base, &local, &remote);
     assert_eq!(plan.remote_ops.len(), 1001);
-    let batches = plan.commit_batches(MAX_COMMIT_OPERATIONS, MAX_COMMIT_OPERATIONS).unwrap();
-    assert_eq!(batches.iter().map(|batch| batch.remote_ops.len()).collect::<Vec<_>>(), vec![1000, 1]);
+    let batches = plan
+        .commit_batches(MAX_COMMIT_OPERATIONS, MAX_COMMIT_OPERATIONS)
+        .unwrap();
+    assert_eq!(
+        batches
+            .iter()
+            .map(|batch| batch.remote_ops.len())
+            .collect::<Vec<_>>(),
+        vec![1000, 1]
+    );
     assert_eq!(plan.remote_ops.last().unwrap().item_id(), uid(ITEM_B));
     assert!(plan.remote_ops.last().unwrap().is_tombstone());
 
     // Formerly the first commit deleted all 999 old items, created recovery,
     // and left new.txt live beneath the tombstoned docs until the next commit.
-    let committed = assert_batch_namespaces(
-        &remote, &plan, MAX_COMMIT_OPERATIONS, MAX_COMMIT_OPERATIONS,
-    );
+    let committed =
+        assert_batch_namespaces(&remote, &plan, MAX_COMMIT_OPERATIONS, MAX_COMMIT_OPERATIONS);
     // The operation-id limit can split before the survivor even when the
     // change limit has space. It must expose a valid namespace as well.
     assert_batch_namespaces(&remote, &plan, MAX_COMMIT_OPERATIONS, 2);
-    let recovery = plan.conflicts.iter()
+    let recovery = plan
+        .conflicts
+        .iter()
         .find(|conflict| conflict.kind == ConflictKind::DirectoryDeleteRecovery)
         .unwrap();
     let child = committed.get(uid(ITEM_A)).unwrap();
@@ -1312,7 +1827,10 @@ fn commit_batches_relocate_new_children_before_the_999th_tombstone() {
     assert_eq!(plan.remote_ops, replay.remote_ops);
     assert_eq!(plan.conflicts, replay.conflicts);
     let settled = run(ReconcileMode::Writable, &base, &local, &committed);
-    assert!(settled.remote_ops.is_empty(), "replay does not relocate the recovered child again");
+    assert!(
+        settled.remote_ops.is_empty(),
+        "replay does not relocate the recovered child again"
+    );
 }
 
 #[test]
@@ -1322,31 +1840,73 @@ fn commit_batches_create_tombstone_ancestors_before_unpublished_descendants() {
     let created = uid(0xdddd);
     let base = view(vec![
         root_state(),
-        file_state(uid(ITEM_A), uid(ROOT), "existing.txt", ver("existing"), digest(1), 1, op(0x2000)),
+        file_state(
+            uid(ITEM_A),
+            uid(ROOT),
+            "existing.txt",
+            ver("existing"),
+            digest(1),
+            1,
+            op(0x2000),
+        ),
     ]);
     let local = vec![
-        edit(op(1), parent, LocalChange::Create {
-            parent_id: uid(ROOT), name: "temporary".to_owned(), kind: ItemKind::Directory, content: None,
-        }),
-        edit(op(2), nested, LocalChange::Create {
-            parent_id: parent, name: "nested".to_owned(), kind: ItemKind::Directory, content: None,
-        }),
-        edit(op(3), created, LocalChange::Create {
-            parent_id: nested, name: "created.txt".to_owned(), kind: ItemKind::File,
-            content: Some(new_content("ephemeral", 2, 2)),
-        }),
-        edit(op(4), uid(ITEM_A), LocalChange::Move {
-            parent_id: nested, name: "existing.txt".to_owned(),
-        }),
+        edit(
+            op(1),
+            parent,
+            LocalChange::Create {
+                parent_id: uid(ROOT),
+                name: "temporary".to_owned(),
+                kind: ItemKind::Directory,
+                content: None,
+            },
+        ),
+        edit(
+            op(2),
+            nested,
+            LocalChange::Create {
+                parent_id: parent,
+                name: "nested".to_owned(),
+                kind: ItemKind::Directory,
+                content: None,
+            },
+        ),
+        edit(
+            op(3),
+            created,
+            LocalChange::Create {
+                parent_id: nested,
+                name: "created.txt".to_owned(),
+                kind: ItemKind::File,
+                content: Some(new_content("ephemeral", 2, 2)),
+            },
+        ),
+        edit(
+            op(4),
+            uid(ITEM_A),
+            LocalChange::Move {
+                parent_id: nested,
+                name: "existing.txt".to_owned(),
+            },
+        ),
         edit(op(5), parent, LocalChange::Delete),
     ];
     let plan = run(ReconcileMode::Writable, &base, &local, &base);
     assert_eq!(plan.remote_ops.len(), 4);
-    assert!(plan.remote_ops.iter().all(|operation| operation.is_tombstone()));
+    assert!(
+        plan.remote_ops
+            .iter()
+            .all(|operation| operation.is_tombstone())
+    );
     assert_eq!(plan.remote_ops[0].item_id(), parent);
     assert_eq!(plan.remote_ops[1].item_id(), nested);
     let committed = assert_batch_namespaces(&base, &plan, 1, 3);
-    assert!(committed.iter().filter(|state| state.item_id != uid(ROOT)).all(|state| state.deleted));
+    assert!(
+        committed
+            .iter()
+            .filter(|state| state.item_id != uid(ROOT))
+            .all(|state| state.deleted)
+    );
 }
 
 #[test]
@@ -1360,12 +1920,22 @@ fn commit_batches_detach_ancestors_before_a_coalesced_move_and_delete() {
         dir_state(destination, middle, "destination", op(0x2002)),
     ]);
     let local = vec![
-        edit(op(1), middle, LocalChange::Move {
-            parent_id: uid(ROOT), name: "middle".to_owned(),
-        }),
-        edit(op(2), uid(ITEM_A), LocalChange::Move {
-            parent_id: destination, name: "outer".to_owned(),
-        }),
+        edit(
+            op(1),
+            middle,
+            LocalChange::Move {
+                parent_id: uid(ROOT),
+                name: "middle".to_owned(),
+            },
+        ),
+        edit(
+            op(2),
+            uid(ITEM_A),
+            LocalChange::Move {
+                parent_id: destination,
+                name: "outer".to_owned(),
+            },
+        ),
         edit(op(3), uid(ITEM_A), LocalChange::Delete),
     ];
     let plan = run(ReconcileMode::Writable, &base, &local, &base);
@@ -1386,27 +1956,59 @@ fn commit_batches_recover_nested_survivors_before_reusing_a_deleted_name() {
     let directory = dir_state(uid(ITEM_B), uid(ROOT), "docs", op(0x2001));
     let base = view(vec![root_state(), directory.clone()]);
     let remote = view(vec![
-        root_state(), directory,
+        root_state(),
+        directory,
         dir_state(survivor, uid(ITEM_B), "new-folder", op(0x2002)),
-        file_state(survivor_file, survivor, "keep.txt", ver("keep"), digest(4), 4, op(0x2003)),
+        file_state(
+            survivor_file,
+            survivor,
+            "keep.txt",
+            ver("keep"),
+            digest(4),
+            4,
+            op(0x2003),
+        ),
     ]);
     let local = vec![
         edit(op(1), uid(ITEM_B), LocalChange::Delete),
-        edit(op(2), replacement, LocalChange::Create {
-            parent_id: uid(ROOT), name: "docs".to_owned(), kind: ItemKind::Directory, content: None,
-        }),
-        edit(op(3), local_file, LocalChange::Create {
-            parent_id: replacement, name: "local.txt".to_owned(), kind: ItemKind::File,
-            content: Some(new_content("replacement-child", 5, 5)),
-        }),
+        edit(
+            op(2),
+            replacement,
+            LocalChange::Create {
+                parent_id: uid(ROOT),
+                name: "docs".to_owned(),
+                kind: ItemKind::Directory,
+                content: None,
+            },
+        ),
+        edit(
+            op(3),
+            local_file,
+            LocalChange::Create {
+                parent_id: replacement,
+                name: "local.txt".to_owned(),
+                kind: ItemKind::File,
+                content: Some(new_content("replacement-child", 5, 5)),
+            },
+        ),
     ];
     let plan = run(ReconcileMode::Writable, &base, &local, &remote);
     assert_eq!(plan.conflicts.len(), 1);
-    assert_eq!(plan.conflicts[0].kind, ConflictKind::DirectoryDeleteRecovery);
-    assert_eq!(op_count(&plan, survivor_file), 0, "moving a directory preserves its unchanged subtree");
+    assert_eq!(
+        plan.conflicts[0].kind,
+        ConflictKind::DirectoryDeleteRecovery
+    );
+    assert_eq!(
+        op_count(&plan, survivor_file),
+        0,
+        "moving a directory preserves its unchanged subtree"
+    );
     let committed = assert_batch_namespaces(&remote, &plan, 1, 2);
     assert_eq!(committed.get(replacement).unwrap().name, "docs");
-    assert_eq!(committed.get(local_file).unwrap().parent_id, Some(replacement));
+    assert_eq!(
+        committed.get(local_file).unwrap().parent_id,
+        Some(replacement)
+    );
     assert_eq!(committed.get(survivor_file), remote.get(survivor_file));
 }
 
@@ -1418,16 +2020,40 @@ fn commit_batches_keep_transient_name_swap_demotion_deterministic() {
         dir_state(uid(ITEM_B), uid(ROOT), "b", op(0x2001)),
     ]);
     let local = vec![
-        edit(op(1), uid(ITEM_A), LocalChange::Move { parent_id: uid(ROOT), name: "temporary".to_owned() }),
-        edit(op(2), uid(ITEM_B), LocalChange::Move { parent_id: uid(ROOT), name: "a".to_owned() }),
-        edit(op(3), uid(ITEM_A), LocalChange::Move { parent_id: uid(ROOT), name: "b".to_owned() }),
+        edit(
+            op(1),
+            uid(ITEM_A),
+            LocalChange::Move {
+                parent_id: uid(ROOT),
+                name: "temporary".to_owned(),
+            },
+        ),
+        edit(
+            op(2),
+            uid(ITEM_B),
+            LocalChange::Move {
+                parent_id: uid(ROOT),
+                name: "a".to_owned(),
+            },
+        ),
+        edit(
+            op(3),
+            uid(ITEM_A),
+            LocalChange::Move {
+                parent_id: uid(ROOT),
+                name: "b".to_owned(),
+            },
+        ),
     ];
     let plan = run(ReconcileMode::Writable, &base, &local, &base);
     let identity = conflict_identity(ws(), ConflictKind::NameCollision, &[uid(ITEM_A)], &[op(3)]);
     assert_eq!(plan.conflicts.len(), 1);
     assert_eq!(plan.conflicts[0].conflict_id, identity.conflict_id);
     let committed = assert_batch_namespaces(&base, &plan, 1, 2);
-    assert_eq!(committed.get(uid(ITEM_A)).unwrap().name, conflict_name("b", identity.conflict_id));
+    assert_eq!(
+        committed.get(uid(ITEM_A)).unwrap().name,
+        conflict_name("b", identity.conflict_id)
+    );
     assert_eq!(committed.get(uid(ITEM_B)).unwrap().name, "a");
     let replay = run(ReconcileMode::Writable, &base, &local, &base);
     assert_eq!(plan.remote_ops, replay.remote_ops);
@@ -1454,7 +2080,15 @@ fn conflict_names_respect_the_utf16_component_limit() {
 
 #[test]
 fn repeated_delete_observations_publish_once_and_converge_on_replay() {
-    let file = file_state(uid(ITEM_A), uid(ROOT), "f.txt", ver("v0"), digest(0), 10, op(0x2000));
+    let file = file_state(
+        uid(ITEM_A),
+        uid(ROOT),
+        "f.txt",
+        ver("v0"),
+        digest(0),
+        10,
+        op(0x2000),
+    );
     let base = view(vec![root_state(), file.clone()]);
     let mut repeated = edit(op(0x0002), uid(ITEM_A), LocalChange::Delete);
     repeated.observed_generation = 2;
@@ -1480,19 +2114,34 @@ fn repeated_delete_observations_publish_once_and_converge_on_replay() {
 #[test]
 fn parent_and_child_delete_observations_preserve_one_subtree_deletion() {
     let directory = dir_state(uid(ITEM_A), uid(ROOT), "folder", op(0x2000));
-    let child = file_state(uid(ITEM_B), uid(ITEM_A), "child.txt", ver("child-v0"), digest(1), 10, op(0x2001));
+    let child = file_state(
+        uid(ITEM_B),
+        uid(ITEM_A),
+        "child.txt",
+        ver("child-v0"),
+        digest(1),
+        10,
+        op(0x2001),
+    );
     let base = view(vec![root_state(), directory, child]);
     let local = vec![
         edit(op(0x0001), uid(ITEM_A), LocalChange::Delete),
         edit(op(0x0002), uid(ITEM_B), LocalChange::Delete),
     ];
     let plan = run(ReconcileMode::Writable, &base, &local, &base);
-    let deleted: std::collections::BTreeSet<_> = plan.remote_ops.iter().map(|operation| {
-        assert!(operation.record.deleted);
-        assert_eq!(operation.record.deletion_operation, Some(op(0x0001)));
-        operation.record.item_id
-    }).collect();
-    assert_eq!(deleted, std::collections::BTreeSet::from([uid(ITEM_A), uid(ITEM_B)]));
+    let deleted: std::collections::BTreeSet<_> = plan
+        .remote_ops
+        .iter()
+        .map(|operation| {
+            assert!(operation.record.deleted);
+            assert_eq!(operation.record.deletion_operation, Some(op(0x0001)));
+            operation.record.item_id
+        })
+        .collect();
+    assert_eq!(
+        deleted,
+        std::collections::BTreeSet::from([uid(ITEM_A), uid(ITEM_B)])
+    );
     assert!(plan.conflicts.is_empty());
     assert_eq!(outcome_of(&plan, op(0x0001)), IntentOutcomeKind::Published);
     assert_eq!(outcome_of(&plan, op(0x0002)), IntentOutcomeKind::Superseded);

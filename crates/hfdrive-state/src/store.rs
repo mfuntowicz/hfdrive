@@ -17,11 +17,11 @@ use hfdrive_core::ids::{
     AccountKey, ActionId, CommitId, ConflictId, ConnectionId, GenerationId, ItemId, OperationId,
     SetupId, SnapshotId, TransferId, VersionId,
 };
-use hfdrive_core::storage::Sha256Digest;
+use hfdrive_core::storage::{OrdinaryPath, Sha256Digest};
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -48,6 +48,8 @@ const LOCAL_ACTION_COLUMNS: &str = "connection_id, action_id, item_id, kind, exp
 const ITEM_COLUMNS: &str = "connection_id, item_id, parent_id, name, name_key, kind, revision, content_version_id, \
      deleted, metadata_json";
 
+const PATH_AGREEMENT_COLUMNS: &str =
+    "connection_id, path_hash, path, record_json, revision, remote_etag, staging_json";
 /// Volume/journal identity recorded before anything has been observed for a
 /// connection. It is bookkeeping, not evidence: `begin_scan` replaces it with
 /// the observed pair when a scan actually starts, and until then the
@@ -66,7 +68,11 @@ pub(crate) struct Db {
 impl Db {
     pub(crate) fn open(paths: crate::StatePaths) -> SResult<Self> {
         let control = schema::open_database(&paths.control_database(), DatabaseKind::Control)?;
-        Ok(Self { paths, control, accounts: BTreeMap::new() })
+        Ok(Self {
+            paths,
+            control,
+            accounts: BTreeMap::new(),
+        })
     }
 
     fn account_conn(&mut self, account: AccountKey) -> SResult<&Connection> {
@@ -132,7 +138,11 @@ impl Db {
         )
     }
 
-    pub(crate) fn set_account_status(&mut self, account: AccountKey, status: AccountStatus) -> SResult<()> {
+    pub(crate) fn set_account_status(
+        &mut self,
+        account: AccountKey,
+        status: AccountStatus,
+    ) -> SResult<()> {
         let changed = self.control.execute(
             "UPDATE accounts SET status = ?2, updated_at_ms = ?3 WHERE account_key = ?1",
             params![
@@ -169,7 +179,8 @@ impl Db {
     }
 
     pub(crate) fn clear_selected_account(&mut self) -> SResult<()> {
-        self.control.execute("DELETE FROM selected_account WHERE slot = 1", [])?;
+        self.control
+            .execute("DELETE FROM selected_account WHERE slot = 1", [])?;
         Ok(())
     }
 
@@ -177,21 +188,28 @@ impl Db {
     // Operation ledger (control database)
     // ---------------------------------------------------------------
 
-    pub(crate) fn begin_operation(&mut self, request: &BeginOperationRequest) -> SResult<BeginOutcome> {
+    pub(crate) fn begin_operation(
+        &mut self,
+        request: &BeginOperationRequest,
+    ) -> SResult<BeginOutcome> {
         let digest = request_digest(&request.kind, &request.request);
         if let Some(record) = self.get_operation(request.operation_id)? {
             if record.request_digest != digest {
-                return Err(StateError::OperationConflict { operation_id: request.operation_id });
+                return Err(StateError::OperationConflict {
+                    operation_id: request.operation_id,
+                });
             }
             return match record.state {
                 // Answer from the persisted record; nothing is re-executed.
-                OperationState::Committed | OperationState::Pending => Ok(BeginOutcome::Replayed(record)),
-                OperationState::ExternalPending | OperationState::Failed | OperationState::Abandoned => {
-                    Err(StateError::OperationNotReplayable {
-                        operation_id: request.operation_id,
-                        state: record.state,
-                    })
+                OperationState::Committed | OperationState::Pending => {
+                    Ok(BeginOutcome::Replayed(record))
                 }
+                OperationState::ExternalPending
+                | OperationState::Failed
+                | OperationState::Abandoned => Err(StateError::OperationNotReplayable {
+                    operation_id: request.operation_id,
+                    state: record.state,
+                }),
             };
         }
         let now = schema::checked_i64(schema::now_ms())?;
@@ -211,11 +229,15 @@ impl Db {
             ],
         )?;
         Ok(BeginOutcome::Fresh(
-            self.get_operation(request.operation_id)?.expect("just inserted"),
+            self.get_operation(request.operation_id)?
+                .expect("just inserted"),
         ))
     }
 
-    pub(crate) fn get_operation(&mut self, operation_id: OperationId) -> SResult<Option<OperationRecord>> {
+    pub(crate) fn get_operation(
+        &mut self,
+        operation_id: OperationId,
+    ) -> SResult<Option<OperationRecord>> {
         query_optional(
             &self.control,
             &format!("SELECT {OPERATION_COLUMNS} FROM operation_ledger WHERE operation_id = ?1"),
@@ -236,9 +258,14 @@ impl Db {
             .get_operation(operation_id)?
             .ok_or_else(|| StateError::not_found("operation", operation_id))?;
         if !allowed_from.contains(&record.state) {
-            return Err(StateError::OperationNotMutable { operation_id, state: record.state });
+            return Err(StateError::OperationNotMutable {
+                operation_id,
+                state: record.state,
+            });
         }
-        let result_text = result_json.map(|value| c::to_json("result_json", value)).transpose()?;
+        let result_text = result_json
+            .map(|value| c::to_json("result_json", value))
+            .transpose()?;
         self.control.execute(
             "UPDATE operation_ledger SET state = ?2, result_json = ?3, error_code = ?4, updated_at_ms = ?5
              WHERE operation_id = ?1",
@@ -250,10 +277,14 @@ impl Db {
                 schema::checked_i64(schema::now_ms())?,
             ],
         )?;
-        self.get_operation(operation_id)?.ok_or_else(|| StateError::not_found("operation", operation_id))
+        self.get_operation(operation_id)?
+            .ok_or_else(|| StateError::not_found("operation", operation_id))
     }
 
-    pub(crate) fn mark_dispatched(&mut self, operation_id: OperationId) -> SResult<OperationRecord> {
+    pub(crate) fn mark_dispatched(
+        &mut self,
+        operation_id: OperationId,
+    ) -> SResult<OperationRecord> {
         self.set_operation_state(
             operation_id,
             &[OperationState::Pending],
@@ -277,7 +308,11 @@ impl Db {
         )
     }
 
-    pub(crate) fn fail_operation(&mut self, operation_id: OperationId, error_code: &str) -> SResult<OperationRecord> {
+    pub(crate) fn fail_operation(
+        &mut self,
+        operation_id: OperationId,
+        error_code: &str,
+    ) -> SResult<OperationRecord> {
         self.set_operation_state(
             operation_id,
             &[OperationState::Pending, OperationState::ExternalPending],
@@ -287,7 +322,10 @@ impl Db {
         )
     }
 
-    pub(crate) fn abandon_operation(&mut self, operation_id: OperationId) -> SResult<OperationRecord> {
+    pub(crate) fn abandon_operation(
+        &mut self,
+        operation_id: OperationId,
+    ) -> SResult<OperationRecord> {
         // An uncertain external effect must be reconciled before abandonment;
         // cleanup must never silently drop a real remote change.
         self.set_operation_state(
@@ -350,7 +388,9 @@ impl Db {
     pub(crate) fn pending_external_operations(&mut self) -> SResult<Vec<OperationRecord>> {
         query_many(
             &self.control,
-            &format!("SELECT {OPERATION_COLUMNS} FROM operation_ledger WHERE state = 'external_pending' ORDER BY created_at_ms"),
+            &format!(
+                "SELECT {OPERATION_COLUMNS} FROM operation_ledger WHERE state = 'external_pending' ORDER BY created_at_ms"
+            ),
             [],
             s::read_operation,
         )
@@ -367,11 +407,14 @@ impl Db {
             return Err(StateError::UnknownAccount(draft.account_key));
         }
         let fingerprint = setup_fingerprint(draft)?;
-        let bucket_creation_operation_id = self.get_operation(draft.operation_id)?
+        let bucket_creation_operation_id = self
+            .get_operation(draft.operation_id)?
             .and_then(|record| record.bucket_creation_operation_id);
         if let Some(record) = self.setup_by_operation(draft.operation_id)? {
             if record.request_fingerprint != fingerprint {
-                return Err(StateError::OperationConflict { operation_id: draft.operation_id });
+                return Err(StateError::OperationConflict {
+                    operation_id: draft.operation_id,
+                });
             }
             return Ok(SetupReservation::from(&record));
         }
@@ -493,9 +536,15 @@ impl Db {
             request_fingerprint: record.request_fingerprint,
             phase: record.phase,
             status: record.status,
-            created_resources_json: c::to_json("created_resources_json", &record.created_resources)?,
+            created_resources_json: c::to_json(
+                "created_resources_json",
+                &record.created_resources,
+            )?,
             preview_json: record.preview_json.as_ref().map(|v| v.to_string()),
-            root_path: record.root_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            root_path: record
+                .root_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
             mode: record.mode,
             credential_ref: record.credential_ref.as_ref().map(|r| r.0.clone()),
             probe_evidence_json: record.probe_evidence_json.as_ref().map(|v| v.to_string()),
@@ -541,7 +590,10 @@ impl Db {
         Ok(None)
     }
 
-    pub(crate) fn get_setup_by_connection(&mut self, connection_id: ConnectionId) -> SResult<Option<SetupRecord>> {
+    pub(crate) fn get_setup_by_connection(
+        &mut self,
+        connection_id: ConnectionId,
+    ) -> SResult<Option<SetupRecord>> {
         for account in self.list_accounts()? {
             let found = {
                 let conn = self.account_conn(account.account_key)?;
@@ -561,7 +613,10 @@ impl Db {
 
     pub(crate) fn list_setups(&mut self, account: Option<AccountKey>) -> SResult<Vec<SetupRecord>> {
         let accounts = match account {
-            Some(key) => vec![self.get_account(key)?.ok_or(StateError::UnknownAccount(key))?],
+            Some(key) => vec![
+                self.get_account(key)?
+                    .ok_or(StateError::UnknownAccount(key))?,
+            ],
             None => self.list_accounts()?,
         };
         let mut out = Vec::new();
@@ -585,18 +640,42 @@ impl Db {
     where
         F: FnOnce(&mut SetupRecord) -> SResult<()>,
     {
+        self.mutate_setup_with_connection_config(setup_id, None, mutate)
+    }
+
+    /// Applies a setup journal mutation and, when supplied, its connection's
+    /// visibility/config gate in ONE authoritative account transaction. Only
+    /// after that transaction commits are the two control mirrors written.
+    /// Clearing `control_committed` in the same transaction makes a crash
+    /// before either mirror reconcilable; a previously completed mirror can
+    /// never make the new authoritative pair look fully mirrored.
+    fn mutate_setup_with_connection_config<F>(
+        &mut self,
+        setup_id: SetupId,
+        connection_config: Option<(ConnectionId, serde_json::Value)>,
+        mutate: F,
+    ) -> SResult<SetupRecord>
+    where
+        F: FnOnce(&mut SetupRecord) -> SResult<()>,
+    {
         let mut record = self
             .get_setup(setup_id)?
             .ok_or(StateError::UnknownSetup(setup_id))?;
         mutate(&mut record)?;
+        let connection_config = connection_config
+            .map(|(connection, config)| {
+                c::to_json("config_json", &config).map(|text| (connection, text))
+            })
+            .transpose()?;
         let now = schema::checked_i64(schema::now_ms())?;
         let account_key = record.account_key;
         {
             let account = self.account_conn(account_key)?;
-            let changed = account.execute(
+            let tx = account.unchecked_transaction()?;
+            let changed = tx.execute(
                 "UPDATE setup_intents SET phase = ?2, status = ?3, created_resources_json = ?4, preview_json = ?5,
                         root_path = ?6, mode = ?7, credential_ref = ?8, probe_evidence_json = ?9, failure_reason = ?10,
-                        evidence_generation = ?11, account_committed = 1, control_committed = ?12, updated_at_ms = ?13
+                        evidence_generation = ?11, account_committed = 1, control_committed = 0, updated_at_ms = ?12
                  WHERE setup_id = ?1",
                 params![
                     setup_id.as_bytes().as_slice(),
@@ -610,16 +689,31 @@ impl Db {
                     record.probe_evidence_json.as_ref().map(|v| v.to_string()),
                     record.failure_reason.clone(),
                     schema::checked_i64(record.evidence_generation)?,
-                    i64::from(record.control_committed),
                     now,
                 ],
             )?;
             if changed == 0 {
                 return Err(StateError::UnknownSetup(setup_id));
             }
+            if let Some((connection, config)) = &connection_config {
+                let changed = tx.execute(
+                    "UPDATE connections SET config_json = ?2, updated_at_ms = ?3 WHERE connection_id = ?1",
+                    params![connection.as_bytes().as_slice(), config, now],
+                )?;
+                if changed == 0 {
+                    return Err(StateError::UnknownConnection(*connection));
+                }
+            }
+            tx.commit()?;
         }
         let mirror = Self::setup_mirror_of(&record)?;
         self.write_setup_control_mirror(&mirror)?;
+        if let Some((connection, config)) = &connection_config {
+            self.control.execute(
+                "UPDATE connections SET config_json = ?2, updated_at_ms = ?3 WHERE connection_id = ?1",
+                params![connection.as_bytes().as_slice(), config, now],
+            )?;
+        }
         {
             let account = self.account_conn(account_key)?;
             account.execute(
@@ -631,22 +725,35 @@ impl Db {
         Ok(record)
     }
 
-    pub(crate) fn advance_setup(&mut self, setup_id: SetupId, phase: SetupPhase) -> SResult<SetupRecord> {
+    pub(crate) fn advance_setup(
+        &mut self,
+        setup_id: SetupId,
+        phase: SetupPhase,
+    ) -> SResult<SetupRecord> {
         self.mutate_setup(setup_id, |record| {
             if record.status != SetupStatus::Active {
-                return Err(StateError::invalid_state("setup", setup_id, "setup is not active"));
+                return Err(StateError::invalid_state(
+                    "setup",
+                    setup_id,
+                    "setup is not active",
+                ));
             }
             if !record.phase.can_advance_to(phase) {
-                return Err(StateError::IllegalSetupTransition { from: record.phase, to: phase });
+                return Err(StateError::IllegalSetupTransition {
+                    from: record.phase,
+                    to: phase,
+                });
             }
             record.phase = phase;
             Ok(())
         })
     }
 
-    /// Records the setup's credential file reference. Replacing it invalidates
-    /// previously collected probe and preview evidence: a writable resume must
-    /// re-probe against the new credentials.
+    /// Records an immutable setup credential reference. Supplying the first
+    /// reference advances the credential fence in the already-reviewed document
+    /// without discarding its preview ID or reviewed inputs: the desktop flow
+    /// deliberately reviews before asking the user for supplemental secrets.
+    /// Replacing an existing reference starts a new review instead.
     pub(crate) fn record_setup_credentials(
         &mut self,
         setup_id: SetupId,
@@ -654,12 +761,71 @@ impl Db {
     ) -> SResult<SetupRecord> {
         self.mutate_setup(setup_id, |record| {
             if record.status != SetupStatus::Active {
-                return Err(StateError::invalid_state("setup", setup_id, "setup is not active"));
+                return Err(StateError::invalid_state(
+                    "setup",
+                    setup_id,
+                    "setup is not active",
+                ));
             }
             if record.credential_ref.as_ref() != Some(&credential_ref) {
+                let first_credentials = record.credential_ref.is_none();
                 record.probe_evidence_json = None;
-                record.preview_json = None;
                 record.evidence_generation += 1;
+                if first_credentials {
+                    if let Some(preview) = record.preview_json.as_mut() {
+                        preview["evidence_generation"] =
+                            serde_json::Value::from(record.evidence_generation);
+                        preview["credential_ref"] =
+                            serde_json::Value::String(credential_ref.0.clone());
+                    }
+                } else {
+                    let preserve_workspace = record.preview_json.as_ref().is_some_and(|preview| {
+                        let established = preview
+                            .get("established")
+                            .and_then(serde_json::Value::as_bool)
+                            .or_else(|| {
+                                preview
+                                    .get("enable")
+                                    .and_then(serde_json::Value::as_bool)
+                                    .map(|enable| !enable)
+                            })
+                            == Some(true);
+                        let binding_identity_fixed = [
+                            "binding_confirmed",
+                            "binding_observed",
+                            "binding_dispatched",
+                        ]
+                        .into_iter()
+                        .any(|key| {
+                            preview.get(key).and_then(serde_json::Value::as_bool) == Some(true)
+                        });
+                        established || binding_identity_fixed
+                    });
+                    if preserve_workspace {
+                        let preview = record.preview_json.as_mut().expect("just checked");
+                        // Invalidate only the established consent document's
+                        // identity. Its workspace/root/binding facts remain
+                        // durable against namespace loss or a replacement root.
+                        preview["preview_id"] = serde_json::Value::Null;
+                        preview["evidence_generation"] =
+                            serde_json::Value::from(record.evidence_generation);
+                        preview["credential_ref"] =
+                            serde_json::Value::String(credential_ref.0.clone());
+                    } else {
+                        // Consent and remote review facts are invalidated with
+                        // the replaced pair. The device-local probe run is not
+                        // consent: its journaled fixtures still belong to this
+                        // setup and the retry must reconcile that same run.
+                        let probe_run_id = record
+                            .preview_json
+                            .as_ref()
+                            .and_then(|preview| preview.get("probe_run_id"))
+                            .cloned();
+                        record.preview_json = probe_run_id.map(
+                            |probe_run_id| serde_json::json!({ "probe_run_id": probe_run_id }),
+                        );
+                    }
+                }
             }
             record.credential_ref = Some(credential_ref);
             if record.phase < SetupPhase::CredentialsRecorded {
@@ -669,6 +835,73 @@ impl Db {
         })
     }
 
+    /// Stages a replacement pair on an already-connected drive. This changes
+    /// neither the active credential reference nor any root/registration fact:
+    /// `repair_storage` must still verify the candidate and run its fresh
+    /// probe before the guarded connection commit adopts it.
+    pub(crate) fn stage_storage_repair_credentials(
+        &mut self,
+        setup_id: SetupId,
+        operation_id: OperationId,
+        credential_ref: CredentialRef,
+    ) -> SResult<SetupRecord> {
+        let record = self
+            .get_setup(setup_id)?
+            .ok_or(StateError::UnknownSetup(setup_id))?;
+        if record.status != SetupStatus::Connected {
+            return Err(StateError::invalid_state(
+                "setup",
+                setup_id,
+                "repair credential staging requires a connected setup",
+            ));
+        }
+        // Pending repair input is device/account state, not review evidence.
+        // Connected previews may be replaced or invalidated without erasing it.
+        self.set_settings(
+            Some(record.account_key),
+            &pending_repair_scope(setup_id),
+            &serde_json::json!({
+                "operation_id": operation_id.to_string(),
+                "credential_ref": credential_ref.0,
+            }),
+            None,
+        )?;
+        Ok(record)
+    }
+
+    pub(crate) fn pending_storage_repair_credentials(
+        &mut self,
+        setup_id: SetupId,
+    ) -> SResult<Option<(OperationId, CredentialRef)>> {
+        let record = self
+            .get_setup(setup_id)?
+            .ok_or(StateError::UnknownSetup(setup_id))?;
+        let Some(row) = self.settings(Some(record.account_key), &pending_repair_scope(setup_id))?
+        else {
+            return Ok(None);
+        };
+        let operation = row
+            .value_json
+            .get("operation_id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| value.parse::<OperationId>().ok());
+        let credential = row
+            .value_json
+            .get("credential_ref")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty());
+        match (operation, credential) {
+            (Some(operation), Some(credential)) => {
+                Ok(Some((operation, CredentialRef(credential.to_owned()))))
+            }
+            _ => Err(StateError::invalid_state(
+                "setup",
+                setup_id,
+                "pending repair credential evidence is malformed",
+            )),
+        }
+    }
+
     pub(crate) fn record_probe_evidence(
         &mut self,
         setup_id: SetupId,
@@ -676,7 +909,11 @@ impl Db {
     ) -> SResult<SetupRecord> {
         self.mutate_setup(setup_id, |record| {
             if record.status != SetupStatus::Active {
-                return Err(StateError::invalid_state("setup", setup_id, "setup is not active"));
+                return Err(StateError::invalid_state(
+                    "setup",
+                    setup_id,
+                    "setup is not active",
+                ));
             }
             record.probe_evidence_json = Some(evidence);
             if record.phase < SetupPhase::Probed {
@@ -684,6 +921,28 @@ impl Db {
             }
             Ok(())
         })
+    }
+
+    /// Persists a post-consent probe only while the exact credential reference
+    /// and generation it used are still current. A denied replacement that
+    /// arrives while the old probe is in flight therefore cannot inherit its
+    /// successful evidence.
+    pub(crate) fn record_probe_evidence_for(
+        &mut self,
+        setup_id: SetupId,
+        evidence_generation: u64,
+        credential_ref: CredentialRef,
+        evidence: serde_json::Value,
+    ) -> SResult<Option<SetupRecord>> {
+        let current = self
+            .get_setup(setup_id)?
+            .ok_or(StateError::UnknownSetup(setup_id))?;
+        if current.evidence_generation != evidence_generation
+            || current.credential_ref.as_ref() != Some(&credential_ref)
+        {
+            return Ok(None);
+        }
+        self.record_probe_evidence(setup_id, evidence).map(Some)
     }
 
     /// Commits one successful storage repair in a single account transaction:
@@ -702,6 +961,57 @@ impl Db {
         credential_ref: CredentialRef,
         probe_evidence: serde_json::Value,
     ) -> SResult<Option<SetupRecord>> {
+        self.commit_storage_repair_if(
+            connection_id,
+            expected_ref,
+            credential_ref,
+            probe_evidence,
+            || true,
+        )
+    }
+
+    /// Checks account activation admission in this worker job, immediately
+    /// before the first durable mutation. `Ok(None)` covers either a lost
+    /// activation fence or the existing credential-reference guard race.
+    pub(crate) fn commit_storage_repair_if<F>(
+        &mut self,
+        connection_id: ConnectionId,
+        expected_ref: Option<CredentialRef>,
+        credential_ref: CredentialRef,
+        probe_evidence: serde_json::Value,
+        admitted: F,
+    ) -> SResult<Option<SetupRecord>>
+    where
+        F: FnOnce() -> bool,
+    {
+        self.commit_staged_storage_repair_if(
+            connection_id,
+            expected_ref,
+            credential_ref,
+            probe_evidence,
+            None,
+            admitted,
+        )
+    }
+
+    /// A self-source repair additionally consumes only the exact staged
+    /// operation it verified. A newer staged operation makes the commit a
+    /// no-op; repairs from another source never clear pending repair input.
+    pub(crate) fn commit_staged_storage_repair_if<F>(
+        &mut self,
+        connection_id: ConnectionId,
+        expected_ref: Option<CredentialRef>,
+        credential_ref: CredentialRef,
+        probe_evidence: serde_json::Value,
+        expected_staged_operation: Option<OperationId>,
+        admitted: F,
+    ) -> SResult<Option<SetupRecord>>
+    where
+        F: FnOnce() -> bool,
+    {
+        if !admitted() {
+            return Ok(None);
+        }
         let mut record = self
             .get_setup_by_connection(connection_id)?
             .ok_or(StateError::UnknownConnection(connection_id))?;
@@ -710,6 +1020,31 @@ impl Db {
         {
             let account = self.account_conn(record.account_key)?;
             let tx = account.unchecked_transaction()?;
+            if let Some(expected) = expected_staged_operation {
+                let scope = pending_repair_scope(record.setup_id);
+                let pending = query_optional(
+                    &tx,
+                    "SELECT value_json FROM settings WHERE scope_id = ?1",
+                    params![scope],
+                    |row| {
+                        let text: String = row.get(0)?;
+                        Ok(text)
+                    },
+                )?;
+                let current_operation = pending
+                    .as_deref()
+                    .map(|text| c::from_json::<serde_json::Value>("value_json", text))
+                    .transpose()?
+                    .and_then(|value| {
+                        value
+                            .get("operation_id")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|text| text.parse::<OperationId>().ok())
+                    });
+                if current_operation != Some(expected) {
+                    return Ok(None);
+                }
+            }
             let changed = tx.execute(
                 "UPDATE connections SET s3_ref = ?2, updated_at_ms = ?3
                   WHERE connection_id = ?1 AND s3_ref IS ?4",
@@ -728,23 +1063,51 @@ impl Db {
             // connection loads the repaired pair, never the replaced one.
             let journal = tx.execute(
                 "UPDATE setup_intents SET credential_ref = ?2, probe_evidence_json = ?3,
+                        preview_json = CASE WHEN preview_json IS NULL THEN NULL
+                            ELSE json_set(preview_json, '$.credential_ref', ?2,
+                                '$.evidence_generation', evidence_generation + 1) END,
                         evidence_generation = evidence_generation + 1, updated_at_ms = ?4
                   WHERE setup_id = ?1",
-                params![record.setup_id.as_bytes().as_slice(), credential_ref.0.as_str(), evidence_text, now],
+                params![
+                    record.setup_id.as_bytes().as_slice(),
+                    credential_ref.0.as_str(),
+                    evidence_text,
+                    now
+                ],
             )?;
             if journal == 0 {
                 return Err(StateError::UnknownSetup(record.setup_id));
+            }
+            if expected_staged_operation.is_some() {
+                tx.execute(
+                    "DELETE FROM settings WHERE scope_id = ?1",
+                    params![pending_repair_scope(record.setup_id)],
+                )?;
             }
             tx.commit()?;
         }
         record.credential_ref = Some(credential_ref);
         record.probe_evidence_json = Some(probe_evidence);
         record.evidence_generation += 1;
+        if let Some(preview) = record.preview_json.as_mut() {
+            preview["credential_ref"] = serde_json::Value::String(
+                record
+                    .credential_ref
+                    .as_ref()
+                    .expect("just committed")
+                    .0
+                    .clone(),
+            );
+            preview["evidence_generation"] = serde_json::Value::from(record.evidence_generation);
+        }
         self.control.execute(
             "UPDATE connections SET s3_ref = ?2, updated_at_ms = ?3 WHERE connection_id = ?1",
             params![
                 connection_id.as_bytes().as_slice(),
-                record.credential_ref.as_ref().map(|reference| reference.0.as_str()),
+                record
+                    .credential_ref
+                    .as_ref()
+                    .map(|reference| reference.0.as_str()),
                 now,
             ],
         )?;
@@ -761,27 +1124,587 @@ impl Db {
         Ok(Some(record))
     }
 
+    /// Persists freshly observed visibility only if the durable visibility
+    /// revision is still the one that Connect read before observing the
+    /// bucket. The accepted release revision is separate from that observation:
+    /// a newer Public preview makes the older release stale, and a rejected
+    /// Private replay durably records that Public consent is still outstanding.
+    /// The result distinguishes an installed observation revision, an accepted
+    /// release revision, and a still-current Public block requiring quiesce.
+    /// The final runtime-map release revalidates the accepted revision and its
+    /// worker-stamped global release revision immediately before unpausing.
+    pub(crate) fn record_connected_visibility_if<F>(
+        &mut self,
+        connection_id: ConnectionId,
+        public: bool,
+        expected_revision: u64,
+        accept_public_history: bool,
+        admitted: F,
+    ) -> SResult<(Option<u64>, Option<u64>, Option<u64>)>
+    where
+        F: FnOnce() -> bool,
+    {
+        if !admitted() {
+            return Ok((None, None, None));
+        }
+        let setup = self
+            .get_setup_by_connection(connection_id)?
+            .ok_or(StateError::UnknownConnection(connection_id))?;
+        // The account connection commits before the setup journal reaches
+        // Connected. That registered but still-Active reservation needs the
+        // same immediate Public safety observation as a fully mirrored one.
+        let connection = self
+            .get_connection(setup.account_key, connection_id)?
+            .ok_or(StateError::UnknownConnection(connection_id))?;
+        let preview_revision = setup
+            .preview_json
+            .as_ref()
+            .and_then(|preview| preview.get("visibility_revision"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let connection_revision = connection
+            .config_json
+            .get("visibility_revision")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let current_revision = preview_revision.max(connection_revision);
+        if current_revision != expected_revision {
+            let current_public = setup
+                .preview_json
+                .as_ref()
+                .and_then(|preview| preview.get("visibility"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    connection
+                        .config_json
+                        .get("visibility")
+                        .and_then(serde_json::Value::as_str)
+                })
+                == Some("public");
+            let current_public_release_accepted = connection
+                .config_json
+                .get("accepted_visibility_revision")
+                .and_then(serde_json::Value::as_u64)
+                == Some(current_revision)
+                && connection
+                    .config_json
+                    .get("public_consent_required")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(true);
+            if current_public && !current_public_release_accepted {
+                let mut config = connection.config_json;
+                config["public_consent_required"] = serde_json::Value::Bool(true);
+                self.mutate_setup_with_connection_config(
+                    setup.setup_id,
+                    Some((connection_id, config)),
+                    |record| {
+                        let preview = record.preview_json.as_mut().ok_or_else(|| {
+                            StateError::invalid_state(
+                                "setup",
+                                setup.setup_id,
+                                "connected visibility requires an accepted preview",
+                            )
+                        })?;
+                        preview["public_consent_required"] = serde_json::Value::Bool(true);
+                        Ok(())
+                    },
+                )?;
+                // This older observation did not advance visibility, but the
+                // current durable release is still blocked. The provider
+                // revalidates that fact under the release permit before pausing.
+                return Ok((None, None, Some(current_revision)));
+            }
+            // In particular, an older refusal observing an already accepted
+            // current Public revision installs nothing and has no runtime effect.
+            return Ok((None, None, None));
+        }
+        let next_revision = current_revision.checked_add(1).ok_or_else(|| {
+            StateError::invalid_state(
+                "setup",
+                setup.setup_id,
+                "visibility revision exhausted its durable representation",
+            )
+        })?;
+        let visibility = if public { "public" } else { "private" };
+        let consent_required = public && !accept_public_history;
+        let mut config = connection.config_json;
+        config["visibility"] = serde_json::Value::String(visibility.to_owned());
+        config["visibility_revision"] = serde_json::Value::from(next_revision);
+        if !consent_required {
+            config["accepted_visibility_revision"] = serde_json::Value::from(next_revision);
+        }
+        config["public_consent_required"] = serde_json::Value::Bool(consent_required);
+        self.mutate_setup_with_connection_config(
+            setup.setup_id,
+            Some((connection_id, config)),
+            |record| {
+                let preview = record.preview_json.as_mut().ok_or_else(|| {
+                    StateError::invalid_state(
+                        "setup",
+                        setup.setup_id,
+                        "connected visibility requires an accepted preview",
+                    )
+                })?;
+                preview["visibility"] = serde_json::Value::String(visibility.to_owned());
+                preview["visibility_revision"] = serde_json::Value::from(next_revision);
+                if !consent_required {
+                    preview["accepted_visibility_revision"] =
+                        serde_json::Value::from(next_revision);
+                }
+                preview["public_consent_required"] = serde_json::Value::Bool(consent_required);
+                Ok(())
+            },
+        )?;
+        Ok((
+            Some(next_revision),
+            (!consent_required).then_some(next_revision),
+            consent_required.then_some(next_revision),
+        ))
+    }
+
     /// Attaches the local-root proof and access mode chosen at preview time.
+    /// This compatibility entry point reports a lost review or durable-root
+    /// guard as an invalid state; provider preview dispatch uses the guarded
+    /// form below to return `PreviewChanged` instead.
     pub(crate) fn attach_setup_preview(
         &mut self,
         setup_id: SetupId,
-        preview: serde_json::Value,
+        mut preview: serde_json::Value,
         root_path: PathBuf,
         mode: ConnectionMode,
     ) -> SResult<SetupRecord> {
-        let text = root_path.to_str().ok_or_else(|| StateError::NonUtf8Path(root_path.clone()))?.to_owned();
+        // Legacy callers of this compatibility API did not serialize the
+        // generation they had just observed through this same worker. Fill
+        // only that omitted field; an explicitly stale generation still goes
+        // through the guarded comparison below and is rejected.
+        if preview.get("evidence_generation").is_none() {
+            let generation = self
+                .get_setup(setup_id)?
+                .ok_or(StateError::UnknownSetup(setup_id))?
+                .evidence_generation;
+            preview["evidence_generation"] = serde_json::Value::from(generation);
+        }
+        self.attach_setup_preview_guarded(setup_id, None, preview, root_path, mode)?
+            .ok_or_else(|| {
+                StateError::invalid_state(
+                    "setup",
+                    setup_id,
+                    "the preview or the connection's durable root changed",
+                )
+            })
+    }
+
+    /// Replaces a preview only while its exact predecessor is current and the
+    /// candidate still names the connection's current durable remote root.
+    /// Both checks run on the worker immediately before the write, never on a
+    /// provider snapshot captured before network and local-scan awaits.
+    pub(crate) fn attach_setup_preview_guarded(
+        &mut self,
+        setup_id: SetupId,
+        expected_review: Option<(SetupId, u64)>,
+        mut preview: serde_json::Value,
+        root_path: PathBuf,
+        mode: ConnectionMode,
+    ) -> SResult<Option<SetupRecord>> {
+        let text = root_path
+            .to_str()
+            .ok_or_else(|| StateError::NonUtf8Path(root_path.clone()))?
+            .to_owned();
+        let root_path = PathBuf::from(&text);
+        let current = self
+            .get_setup(setup_id)?
+            .ok_or(StateError::UnknownSetup(setup_id))?;
+        // The candidate carries the credential generation it actually
+        // observed before network/local-scan awaits. Standalone previews have
+        // no expected review ID, but they are equally required to pass this
+        // fence: an old pair's slow preview must never overwrite a newer one.
+        let observed_generation = preview
+            .get("evidence_generation")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if current.evidence_generation != observed_generation {
+            return Ok(None);
+        }
+        if let Some((expected_id, expected_generation)) = expected_review {
+            let current_id = current
+                .preview_json
+                .as_ref()
+                .and_then(|preview| preview.get("preview_id"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(|value| value.parse::<SetupId>().ok());
+            if current_id != Some(expected_id) || current.evidence_generation != expected_generation
+            {
+                return Ok(None);
+            }
+        }
+        if let Some(prior) = current.preview_json.as_ref() {
+            let binding_confirmed = mode == ConnectionMode::Writable
+                && (prior
+                    .get("binding_confirmed")
+                    .and_then(serde_json::Value::as_bool)
+                    .or_else(|| {
+                        prior
+                            .get("binding_observed")
+                            .and_then(serde_json::Value::as_bool)
+                    })
+                    == Some(true));
+            let binding_dispatched = mode == ConnectionMode::Writable
+                && prior
+                    .get("binding_dispatched")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
+            if binding_confirmed || binding_dispatched {
+                // Consent and replaceable observations may be superseded, but
+                // a confirmed or dispatched remote identity cannot. A delayed
+                // standalone preview retains the exact root and bootstrap IDs;
+                // a different identity is refused instead of replacing the
+                // binding this device already dispatched or confirmed.
+                for key in ["root_item_id", "bootstrap"] {
+                    if let Some(confirmed) = prior.get(key) {
+                        if preview
+                            .get(key)
+                            .is_some_and(|candidate| candidate != confirmed)
+                        {
+                            return Ok(None);
+                        }
+                        preview[key] = confirmed.clone();
+                    }
+                }
+                if binding_confirmed {
+                    preview["binding_confirmed"] = serde_json::Value::Bool(true);
+                }
+                if binding_dispatched {
+                    preview["binding_dispatched"] = serde_json::Value::Bool(true);
+                }
+                if prior
+                    .get("binding_observed")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                {
+                    preview["binding_observed"] = serde_json::Value::Bool(true);
+                }
+                // A preview refresh cannot clear an outstanding claim or turn
+                // the latest unanswered/rejected outcome into a different one.
+                // Only the operation owning that claim may settle it; a proven
+                // rejection is then the sole state that permits another create.
+                for key in [
+                    "binding_create_claim",
+                    "binding_create_rejected",
+                    "binding_create_unanswered",
+                ] {
+                    if let Some(value) = prior.get(key) {
+                        preview[key] = value.clone();
+                    }
+                }
+            }
+            // Established HEAD evidence is monotonic even without a binding:
+            // a delayed empty preview cannot erase a HEAD-only review and turn
+            // its later loss into authorization to initialize. This protection
+            // precedes the first Applied baseline and is independent of the
+            // original Enable intent.
+            let prior_has_head = prior
+                .get("head_generation")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+                && prior
+                    .get("head_commit_id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some();
+            let prior_established = prior_has_head
+                || prior
+                    .get("established")
+                    .and_then(serde_json::Value::as_bool)
+                    .or_else(|| {
+                        prior
+                            .get("enable")
+                            .and_then(serde_json::Value::as_bool)
+                            .map(|enable| !enable)
+                    })
+                    == Some(true);
+            if prior_established {
+                preview["established"] = serde_json::Value::Bool(true);
+                let candidate_has_head = preview
+                    .get("head_generation")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some()
+                    || preview
+                        .get("head_commit_id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some();
+                let prior_head = prior
+                    .get("head_generation")
+                    .and_then(serde_json::Value::as_str)
+                    .zip(
+                        prior
+                            .get("head_commit_id")
+                            .and_then(serde_json::Value::as_str),
+                    );
+                if !candidate_has_head {
+                    if let Some((generation, commit)) = prior_head {
+                        preview["enable"] = serde_json::Value::Bool(false);
+                        preview["head_generation"] =
+                            serde_json::Value::String(generation.to_owned());
+                        preview["head_commit_id"] = serde_json::Value::String(commit.to_owned());
+                    }
+                }
+            }
+            // Release consent is durable independently of whichever preview
+            // document is current. A delayed preview cannot erase an
+            // outstanding public-consent requirement or its accepted revision.
+            for key in ["accepted_visibility_revision", "public_consent_required"] {
+                if let Some(value) = prior.get(key) {
+                    preview[key] = value.clone();
+                }
+            }
+        }
+        let mut visibility_update = None;
+        if let Some(connection) = self.get_connection(current.account_key, current.connection_id)? {
+            if connection.root_path != root_path || connection.mode != mode {
+                return Ok(None);
+            }
+            if let Some(durable_root) = connection
+                .config_json
+                .get("root_item_id")
+                .and_then(serde_json::Value::as_str)
+            {
+                if preview
+                    .get("root_item_id")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(durable_root)
+                {
+                    return Ok(None);
+                }
+            }
+            for key in ["accepted_visibility_revision", "public_consent_required"] {
+                if let Some(value) = connection.config_json.get(key) {
+                    preview[key] = value.clone();
+                }
+            }
+            let visibility = preview
+                .get("visibility")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| matches!(*value, "private" | "public"))
+                .map(str::to_owned);
+            if current.status == SetupStatus::Connected {
+                if let Some(visibility) = visibility {
+                    let preview_revision = current
+                        .preview_json
+                        .as_ref()
+                        .and_then(|preview| preview.get("visibility_revision"))
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let connection_revision = connection
+                        .config_json
+                        .get("visibility_revision")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let current_revision = preview_revision.max(connection_revision);
+                    let candidate_revision = preview
+                        .get("visibility_revision")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    if candidate_revision != current_revision {
+                        // A held preview observed an older visibility. Do not
+                        // let it replace the journal or make the next replay
+                        // disagree with the connection's newer revision.
+                        return Ok(None);
+                    }
+                    let next_revision = current_revision.checked_add(1).ok_or_else(|| {
+                        StateError::invalid_state(
+                            "setup",
+                            setup_id,
+                            "visibility revision exhausted its durable representation",
+                        )
+                    })?;
+                    preview["visibility_revision"] = serde_json::Value::from(next_revision);
+                    visibility_update =
+                        Some((connection.config_json.clone(), visibility, next_revision));
+                }
+            }
+        }
+        let connection_config = visibility_update.map(|(mut config, visibility, revision)| {
+            config["visibility"] = serde_json::Value::String(visibility);
+            config["visibility_revision"] = serde_json::Value::from(revision);
+            (current.connection_id, config)
+        });
+        let record =
+            self.mutate_setup_with_connection_config(setup_id, connection_config, |record| {
+                let same_connected_review = record.status == SetupStatus::Connected
+                    && record.root_path.as_ref() == Some(&root_path)
+                    && record.mode == Some(mode);
+                if record.status != SetupStatus::Active && !same_connected_review {
+                    return Err(StateError::invalid_state(
+                        "setup",
+                        setup_id,
+                        "setup is not active or the connected root/mode changed",
+                    ));
+                }
+                record.preview_json = Some(preview);
+                record.root_path = Some(root_path);
+                record.mode = Some(mode);
+                if record.phase < SetupPhase::PreviewReady {
+                    record.phase = SetupPhase::PreviewReady;
+                }
+                Ok(())
+            })?;
+        Ok(Some(record))
+    }
+
+    /// Atomically claims the exact reviewed binding identity before its
+    /// conditional create is dispatched. Only an unclaimed, unconfirmed
+    /// identity may be claimed; a second Connect cannot send another PUT after
+    /// the first has confirmed, even if the remote key is removed afterwards.
+    /// Dispatch/rejection markers deliberately survive consent replacement:
+    /// those events invalidate review IDs, never the immutable identity sent.
+    pub(crate) fn dispatch_setup_binding(
+        &mut self,
+        setup_id: SetupId,
+        preview_id: SetupId,
+        evidence_generation: u64,
+        operation_id: OperationId,
+    ) -> SResult<Option<SetupRecord>> {
+        let current = self
+            .get_setup(setup_id)?
+            .ok_or(StateError::UnknownSetup(setup_id))?;
+        let current_preview = current.preview_json.as_ref();
+        if current.evidence_generation != evidence_generation
+            || current_preview
+                .and_then(|preview| preview.get("preview_id"))
+                .and_then(serde_json::Value::as_str)
+                != Some(preview_id.to_string().as_str())
+        {
+            return Ok(None);
+        }
+        let preview = current_preview.ok_or_else(|| {
+            StateError::invalid_state("setup", setup_id, "binding dispatch requires a preview")
+        })?;
+        let proven_noncreation = preview
+            .get("binding_create_rejected")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        if preview
+            .get("binding_confirmed")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+            || preview
+                .get("binding_create_claim")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            || (preview
+                .get("binding_dispatched")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+                && !proven_noncreation)
+        {
+            return Ok(None);
+        }
+        let claim = operation_id.to_string();
         self.mutate_setup(setup_id, |record| {
-            if record.status != SetupStatus::Active {
-                return Err(StateError::invalid_state("setup", setup_id, "setup is not active"));
-            }
-            record.preview_json = Some(preview);
-            record.root_path = Some(PathBuf::from(&text));
-            record.mode = Some(mode);
-            if record.phase < SetupPhase::PreviewReady {
-                record.phase = SetupPhase::PreviewReady;
-            }
+            let preview = record.preview_json.as_mut().ok_or_else(|| {
+                StateError::invalid_state("setup", setup_id, "binding dispatch requires a preview")
+            })?;
+            preview["binding_dispatched"] = serde_json::Value::Bool(true);
+            preview["binding_create_claim"] = serde_json::Value::String(claim);
+            preview["binding_create_rejected"] = serde_json::Value::Bool(false);
+            preview["binding_create_unanswered"] = serde_json::Value::Bool(false);
             Ok(())
         })
+        .map(Some)
+    }
+
+    /// Marks a live exact binding observation as confirmed independently of
+    /// replaceable consent and credential generation. Observation also settles
+    /// any outstanding claim: its later reply cannot create a second identity.
+    pub(crate) fn confirm_setup_binding(
+        &mut self,
+        setup_id: SetupId,
+    ) -> SResult<Option<SetupRecord>> {
+        self.mutate_setup(setup_id, |record| {
+            let preview = record.preview_json.as_mut().ok_or_else(|| {
+                StateError::invalid_state(
+                    "setup",
+                    setup_id,
+                    "binding confirmation requires a preview",
+                )
+            })?;
+            preview["binding_dispatched"] = serde_json::Value::Bool(true);
+            preview["binding_confirmed"] = serde_json::Value::Bool(true);
+            preview["binding_create_claim"] = serde_json::Value::Null;
+            preview["binding_create_rejected"] = serde_json::Value::Bool(false);
+            preview["binding_create_unanswered"] = serde_json::Value::Bool(false);
+            Ok(())
+        })
+        .map(Some)
+    }
+
+    /// Confirms a successful PUT only while its operation still owns the
+    /// claim. If a live observation already confirmed the identity, completion
+    /// is an idempotent no-op; a displaced older operation confirms nothing.
+    pub(crate) fn confirm_setup_binding_create(
+        &mut self,
+        setup_id: SetupId,
+        operation_id: OperationId,
+    ) -> SResult<Option<SetupRecord>> {
+        let current = self
+            .get_setup(setup_id)?
+            .ok_or(StateError::UnknownSetup(setup_id))?;
+        let preview = current.preview_json.as_ref().ok_or_else(|| {
+            StateError::invalid_state("setup", setup_id, "binding confirmation requires a preview")
+        })?;
+        if preview
+            .get("binding_confirmed")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            return Ok(Some(current));
+        }
+        if preview
+            .get("binding_create_claim")
+            .and_then(serde_json::Value::as_str)
+            != Some(operation_id.to_string().as_str())
+        {
+            return Ok(None);
+        }
+        self.confirm_setup_binding(setup_id)
+    }
+
+    /// Releases one create claim and records the two unresolved outcomes
+    /// separately. A definitive refusal proves non-creation and is retryable;
+    /// an unanswered/ambiguous attempt retains that fact rather than being
+    /// mislabeled rejected or confirmed. Only proven rejection unlocks another
+    /// create, always with the same persisted immutable identity.
+    pub(crate) fn settle_setup_binding_create(
+        &mut self,
+        setup_id: SetupId,
+        operation_id: OperationId,
+        proven_noncreation: bool,
+    ) -> SResult<Option<SetupRecord>> {
+        let current = self
+            .get_setup(setup_id)?
+            .ok_or(StateError::UnknownSetup(setup_id))?;
+        if current
+            .preview_json
+            .as_ref()
+            .and_then(|preview| preview.get("binding_create_claim"))
+            .and_then(serde_json::Value::as_str)
+            != Some(operation_id.to_string().as_str())
+        {
+            return Ok(None);
+        }
+        self.mutate_setup(setup_id, |record| {
+            let preview = record.preview_json.as_mut().ok_or_else(|| {
+                StateError::invalid_state(
+                    "setup",
+                    setup_id,
+                    "binding settlement requires a preview",
+                )
+            })?;
+            preview["binding_create_claim"] = serde_json::Value::Null;
+            preview["binding_create_rejected"] = serde_json::Value::Bool(proven_noncreation);
+            preview["binding_create_unanswered"] = serde_json::Value::Bool(!proven_noncreation);
+            Ok(())
+        })
+        .map(Some)
     }
 
     pub(crate) fn record_created_resources(
@@ -819,6 +1742,110 @@ impl Db {
         Ok(record)
     }
 
+    /// Finalizes only the exact accepted preview still present when this
+    /// worker job executes. No registry side changes when its identity, root,
+    /// mode, credential generation or account-activation fence is stale.
+    pub(crate) fn finalize_setup_preview<F>(
+        &mut self,
+        setup_id: SetupId,
+        preview_id: SetupId,
+        root_path: PathBuf,
+        mode: ConnectionMode,
+        evidence_generation: u64,
+        admitted: F,
+    ) -> SResult<Option<SetupRecord>>
+    where
+        F: FnOnce() -> bool,
+    {
+        if !admitted() {
+            return Ok(None);
+        }
+        let record = self
+            .get_setup(setup_id)?
+            .ok_or(StateError::UnknownSetup(setup_id))?;
+        if !Self::matches_accepted_preview(
+            &record,
+            preview_id,
+            &root_path,
+            mode,
+            evidence_generation,
+            None,
+        ) {
+            return Ok(None);
+        }
+        self.finalize_setup(setup_id).map(Some)
+    }
+
+    /// Finalizes with the exact immutable credential reference measured by the
+    /// post-consent probe, independently of the current preview's own contents.
+    pub(crate) fn finalize_setup_preview_probed<F>(
+        &mut self,
+        setup_id: SetupId,
+        preview_id: SetupId,
+        root_path: PathBuf,
+        mode: ConnectionMode,
+        evidence_generation: u64,
+        probed_credential: CredentialRef,
+        admitted: F,
+    ) -> SResult<Option<SetupRecord>>
+    where
+        F: FnOnce() -> bool,
+    {
+        if !admitted() {
+            return Ok(None);
+        }
+        let record = self
+            .get_setup(setup_id)?
+            .ok_or(StateError::UnknownSetup(setup_id))?;
+        if !Self::matches_accepted_preview(
+            &record,
+            preview_id,
+            &root_path,
+            mode,
+            evidence_generation,
+            Some(&probed_credential),
+        ) {
+            return Ok(None);
+        }
+        self.finalize_setup(setup_id).map(Some)
+    }
+
+    fn matches_accepted_preview(
+        record: &SetupRecord,
+        preview_id: SetupId,
+        root_path: &Path,
+        mode: ConnectionMode,
+        evidence_generation: u64,
+        probed_credential: Option<&CredentialRef>,
+    ) -> bool {
+        let Some(preview) = record.preview_json.as_ref() else {
+            return false;
+        };
+        if probed_credential
+            .is_some_and(|expected| record.credential_ref.as_ref() != Some(expected))
+        {
+            return false;
+        }
+        let credential_matches = match preview
+            .get("credential_ref")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(expected) => {
+                record.credential_ref.as_ref().map(|value| value.0.as_str()) == Some(expected)
+            }
+            // Pre-versioned read-only reviews carried no credential input.
+            None => true,
+        };
+        record.root_path.as_deref() == Some(root_path)
+            && record.mode == Some(mode)
+            && record.evidence_generation == evidence_generation
+            && credential_matches
+            && preview
+                .get("preview_id")
+                .and_then(serde_json::Value::as_str)
+                == Some(preview_id.to_string().as_str())
+    }
+
     /// Idempotently commits a setup to the connection registry in both
     /// databases. The account-side row and the control-side row are separate
     /// transactions, reconciled by `reconcile_setup_commits`.
@@ -827,15 +1854,26 @@ impl Db {
             .get_setup(setup_id)?
             .ok_or(StateError::UnknownSetup(setup_id))?;
         if record.status == SetupStatus::Failed {
-            return Err(StateError::invalid_state("setup", setup_id, "setup failed and must be resumed first"));
+            return Err(StateError::invalid_state(
+                "setup",
+                setup_id,
+                "setup failed and must be resumed first",
+            ));
         }
         if record.phase < SetupPhase::PreviewReady {
-            return Err(StateError::IllegalSetupTransition { from: record.phase, to: SetupPhase::Registering });
+            return Err(StateError::IllegalSetupTransition {
+                from: record.phase,
+                to: SetupPhase::Registering,
+            });
         }
         let root_path = record
             .root_path
             .as_ref()
-            .map(|p| p.to_str().map(str::to_owned).ok_or_else(|| StateError::NonUtf8Path(p.clone())))
+            .map(|p| {
+                p.to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| StateError::NonUtf8Path(p.clone()))
+            })
             .transpose()?
             .unwrap_or_default();
         let mode = record.mode.unwrap_or(ConnectionMode::ReadOnly);
@@ -948,6 +1986,73 @@ impl Db {
         Ok(record)
     }
 
+    /// Reconciles a connected replay only while the accepted preview and
+    /// account-activation fence are still current at the actual worker job.
+    pub(crate) fn reconcile_setup_commits_preview<F>(
+        &mut self,
+        setup_id: SetupId,
+        preview_id: SetupId,
+        root_path: PathBuf,
+        mode: ConnectionMode,
+        evidence_generation: u64,
+        admitted: F,
+    ) -> SResult<Option<SetupRecord>>
+    where
+        F: FnOnce() -> bool,
+    {
+        if !admitted() {
+            return Ok(None);
+        }
+        let record = self
+            .get_setup(setup_id)?
+            .ok_or(StateError::UnknownSetup(setup_id))?;
+        if !Self::matches_accepted_preview(
+            &record,
+            preview_id,
+            &root_path,
+            mode,
+            evidence_generation,
+            None,
+        ) {
+            return Ok(None);
+        }
+        self.reconcile_setup_commits(setup_id).map(Some)
+    }
+
+    /// Reconciles a connected writable replay only while the exact credential
+    /// reference used for its post-consent probe is still installed.
+    pub(crate) fn reconcile_setup_commits_preview_probed<F>(
+        &mut self,
+        setup_id: SetupId,
+        preview_id: SetupId,
+        root_path: PathBuf,
+        mode: ConnectionMode,
+        evidence_generation: u64,
+        probed_credential: CredentialRef,
+        admitted: F,
+    ) -> SResult<Option<SetupRecord>>
+    where
+        F: FnOnce() -> bool,
+    {
+        if !admitted() {
+            return Ok(None);
+        }
+        let record = self
+            .get_setup(setup_id)?
+            .ok_or(StateError::UnknownSetup(setup_id))?;
+        if !Self::matches_accepted_preview(
+            &record,
+            preview_id,
+            &root_path,
+            mode,
+            evidence_generation,
+            Some(&probed_credential),
+        ) {
+            return Ok(None);
+        }
+        self.reconcile_setup_commits(setup_id).map(Some)
+    }
+
     /// Completes whichever commit side of a setup journal entry is missing.
     /// The mirror is rewritten idempotently, so a lost control-side row is
     /// repaired even when the account side believed it had been written.
@@ -955,7 +2060,9 @@ impl Db {
         let record = self
             .get_setup(setup_id)?
             .ok_or(StateError::UnknownSetup(setup_id))?;
-        if record.phase == SetupPhase::Connected && (!record.account_committed || !record.control_committed) {
+        if record.phase == SetupPhase::Connected
+            && (!record.account_committed || !record.control_committed)
+        {
             return self.finalize_setup(setup_id);
         }
         let mirror = Self::setup_mirror_of(&record)?;
@@ -965,7 +2072,8 @@ impl Db {
             "UPDATE setup_intents SET control_committed = 1 WHERE setup_id = ?1",
             params![setup_id.as_bytes().as_slice()],
         )?;
-        self.get_setup(setup_id)?.ok_or(StateError::UnknownSetup(setup_id))
+        self.get_setup(setup_id)?
+            .ok_or(StateError::UnknownSetup(setup_id))
     }
 
     /// Reconciles the connection registry: connected setups become registry
@@ -1020,7 +2128,9 @@ impl Db {
             let conn = self.account_conn(account.account_key)?;
             out.extend(query_many(
                 conn,
-                &format!("SELECT {ACCOUNT_CONNECTION_COLUMNS} FROM connections ORDER BY created_at_ms"),
+                &format!(
+                    "SELECT {ACCOUNT_CONNECTION_COLUMNS} FROM connections ORDER BY created_at_ms"
+                ),
                 [],
                 s::read_account_connection,
             )?);
@@ -1045,13 +2155,18 @@ impl Db {
         let conn = self.account_conn(account)?;
         query_optional(
             conn,
-            &format!("SELECT {ACCOUNT_CONNECTION_COLUMNS} FROM connections WHERE connection_id = ?1"),
+            &format!(
+                "SELECT {ACCOUNT_CONNECTION_COLUMNS} FROM connections WHERE connection_id = ?1"
+            ),
             params![connection_id.as_bytes().as_slice()],
             s::read_account_connection,
         )
     }
 
-    pub(crate) fn list_connections(&mut self, account: AccountKey) -> SResult<Vec<ConnectionRecord>> {
+    pub(crate) fn list_connections(
+        &mut self,
+        account: AccountKey,
+    ) -> SResult<Vec<ConnectionRecord>> {
         let conn = self.account_conn(account)?;
         query_many(
             conn,
@@ -1067,11 +2182,17 @@ impl Db {
         connection_id: ConnectionId,
         root_path: &Path,
     ) -> SResult<()> {
-        let text = root_path.to_str().ok_or_else(|| StateError::NonUtf8Path(root_path.to_owned()))?;
+        let text = root_path
+            .to_str()
+            .ok_or_else(|| StateError::NonUtf8Path(root_path.to_owned()))?;
         let conn = self.account_conn(account)?;
         let changed = conn.execute(
             "UPDATE connections SET root_path = ?2, updated_at_ms = ?3 WHERE connection_id = ?1",
-            params![connection_id.as_bytes().as_slice(), text, schema::checked_i64(schema::now_ms())?],
+            params![
+                connection_id.as_bytes().as_slice(),
+                text,
+                schema::checked_i64(schema::now_ms())?
+            ],
         )?;
         if changed == 0 {
             return Err(StateError::UnknownConnection(connection_id));
@@ -1177,6 +2298,73 @@ impl Db {
         .ok_or(StateError::UnknownConnection(connection_id))
     }
 
+    pub(crate) fn status_evidence(
+        &mut self,
+        account: AccountKey,
+        connection_id: ConnectionId,
+    ) -> SResult<ConnectionStatusEvidence> {
+        let conn = self.account_conn(account)?;
+        query_optional(
+            conn,
+            "SELECT c.observed_commit, c.published_commit, c.applied_commit,
+                    e.connection_id, e.cursor, e.pending_head_refresh, e.volume_id, e.journal_id,
+                    e.usn_cursor, e.scan_epoch, e.scan_complete, e.scan_invalidated,
+                    e.head_refresh_generation
+             FROM connections AS c
+             LEFT JOIN event_cursors AS e ON e.connection_id = c.connection_id
+             WHERE c.connection_id = ?1",
+            params![connection_id.as_bytes().as_slice()],
+            s::read_status_evidence,
+        )?
+        .ok_or(StateError::UnknownConnection(connection_id))
+    }
+
+    /// Returns pending actions that are not deferred behind an unresolved
+    /// requeued directory creation. Those descendants intentionally remain
+    /// pending while the parent and their previous base records are retained;
+    /// every other pending action continues to fence `Applied`.
+    fn non_deferred_pending_actions(
+        &mut self,
+        account: AccountKey,
+        connection_id: ConnectionId,
+    ) -> SResult<Vec<LocalAction>> {
+        let requeued =
+            self.list_local_actions(account, connection_id, Some(LocalActionState::Requeued))?;
+        let mut deferred_paths = Vec::new();
+        for action in requeued {
+            if action.kind != LocalActionKind::CreatePlaceholder {
+                continue;
+            }
+            let operation = OperationId::from_uuid(*action.action_id.as_uuid()).map_err(|_| {
+                StateError::invalid_state(
+                    "local_action",
+                    action.action_id,
+                    "invalid replacement operation",
+                )
+            })?;
+            if self
+                .outbox_entry(account, connection_id, operation)?
+                .is_none_or(|entry| entry.state != OutboxState::Complete)
+            {
+                if let Some(path) = action.target_path.as_ref().or(action.source_path.as_ref()) {
+                    deferred_paths.push(path.clone());
+                }
+            }
+        }
+        Ok(self
+            .pending_local_actions(account, connection_id)?
+            .into_iter()
+            .filter(|action| {
+                let Some(path) = action.target_path.as_ref().or(action.source_path.as_ref()) else {
+                    return true;
+                };
+                !deferred_paths
+                    .iter()
+                    .any(|parent| path != parent && path.starts_with(parent))
+            })
+            .collect())
+    }
+
     /// Advances one publication baseline. `Applied` is refused while any local
     /// action is still pending: applied never runs ahead of durable local
     /// outcomes.
@@ -1188,7 +2376,7 @@ impl Db {
         commit: Option<CommitId>,
     ) -> SResult<PublicationBaseline> {
         if matches!(kind, BaselineKind::Applied) && commit.is_some() {
-            let pending = self.pending_local_actions(account, connection_id)?;
+            let pending = self.non_deferred_pending_actions(account, connection_id)?;
             if !pending.is_empty() {
                 return Err(StateError::invalid_state(
                     "connection",
@@ -1202,7 +2390,9 @@ impl Db {
             BaselineKind::Published => "published_commit",
             BaselineKind::Applied => "applied_commit",
         };
-        let sql = format!("UPDATE connections SET {column} = ?2, updated_at_ms = ?3 WHERE connection_id = ?1");
+        let sql = format!(
+            "UPDATE connections SET {column} = ?2, updated_at_ms = ?3 WHERE connection_id = ?1"
+        );
         let conn = self.account_conn(account)?;
         let changed = conn.execute(
             &sql,
@@ -1223,9 +2413,17 @@ impl Db {
     // ---------------------------------------------------------------
 
     /// Records a new durable intent. Entries always start as `Observed`.
-    pub(crate) fn record_outbox(&mut self, account: AccountKey, entry: &OutboxEntry) -> SResult<OutboxEntry> {
+    pub(crate) fn record_outbox(
+        &mut self,
+        account: AccountKey,
+        entry: &OutboxEntry,
+    ) -> SResult<OutboxEntry> {
         if entry.state != OutboxState::Observed {
-            return Err(StateError::invalid_state("outbox", entry.operation_id, "new entries start as Observed"));
+            return Err(StateError::invalid_state(
+                "outbox",
+                entry.operation_id,
+                "new entries start as Observed",
+            ));
         }
         let now = schema::checked_i64(schema::now_ms())?;
         let conn = self.account_conn(account)?;
@@ -1257,27 +2455,37 @@ impl Db {
         mut entry: OutboxEntry,
         usn: Option<u64>,
     ) -> SResult<OutboxEntry> {
-        let id = entry.item_id.ok_or_else(|| StateError::invalid_state(
-            "outbox", entry.operation_id, "local work requires an item",
-        ))?;
-        if item.is_some_and(|item| item.connection_id != entry.connection_id || item.item_id != id) {
-            return Err(StateError::invalid_state("outbox", entry.operation_id, "local item binding differs"));
+        let id = entry.item_id.ok_or_else(|| {
+            StateError::invalid_state("outbox", entry.operation_id, "local work requires an item")
+        })?;
+        if item.is_some_and(|item| item.connection_id != entry.connection_id || item.item_id != id)
+        {
+            return Err(StateError::invalid_state(
+                "outbox",
+                entry.operation_id,
+                "local item binding differs",
+            ));
         }
-        self.account_conn(account)?.execute_batch("SAVEPOINT observed_work")?;
+        self.account_conn(account)?
+            .execute_batch("SAVEPOINT observed_work")?;
         let result = (|| {
             if let Some(item) = item {
                 self.upsert_item(account, item)?;
             }
-            entry.observed_generation = self.bump_observation(account, entry.connection_id, id, usn)?.generation;
+            entry.observed_generation = self
+                .bump_observation(account, entry.connection_id, id, usn)?
+                .generation;
             self.record_outbox(account, &entry)
         })();
         match result {
             Ok(entry) => {
-                self.account_conn(account)?.execute_batch("RELEASE observed_work")?;
+                self.account_conn(account)?
+                    .execute_batch("RELEASE observed_work")?;
                 Ok(entry)
             }
             Err(error) => {
-                self.account_conn(account)?.execute_batch("ROLLBACK TO observed_work; RELEASE observed_work")?;
+                self.account_conn(account)?
+                    .execute_batch("ROLLBACK TO observed_work; RELEASE observed_work")?;
                 Err(error)
             }
         }
@@ -1294,8 +2502,12 @@ impl Db {
         Ok(self.account_conn(account)?.execute(
             "UPDATE local_observations SET observed_usn = ?4
              WHERE connection_id = ?1 AND item_id = ?2 AND generation = ?3",
-            params![connection.as_bytes().as_slice(), item.as_bytes().as_slice(),
-                schema::checked_i64(generation)?, schema::checked_i64(usn)?],
+            params![
+                connection.as_bytes().as_slice(),
+                item.as_bytes().as_slice(),
+                schema::checked_i64(generation)?,
+                schema::checked_i64(usn)?
+            ],
         )? == 1)
     }
 
@@ -1308,8 +2520,13 @@ impl Db {
         let conn = self.account_conn(account)?;
         query_optional(
             conn,
-            &format!("SELECT {OUTBOX_COLUMNS} FROM outbox WHERE connection_id = ?1 AND operation_id = ?2"),
-            params![connection_id.as_bytes().as_slice(), operation_id.as_bytes().as_slice()],
+            &format!(
+                "SELECT {OUTBOX_COLUMNS} FROM outbox WHERE connection_id = ?1 AND operation_id = ?2"
+            ),
+            params![
+                connection_id.as_bytes().as_slice(),
+                operation_id.as_bytes().as_slice()
+            ],
             s::read_outbox,
         )
     }
@@ -1325,14 +2542,22 @@ impl Db {
         match state {
             None => query_many(
                 conn,
-                &format!("SELECT {OUTBOX_COLUMNS} FROM outbox WHERE connection_id = ?1 ORDER BY created_at_ms LIMIT ?2"),
+                &format!(
+                    "SELECT {OUTBOX_COLUMNS} FROM outbox WHERE connection_id = ?1 ORDER BY created_at_ms LIMIT ?2"
+                ),
                 params![connection_id.as_bytes().as_slice(), i64::from(limit)],
                 s::read_outbox,
             ),
             Some(state) => query_many(
                 conn,
-                &format!("SELECT {OUTBOX_COLUMNS} FROM outbox WHERE connection_id = ?1 AND state = ?2 ORDER BY created_at_ms LIMIT ?3"),
-                params![connection_id.as_bytes().as_slice(), s::outbox_state_text(state), i64::from(limit)],
+                &format!(
+                    "SELECT {OUTBOX_COLUMNS} FROM outbox WHERE connection_id = ?1 AND state = ?2 ORDER BY created_at_ms LIMIT ?3"
+                ),
+                params![
+                    connection_id.as_bytes().as_slice(),
+                    s::outbox_state_text(state),
+                    i64::from(limit)
+                ],
                 s::read_outbox,
             ),
         }
@@ -1384,7 +2609,9 @@ impl Db {
         limit: u32,
     ) -> SResult<Vec<OutboxWorkRow>> {
         let probe = checked_page_limit(limit)?;
-        let after_ms = after.map(|cursor| schema::checked_i64(cursor.created_at_ms)).transpose()?;
+        let after_ms = after
+            .map(|cursor| schema::checked_i64(cursor.created_at_ms))
+            .transpose()?;
         let after_id = after.map(|cursor| cursor.work_id.as_bytes().to_vec());
         let conn = self.account_conn(account)?;
         query_many(
@@ -1423,7 +2650,9 @@ impl Db {
         limit: u32,
     ) -> SResult<Vec<ActionWorkRow>> {
         let probe = checked_page_limit(limit)?;
-        let after_ms = after.map(|cursor| schema::checked_i64(cursor.created_at_ms)).transpose()?;
+        let after_ms = after
+            .map(|cursor| schema::checked_i64(cursor.created_at_ms))
+            .transpose()?;
         let after_id = after.map(|cursor| cursor.work_id.as_bytes().to_vec());
         let conn = self.account_conn(account)?;
         query_many(
@@ -1462,7 +2691,9 @@ impl Db {
         limit: u32,
     ) -> SResult<Vec<TransferWorkRow>> {
         let probe = checked_page_limit(limit)?;
-        let after_ms = after.map(|cursor| schema::checked_i64(cursor.created_at_ms)).transpose()?;
+        let after_ms = after
+            .map(|cursor| schema::checked_i64(cursor.created_at_ms))
+            .transpose()?;
         let after_id = after.map(|cursor| cursor.work_id.as_bytes().to_vec());
         let conn = self.account_conn(account)?;
         query_many(
@@ -1576,7 +2807,9 @@ impl Db {
             "SELECT
                (SELECT COUNT(DISTINCT o.item_id) FROM outbox o
                   JOIN items i ON i.connection_id = o.connection_id AND i.item_id = o.item_id
-                  WHERE o.connection_id = ?1 AND o.state <> 'complete' AND i.kind = 'file'),
+                  WHERE o.connection_id = ?1 AND o.state <> 'complete' AND i.kind = 'file')
+               + (SELECT COUNT(*) FROM path_agreements p
+                  WHERE p.connection_id = ?1 AND p.pending_operation_id IS NOT NULL),
                (SELECT COUNT(*) FROM local_observations l
                   JOIN items i ON i.connection_id = l.connection_id AND i.item_id = l.item_id
                   WHERE l.connection_id = ?1 AND l.dirty = 1 AND i.kind = 'file'),
@@ -1586,9 +2819,15 @@ impl Db {
             params![connection_id.as_bytes().as_slice()],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
         )?;
-        let convert = |value| u32::try_from(value).map_err(|_| {
-            StateError::invalid_state("connection", connection_id, "health count exceeds the protocol counter")
-        });
+        let convert = |value| {
+            u32::try_from(value).map_err(|_| {
+                StateError::invalid_state(
+                    "connection",
+                    connection_id,
+                    "health count exceeds the protocol counter",
+                )
+            })
+        };
         Ok(ConnectionWorkCounts {
             pending_files: convert(counts.0)?,
             dirty_files: convert(counts.1)?,
@@ -1616,6 +2855,10 @@ impl Db {
                     )
                     OR EXISTS (
                         SELECT 1 FROM local_actions a WHERE a.connection_id = e.connection_id AND a.state = 'pending'
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM path_agreements p WHERE p.connection_id = e.connection_id
+                        AND p.pending_operation_id IS NOT NULL
                     )
              FROM event_cursors e JOIN connections c ON c.connection_id = e.connection_id
              WHERE e.connection_id = ?1",
@@ -1647,15 +2890,99 @@ impl Db {
             params![connection_id.as_bytes().as_slice()],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
         )?;
-        let convert = |value| u32::try_from(value).map_err(|_| {
-            StateError::invalid_state("connection", connection_id, "pin count exceeds the protocol counter")
-        });
+        let convert = |value| {
+            u32::try_from(value).map_err(|_| {
+                StateError::invalid_state(
+                    "connection",
+                    connection_id,
+                    "pin count exceeds the protocol counter",
+                )
+            })
+        };
         Ok(ConnectionStorageCounts {
-            pending_upload_bytes: u64::try_from(counts.0)
-                .map_err(|_| StateError::invalid_state("connection", connection_id, "negative pending upload bytes"))?,
+            pending_upload_bytes: u64::try_from(counts.0).map_err(|_| {
+                StateError::invalid_state(
+                    "connection",
+                    connection_id,
+                    "negative pending upload bytes",
+                )
+            })?,
             pinned_files: convert(counts.1)?,
             pin_requests: convert(counts.2)?,
         })
+    }
+
+    /// Reads work and storage aggregates from one SQLite statement snapshot.
+    /// Separate autocommit SELECTs can otherwise combine pre-upload file work
+    /// with post-snapshot upload bytes when the primary worker commits between
+    /// them. The six scalar subqueries share this statement's one read view.
+    pub(crate) fn aggregate_counts(
+        &mut self,
+        account: AccountKey,
+        connection_id: ConnectionId,
+    ) -> SResult<(ConnectionWorkCounts, ConnectionStorageCounts)> {
+        let conn = self.account_conn(account)?;
+        let counts = conn.query_row(
+            "SELECT
+               (SELECT COUNT(DISTINCT o.item_id) FROM outbox o
+                  JOIN items i ON i.connection_id = o.connection_id AND i.item_id = o.item_id
+                  WHERE o.connection_id = ?1 AND o.state <> 'complete' AND i.kind = 'file')
+               + (SELECT COUNT(*) FROM path_agreements p
+                  WHERE p.connection_id = ?1 AND p.pending_operation_id IS NOT NULL),
+               (SELECT COUNT(*) FROM local_observations l
+                  JOIN items i ON i.connection_id = l.connection_id AND i.item_id = l.item_id
+                  WHERE l.connection_id = ?1 AND l.dirty = 1 AND i.kind = 'file'),
+               (SELECT COUNT(*) FROM conflicts c
+                  JOIN items i ON i.connection_id = c.connection_id AND i.item_id = c.item_id
+                  WHERE c.connection_id = ?1 AND c.resolution_state = 'unresolved' AND i.kind = 'file'),
+               (SELECT COALESCE(SUM(s.size), 0) FROM outbox o
+                  JOIN snapshots s ON s.connection_id = o.connection_id AND s.snapshot_id = o.snapshot_id
+                  WHERE o.connection_id = ?1 AND o.state NOT IN ('published', 'local_apply_pending', 'complete')),
+               (SELECT COUNT(*) FROM local_observations l
+                  JOIN items i ON i.connection_id = l.connection_id AND i.item_id = l.item_id
+                  WHERE l.connection_id = ?1 AND l.pin_requested = 1 AND l.pin_complete = 1 AND i.kind = 'file'),
+               (SELECT COUNT(*) FROM local_observations l
+                  JOIN items i ON i.connection_id = l.connection_id AND i.item_id = l.item_id
+                  WHERE l.connection_id = ?1 AND l.pin_requested = 1 AND i.kind = 'file')",
+            params![connection_id.as_bytes().as_slice()],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            },
+        )?;
+        let convert = |value| {
+            u32::try_from(value).map_err(|_| {
+                StateError::invalid_state(
+                    "connection",
+                    connection_id,
+                    "health count exceeds the protocol counter",
+                )
+            })
+        };
+        Ok((
+            ConnectionWorkCounts {
+                pending_files: convert(counts.0)?,
+                dirty_files: convert(counts.1)?,
+                conflict_files: convert(counts.2)?,
+            },
+            ConnectionStorageCounts {
+                pending_upload_bytes: u64::try_from(counts.3).map_err(|_| {
+                    StateError::invalid_state(
+                        "connection",
+                        connection_id,
+                        "negative pending upload bytes",
+                    )
+                })?,
+                pinned_files: convert(counts.4)?,
+                pin_requests: convert(counts.5)?,
+            },
+        ))
     }
 
     /// Applies one durable outbox state transition with its evidence. Snapshot
@@ -1673,26 +3000,41 @@ impl Db {
             .ok_or_else(|| StateError::not_found("outbox", operation_id))?;
         let target = transition.target();
         if !entry.state.can_transition_to(target) {
-            return Err(StateError::IllegalOutboxTransition { from: entry.state, to: target });
+            return Err(StateError::IllegalOutboxTransition {
+                from: entry.state,
+                to: target,
+            });
         }
-        let (mut snapshot_id, mut object_ref, mut candidate_commit, mut candidate_head, mut etag, mut retry, mut next_attempt) =
-            (
-                entry.snapshot_id,
-                entry.object_ref.clone(),
-                entry.candidate_commit,
-                entry.candidate_head_json.clone(),
-                entry.expected_etag.clone(),
-                RetryClass::None,
-                entry.next_attempt_at_ms,
-            );
+        let (
+            mut snapshot_id,
+            mut object_ref,
+            mut candidate_commit,
+            mut candidate_head,
+            mut etag,
+            mut retry,
+            mut next_attempt,
+        ) = (
+            entry.snapshot_id,
+            entry.object_ref.clone(),
+            entry.candidate_commit,
+            entry.candidate_head_json.clone(),
+            entry.expected_etag.clone(),
+            RetryClass::None,
+            entry.next_attempt_at_ms,
+        );
         match &transition {
-            OutboxTransition::SnapshotReady { snapshot_id: id } | OutboxTransition::Rebased { snapshot_id: id }
+            OutboxTransition::SnapshotReady { snapshot_id: id }
+            | OutboxTransition::Rebased { snapshot_id: id }
             | OutboxTransition::Recaptured { snapshot_id: id } => {
                 let snapshot = self
                     .snapshot(account, connection_id, *id)?
                     .ok_or_else(|| StateError::not_found("snapshot", *id))?;
                 if snapshot.status != SnapshotStatus::Ready {
-                    return Err(StateError::invalid_state("snapshot", *id, "snapshot is not Ready"));
+                    return Err(StateError::invalid_state(
+                        "snapshot",
+                        *id,
+                        "snapshot is not Ready",
+                    ));
                 }
                 // A new snapshot invalidates earlier payload/commit evidence:
                 // the operation restarts from a coherent capture.
@@ -1716,7 +3058,10 @@ impl Db {
                 candidate_head = Some(head.clone());
                 etag = Some(tag.clone());
             }
-            OutboxTransition::PublishUnknown { retry_class, next_attempt_at_ms } => {
+            OutboxTransition::PublishUnknown {
+                retry_class,
+                next_attempt_at_ms,
+            } => {
                 retry = *retry_class;
                 next_attempt = *next_attempt_at_ms;
             }
@@ -1746,7 +3091,12 @@ impl Db {
                 now,
             ],
         )?;
-        clear_work_error_conn(&tx, connection_id, WorkErrorKind::Outbox, *operation_id.as_uuid())?;
+        clear_work_error_conn(
+            &tx,
+            connection_id,
+            WorkErrorKind::Outbox,
+            *operation_id.as_uuid(),
+        )?;
         tx.commit()?;
         self.outbox_entry(account, connection_id, operation_id)?
             .ok_or_else(|| StateError::not_found("outbox", operation_id))
@@ -1795,7 +3145,10 @@ impl Db {
                 entry.state,
                 OutboxState::Observed | OutboxState::Published | OutboxState::LocalApplyPending
             ) && entry.item_id.is_some_and(|item_id| {
-                entry.intent_json.get("intent").and_then(serde_json::Value::as_str)
+                entry
+                    .intent_json
+                    .get("intent")
+                    .and_then(serde_json::Value::as_str)
                     == Some("delete")
                     && entry
                         .intent_json
@@ -1830,7 +3183,12 @@ impl Db {
                 "UPDATE outbox SET state = 'complete', updated_at_ms = ?3 WHERE connection_id = ?1 AND operation_id = ?2",
                 params![connection_id.as_bytes().as_slice(), operation_id.as_bytes().as_slice(), now],
             )?;
-            clear_work_error_conn(&tx, connection_id, WorkErrorKind::Outbox, *operation_id.as_uuid())?;
+            clear_work_error_conn(
+                &tx,
+                connection_id,
+                WorkErrorKind::Outbox,
+                *operation_id.as_uuid(),
+            )?;
             let completion = match entry.item_id {
                 Some(item_id) => {
                     // Guarded inside the transaction: the row is read and
@@ -1841,12 +3199,16 @@ impl Db {
                     let current_generation: Result<i64, rusqlite::Error> = tx.query_row(
                         "SELECT generation FROM local_observations
                          WHERE connection_id = ?1 AND item_id = ?2",
-                        params![connection_id.as_bytes().as_slice(), item_id.as_bytes().as_slice()],
+                        params![
+                            connection_id.as_bytes().as_slice(),
+                            item_id.as_bytes().as_slice()
+                        ],
                         |row| row.get(0),
                     );
                     match current_generation {
-                        Ok(current_generation) if current_generation >= 0
-                            && current_generation as u64 == entry.observed_generation =>
+                        Ok(current_generation)
+                            if current_generation >= 0
+                                && current_generation as u64 == entry.observed_generation =>
                         {
                             tx.execute(
                                 "UPDATE local_observations SET dirty = 0
@@ -1857,12 +3219,19 @@ impl Db {
                                     current_generation,
                                 ],
                             )?;
-                            CompletionOutcome::Completed { generation: entry.observed_generation }
+                            CompletionOutcome::Completed {
+                                generation: entry.observed_generation,
+                            }
                         }
                         Ok(current_generation) => {
-                            let current_generation = u64::try_from(current_generation).map_err(|_| {
-                                StateError::invalid_state("local_observations", item_id, "negative generation")
-                            })?;
+                            let current_generation =
+                                u64::try_from(current_generation).map_err(|_| {
+                                    StateError::invalid_state(
+                                        "local_observations",
+                                        item_id,
+                                        "negative generation",
+                                    )
+                                })?;
                             // Preserved outcome: the entry is complete, the
                             // newer local generation stays dirty for its own
                             // operation.
@@ -1872,13 +3241,15 @@ impl Db {
                             }
                         }
                         // No observation row: nothing local stays dirty.
-                        Err(rusqlite::Error::QueryReturnedNoRows) => {
-                            CompletionOutcome::Completed { generation: entry.observed_generation }
-                        }
+                        Err(rusqlite::Error::QueryReturnedNoRows) => CompletionOutcome::Completed {
+                            generation: entry.observed_generation,
+                        },
                         Err(error) => return Err(error.into()),
                     }
                 }
-                None => CompletionOutcome::Completed { generation: entry.observed_generation },
+                None => CompletionOutcome::Completed {
+                    generation: entry.observed_generation,
+                },
             };
             // The bound capture (by snapshot id or operation binding) retires
             // to `Consumed` only when no *other* unfinished work still
@@ -1918,7 +3289,9 @@ impl Db {
         snapshot_id: SnapshotId,
         path: &Path,
     ) -> SResult<SnapshotRecord> {
-        let text = path.to_str().ok_or_else(|| StateError::NonUtf8Path(path.to_owned()))?;
+        let text = path
+            .to_str()
+            .ok_or_else(|| StateError::NonUtf8Path(path.to_owned()))?;
         let now = schema::checked_i64(schema::now_ms())?;
         let conn = self.account_conn(account)?;
         conn.execute(
@@ -2026,7 +3399,10 @@ impl Db {
                 let snapshot = self
                     .snapshot(account, connection_id, snapshot_id)?
                     .ok_or_else(|| StateError::not_found("snapshot", snapshot_id))?;
-                if matches!(snapshot.status, SnapshotStatus::Consumed | SnapshotStatus::Released) {
+                if matches!(
+                    snapshot.status,
+                    SnapshotStatus::Consumed | SnapshotStatus::Released
+                ) {
                     return Err(StateError::invalid_state(
                         "snapshot",
                         snapshot_id,
@@ -2130,7 +3506,10 @@ impl Db {
                ON o.connection_id = s.connection_id
               AND (o.snapshot_id = s.snapshot_id OR o.operation_id = s.operation_id)
              WHERE s.connection_id = ?1 AND s.snapshot_id = ?2 AND o.state != 'complete'",
-            params![connection_id.as_bytes().as_slice(), snapshot_id.as_bytes().as_slice()],
+            params![
+                connection_id.as_bytes().as_slice(),
+                snapshot_id.as_bytes().as_slice()
+            ],
             |row| row.get(0),
         )?;
         Ok(unfinished > 0)
@@ -2147,7 +3526,12 @@ impl Db {
         connection_id: ConnectionId,
         snapshot_id: SnapshotId,
     ) -> SResult<SnapshotRecord> {
-        self.retire_snapshot(account, connection_id, snapshot_id, SnapshotStatus::Consumed)
+        self.retire_snapshot(
+            account,
+            connection_id,
+            snapshot_id,
+            SnapshotStatus::Consumed,
+        )
     }
 
     /// Records that a retired capture's staged bytes are physically gone.
@@ -2160,7 +3544,12 @@ impl Db {
         connection_id: ConnectionId,
         snapshot_id: SnapshotId,
     ) -> SResult<SnapshotRecord> {
-        self.retire_snapshot(account, connection_id, snapshot_id, SnapshotStatus::Released)
+        self.retire_snapshot(
+            account,
+            connection_id,
+            snapshot_id,
+            SnapshotStatus::Released,
+        )
     }
 
     fn retire_snapshot(
@@ -2220,7 +3609,11 @@ impl Db {
     // Transfers (account database)
     // ---------------------------------------------------------------
 
-    pub(crate) fn record_transfer(&mut self, account: AccountKey, transfer: &TransferRecord) -> SResult<TransferRecord> {
+    pub(crate) fn record_transfer(
+        &mut self,
+        account: AccountKey,
+        transfer: &TransferRecord,
+    ) -> SResult<TransferRecord> {
         let now = schema::checked_i64(schema::now_ms())?;
         let conn = self.account_conn(account)?;
         conn.execute(
@@ -2278,7 +3671,12 @@ impl Db {
         if changed == 0 {
             return Err(StateError::not_found("transfer", transfer_id));
         }
-        clear_work_error_conn(&tx, connection_id, WorkErrorKind::Transfer, *transfer_id.as_uuid())?;
+        clear_work_error_conn(
+            &tx,
+            connection_id,
+            WorkErrorKind::Transfer,
+            *transfer_id.as_uuid(),
+        )?;
         tx.commit()?;
         self.transfer(account, connection_id, transfer_id)?
             .ok_or_else(|| StateError::not_found("transfer", transfer_id))
@@ -2305,7 +3703,11 @@ impl Db {
     // Commits and retained ancestry (account database)
     // ---------------------------------------------------------------
 
-    pub(crate) fn record_commit(&mut self, account: AccountKey, commit: &CommitRecord) -> SResult<CommitRecord> {
+    pub(crate) fn record_commit(
+        &mut self,
+        account: AccountKey,
+        commit: &CommitRecord,
+    ) -> SResult<CommitRecord> {
         let now = schema::checked_i64(schema::now_ms())?;
         let conn = self.account_conn(account)?;
         conn.execute(
@@ -2361,7 +3763,10 @@ impl Db {
             conn,
             "SELECT connection_id, commit_id, parent_id, catalog_root, operation_ids_json, status
              FROM commits WHERE connection_id = ?1 AND commit_id = ?2",
-            params![connection_id.as_bytes().as_slice(), commit_id.as_bytes().as_slice()],
+            params![
+                connection_id.as_bytes().as_slice(),
+                commit_id.as_bytes().as_slice()
+            ],
             s::read_commit,
         )
     }
@@ -2439,7 +3844,8 @@ impl Db {
         if changed == 0 {
             return Err(StateError::UnknownConnection(connection_id));
         }
-        self.scan_state(account, connection_id)?.ok_or(StateError::UnknownConnection(connection_id))
+        self.scan_state(account, connection_id)?
+            .ok_or(StateError::UnknownConnection(connection_id))
     }
 
     pub(crate) fn ack_head_refresh(
@@ -2453,9 +3859,14 @@ impl Db {
         conn.execute(
             "UPDATE event_cursors SET pending_head_refresh = 0, updated_at_ms = ?2
              WHERE connection_id = ?1 AND head_refresh_generation = ?3",
-            params![connection_id.as_bytes().as_slice(), now, schema::checked_i64(generation)?],
+            params![
+                connection_id.as_bytes().as_slice(),
+                now,
+                schema::checked_i64(generation)?
+            ],
         )?;
-        self.scan_state(account, connection_id)?.ok_or(StateError::UnknownConnection(connection_id))
+        self.scan_state(account, connection_id)?
+            .ok_or(StateError::UnknownConnection(connection_id))
     }
 
     pub(crate) fn begin_scan(
@@ -2473,7 +3884,8 @@ impl Db {
              WHERE connection_id = ?1",
             params![connection_id.as_bytes().as_slice(), volume_id, journal_id, now],
         )?;
-        self.scan_state(account, connection_id)?.ok_or(StateError::UnknownConnection(connection_id))
+        self.scan_state(account, connection_id)?
+            .ok_or(StateError::UnknownConnection(connection_id))
     }
 
     pub(crate) fn complete_scan(
@@ -2495,7 +3907,8 @@ impl Db {
         if changed == 0 {
             return Err(StateError::UnknownConnection(connection_id));
         }
-        self.scan_state(account, connection_id)?.ok_or(StateError::UnknownConnection(connection_id))
+        self.scan_state(account, connection_id)?
+            .ok_or(StateError::UnknownConnection(connection_id))
     }
 
     /// Overflow, journal reset/wrap, denied access, or an unavailable volume
@@ -2514,7 +3927,8 @@ impl Db {
         if changed == 0 {
             return Err(StateError::UnknownConnection(connection_id));
         }
-        self.scan_state(account, connection_id)?.ok_or(StateError::UnknownConnection(connection_id))
+        self.scan_state(account, connection_id)?
+            .ok_or(StateError::UnknownConnection(connection_id))
     }
 
     pub(crate) fn scan_state(
@@ -2549,14 +3963,19 @@ impl Db {
         let now = schema::checked_i64(schema::now_ms())?;
         let conn = self.account_conn(account)?;
         insert_event_cursor_row(conn, connection_id, volume_id, journal_id, now)?;
-        self.scan_state(account, connection_id)?.ok_or(StateError::UnknownConnection(connection_id))
+        self.scan_state(account, connection_id)?
+            .ok_or(StateError::UnknownConnection(connection_id))
     }
 
     // ---------------------------------------------------------------
     // Conflicts (account database)
     // ---------------------------------------------------------------
 
-    pub(crate) fn record_conflict(&mut self, account: AccountKey, conflict: &ConflictRecord) -> SResult<ConflictRecord> {
+    pub(crate) fn record_conflict(
+        &mut self,
+        account: AccountKey,
+        conflict: &ConflictRecord,
+    ) -> SResult<ConflictRecord> {
         let now = schema::checked_i64(schema::now_ms())?;
         let conn = self.account_conn(account)?;
         conn.execute(
@@ -2642,7 +4061,11 @@ impl Db {
     // Local actions (account database)
     // ---------------------------------------------------------------
 
-    pub(crate) fn record_local_action(&mut self, account: AccountKey, action: &LocalAction) -> SResult<LocalAction> {
+    pub(crate) fn record_local_action(
+        &mut self,
+        account: AccountKey,
+        action: &LocalAction,
+    ) -> SResult<LocalAction> {
         let now = schema::checked_i64(schema::now_ms())?;
         let conn = self.account_conn(account)?;
         conn.execute(
@@ -2695,7 +4118,12 @@ impl Db {
         if changed == 0 {
             return Err(StateError::not_found("local_action", action_id));
         }
-        clear_work_error_conn(&tx, connection_id, WorkErrorKind::Action, *action_id.as_uuid())?;
+        clear_work_error_conn(
+            &tx,
+            connection_id,
+            WorkErrorKind::Action,
+            *action_id.as_uuid(),
+        )?;
         tx.commit()?;
         self.local_action(account, connection_id, action_id)?
             .ok_or_else(|| StateError::not_found("local_action", action_id))
@@ -2709,8 +4137,15 @@ impl Db {
         completion: LocalActionState,
         observed_usn: Option<u64>,
     ) -> SResult<LocalAction> {
-        if !matches!(completion, LocalActionState::Applied | LocalActionState::Recovered) {
-            return Err(StateError::invalid_state("local_action", action_id, "completion must be applied or recovered"));
+        if !matches!(
+            completion,
+            LocalActionState::Applied | LocalActionState::Recovered
+        ) {
+            return Err(StateError::invalid_state(
+                "local_action",
+                action_id,
+                "completion must be applied or recovered",
+            ));
         }
         let now = schema::checked_i64(schema::now_ms())?;
         let conn = self.account_conn(account)?;
@@ -2721,12 +4156,21 @@ impl Db {
             params![connection_id.as_bytes().as_slice(), action_id.as_bytes().as_slice()],
             s::read_local_action,
         )?.ok_or_else(|| StateError::not_found("local_action", action_id))?;
-        if matches!(action.state, LocalActionState::Applied | LocalActionState::Recovered) {
+        if matches!(
+            action.state,
+            LocalActionState::Applied | LocalActionState::Recovered
+        ) {
             return Ok(action);
         }
-        if action.expected_generation == Some(0) && action.kind != LocalActionKind::DeletePlaceholder {
+        if action.expected_generation == Some(0)
+            && action.kind != LocalActionKind::DeletePlaceholder
+        {
             let item_id = action.item_id.ok_or_else(|| {
-                StateError::invalid_state("local_action", action_id, "materialized action has no item")
+                StateError::invalid_state(
+                    "local_action",
+                    action_id,
+                    "materialized action has no item",
+                )
             })?;
             record_materialized_conn(&tx, connection_id, item_id, observed_usn)?;
         }
@@ -2737,7 +4181,12 @@ impl Db {
                 s::action_state_text(completion), now,
             ],
         )?;
-        clear_work_error_conn(&tx, connection_id, WorkErrorKind::Action, *action_id.as_uuid())?;
+        clear_work_error_conn(
+            &tx,
+            connection_id,
+            WorkErrorKind::Action,
+            *action_id.as_uuid(),
+        )?;
         tx.commit()?;
         action.state = completion;
         Ok(action)
@@ -2752,12 +4201,19 @@ impl Db {
         let conn = self.account_conn(account)?;
         query_optional(
             conn,
-            &format!("SELECT {LOCAL_ACTION_COLUMNS} FROM local_actions WHERE connection_id = ?1 AND action_id = ?2"),
-            params![connection_id.as_bytes().as_slice(), action_id.as_bytes().as_slice()],
+            &format!(
+                "SELECT {LOCAL_ACTION_COLUMNS} FROM local_actions WHERE connection_id = ?1 AND action_id = ?2"
+            ),
+            params![
+                connection_id.as_bytes().as_slice(),
+                action_id.as_bytes().as_slice()
+            ],
             s::read_local_action,
         )
     }
 
+    /// Every journaled local action of one connection, optionally one state,
+    /// in the durable replay order described by [`action_replay_order`].
     pub(crate) fn list_local_actions(
         &mut self,
         account: AccountKey,
@@ -2765,35 +4221,48 @@ impl Db {
         state: Option<LocalActionState>,
     ) -> SResult<Vec<LocalAction>> {
         let conn = self.account_conn(account)?;
-        match state {
+        let mut rows = match state {
             None => query_many(
                 conn,
-                &format!("SELECT {LOCAL_ACTION_COLUMNS} FROM local_actions WHERE connection_id = ?1 ORDER BY created_at_ms"),
+                &format!(
+                    "SELECT {LOCAL_ACTION_COLUMNS}, created_at_ms FROM local_actions WHERE connection_id = ?1 ORDER BY created_at_ms"
+                ),
                 params![connection_id.as_bytes().as_slice()],
-                s::read_local_action,
-            ),
+                read_action_work_row,
+            )?,
             Some(state) => query_many(
                 conn,
-                &format!("SELECT {LOCAL_ACTION_COLUMNS} FROM local_actions WHERE connection_id = ?1 AND state = ?2 ORDER BY created_at_ms"),
-                params![connection_id.as_bytes().as_slice(), s::action_state_text(state)],
-                s::read_local_action,
-            ),
-        }
+                &format!(
+                    "SELECT {LOCAL_ACTION_COLUMNS}, created_at_ms FROM local_actions WHERE connection_id = ?1 AND state = ?2 ORDER BY created_at_ms"
+                ),
+                params![
+                    connection_id.as_bytes().as_slice(),
+                    s::action_state_text(state)
+                ],
+                read_action_work_row,
+            )?,
+        };
+        action_replay_order(&mut rows);
+        Ok(rows.into_iter().map(|(_, action)| action).collect())
     }
 
+    /// Unfinished journaled local actions of one connection in the durable
+    /// replay order described by [`action_replay_order`].
     pub(crate) fn pending_local_actions(
         &mut self,
         account: AccountKey,
         connection_id: ConnectionId,
     ) -> SResult<Vec<LocalAction>> {
         let conn = self.account_conn(account)?;
-        query_many(
+        let mut rows = query_many(
             conn,
-            &format!("SELECT {LOCAL_ACTION_COLUMNS} FROM local_actions WHERE connection_id = ?1
+            &format!("SELECT {LOCAL_ACTION_COLUMNS}, created_at_ms FROM local_actions WHERE connection_id = ?1
              AND state IN ('pending', 'in_progress') ORDER BY created_at_ms"),
             params![connection_id.as_bytes().as_slice()],
-            s::read_local_action,
-        )
+            read_action_work_row,
+        )?;
+        action_replay_order(&mut rows);
+        Ok(rows.into_iter().map(|(_, action)| action).collect())
     }
 
     // ---------------------------------------------------------------
@@ -2834,7 +4303,12 @@ impl Db {
         item_id: ItemId,
         observed_usn: Option<u64>,
     ) -> SResult<bool> {
-        record_materialized_conn(self.account_conn(account)?, connection_id, item_id, observed_usn)
+        record_materialized_conn(
+            self.account_conn(account)?,
+            connection_id,
+            item_id,
+            observed_usn,
+        )
     }
 
     pub(crate) fn set_observation_flags(
@@ -2895,7 +4369,10 @@ impl Db {
         let tx = conn.unchecked_transaction()?;
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM items WHERE connection_id = ?1 AND item_id = ?2)",
-            params![connection_id.as_bytes().as_slice(), item_id.as_bytes().as_slice()],
+            params![
+                connection_id.as_bytes().as_slice(),
+                item_id.as_bytes().as_slice()
+            ],
             |row| row.get(0),
         )?;
         if !exists {
@@ -3007,7 +4484,12 @@ impl Db {
         item_id: ItemId,
         commit_id: CommitId,
     ) -> SResult<Option<CommonBaseRecord>> {
-        select_common_base(self.account_conn(account)?, connection_id, item_id, commit_id)
+        select_common_base(
+            self.account_conn(account)?,
+            connection_id,
+            item_id,
+            commit_id,
+        )
     }
 
     pub(crate) fn list_common_bases(
@@ -3021,7 +4503,10 @@ impl Db {
             conn,
             "SELECT connection_id, item_id, commit_id, item_json FROM common_bases
              WHERE connection_id = ?1 AND commit_id = ?2 ORDER BY item_id",
-            params![connection_id.as_bytes().as_slice(), commit_id.as_bytes().as_slice()],
+            params![
+                connection_id.as_bytes().as_slice(),
+                commit_id.as_bytes().as_slice()
+            ],
             s::read_common_base,
         )
     }
@@ -3030,7 +4515,11 @@ impl Db {
     // Items (account database)
     // ---------------------------------------------------------------
 
-    pub(crate) fn upsert_item(&mut self, account: AccountKey, item: &ItemRecord) -> SResult<ItemRecord> {
+    pub(crate) fn upsert_item(
+        &mut self,
+        account: AccountKey,
+        item: &ItemRecord,
+    ) -> SResult<ItemRecord> {
         let conn = self.account_conn(account)?;
         write_item(conn, item)?;
         select_item(conn, item.connection_id, item.item_id)?
@@ -3044,7 +4533,11 @@ impl Db {
     /// flags report per record whether a row was actually written (`false`
     /// for an identical row). Rows absent from the batch are never removed:
     /// the registry must keep every item durable work refers to.
-    pub(crate) fn upsert_items(&mut self, account: AccountKey, items: &[ItemRecord]) -> SResult<Vec<bool>> {
+    pub(crate) fn upsert_items(
+        &mut self,
+        account: AccountKey,
+        items: &[ItemRecord],
+    ) -> SResult<Vec<bool>> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
@@ -3068,7 +4561,10 @@ impl Db {
         query_optional(
             conn,
             &format!("SELECT {ITEM_COLUMNS} FROM items WHERE connection_id = ?1 AND item_id = ?2"),
-            params![connection_id.as_bytes().as_slice(), item_id.as_bytes().as_slice()],
+            params![
+                connection_id.as_bytes().as_slice(),
+                item_id.as_bytes().as_slice()
+            ],
             s::read_item,
         )
     }
@@ -3101,7 +4597,10 @@ impl Db {
                  )
                  SELECT {ITEM_COLUMNS} FROM ancestry ORDER BY depth DESC"
             ),
-            params![connection_id.as_bytes().as_slice(), item_id.as_bytes().as_slice()],
+            params![
+                connection_id.as_bytes().as_slice(),
+                item_id.as_bytes().as_slice()
+            ],
             s::read_item,
         )
     }
@@ -3139,18 +4638,29 @@ impl Db {
         parent_id: Option<ItemId>,
         include_deleted: bool,
     ) -> SResult<Vec<ItemRecord>> {
-        let deleted_clause = if include_deleted { "" } else { " AND deleted = 0" };
+        let deleted_clause = if include_deleted {
+            ""
+        } else {
+            " AND deleted = 0"
+        };
         let conn = self.account_conn(account)?;
         match parent_id {
             Some(parent) => query_many(
                 conn,
-                &format!("SELECT {ITEM_COLUMNS} FROM items WHERE connection_id = ?1 AND parent_id = ?2{deleted_clause} ORDER BY name_key"),
-                params![connection_id.as_bytes().as_slice(), parent.as_bytes().as_slice()],
+                &format!(
+                    "SELECT {ITEM_COLUMNS} FROM items WHERE connection_id = ?1 AND parent_id = ?2{deleted_clause} ORDER BY name_key"
+                ),
+                params![
+                    connection_id.as_bytes().as_slice(),
+                    parent.as_bytes().as_slice()
+                ],
                 s::read_item,
             ),
             None => query_many(
                 conn,
-                &format!("SELECT {ITEM_COLUMNS} FROM items WHERE connection_id = ?1 AND parent_id IS NULL{deleted_clause} ORDER BY name_key"),
+                &format!(
+                    "SELECT {ITEM_COLUMNS} FROM items WHERE connection_id = ?1 AND parent_id IS NULL{deleted_clause} ORDER BY name_key"
+                ),
                 params![connection_id.as_bytes().as_slice()],
                 s::read_item,
             ),
@@ -3197,13 +4707,336 @@ impl Db {
         connection_id: ConnectionId,
         include_deleted: bool,
     ) -> SResult<Vec<ItemRecord>> {
-        let deleted_clause = if include_deleted { "" } else { " AND deleted = 0" };
+        let deleted_clause = if include_deleted {
+            ""
+        } else {
+            " AND deleted = 0"
+        };
         let conn = self.account_conn(account)?;
         query_many(
             conn,
-            &format!("SELECT {ITEM_COLUMNS} FROM items WHERE connection_id = ?1{deleted_clause} ORDER BY parent_id, name_key, item_id"),
+            &format!(
+                "SELECT {ITEM_COLUMNS} FROM items WHERE connection_id = ?1{deleted_clause} ORDER BY parent_id, name_key, item_id"
+            ),
             params![connection_id.as_bytes().as_slice()],
             s::read_item,
+        )
+    }
+
+    // ---------------------------------------------------------------
+    // Path agreement mirror (account database)
+    // ---------------------------------------------------------------
+
+    /// Inserts the local mirror of one shared path-agreement record. This is
+    /// CAS on absence: a row already present is never overwritten here (the
+    /// stored revision is reported as the actual, revision 0 means absent),
+    /// and an update must go through [`Self::update_path_agreement`]. The
+    /// mirror may be created at any record revision, so a fresh device adopts
+    /// the shared record it observed as-is.
+    pub(crate) fn insert_path_agreement(
+        &mut self,
+        account: AccountKey,
+        row: &PathAgreementRow,
+    ) -> SResult<PathAgreementWorkRow> {
+        let conn = self.account_conn(account)?;
+        let record = validate_agreement_row(conn, row)?;
+        if let Some(stored) = select_path_agreement(conn, row.connection_id, &row.path_hash)? {
+            return Err(StateError::RevisionMismatch {
+                expected: 0,
+                actual: stored.row.revision,
+            });
+        }
+        let now = schema::checked_i64(schema::now_ms())?;
+        conn.execute(
+            "INSERT INTO path_agreements
+               (connection_id, path_hash, path, record_json, revision, remote_etag, staging_json,
+                pending_operation_id, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+            params![
+                row.connection_id.as_bytes().as_slice(),
+                row.path_hash.as_bytes().as_slice(),
+                row.path.as_str(),
+                row.record_json,
+                schema::checked_i64(row.revision)?,
+                row.remote_etag,
+                row.staging_json.as_ref().map(|json| json.to_string()),
+                record
+                    .pending
+                    .as_ref()
+                    .map(|pending| pending.operation_id.as_bytes().as_slice()),
+                now,
+            ],
+        )?;
+        select_path_agreement(conn, row.connection_id, &row.path_hash)?
+            .ok_or_else(|| StateError::not_found("path agreement", &row.path))
+    }
+
+    /// CAS-updates one mirror row to a new record state. `expected_revision`
+    /// is the locally stored revision the update is based on; a stale or
+    /// absent row is rejected with the stored revision (0 means absent). A
+    /// CAS update never repoints a record: the exact path and the full stable
+    /// binding must match the stored record, and the shared record revision
+    /// only moves forward (its content only changes by advancing it). Remote
+    /// validator and staging evidence may move without a record change, and a
+    /// byte-identical replay rewrites nothing.
+    pub(crate) fn update_path_agreement(
+        &mut self,
+        account: AccountKey,
+        row: &PathAgreementRow,
+        expected_revision: u64,
+    ) -> SResult<PathAgreementWorkRow> {
+        self.update_path_agreement_inner(account, row, expected_revision, false)
+    }
+
+    /// Projects only `pending.manual_action` into the local mirror at its
+    /// current shared revision. Every other record field, including the
+    /// pending transition's identity and evidence, must remain identical.
+    pub(crate) fn project_path_agreement_manual_action(
+        &mut self,
+        account: AccountKey,
+        row: &PathAgreementRow,
+        expected_revision: u64,
+    ) -> SResult<PathAgreementWorkRow> {
+        self.update_path_agreement_inner(account, row, expected_revision, true)
+    }
+
+    fn update_path_agreement_inner(
+        &mut self,
+        account: AccountKey,
+        row: &PathAgreementRow,
+        expected_revision: u64,
+        manual_action_projection: bool,
+    ) -> SResult<PathAgreementWorkRow> {
+        let conn = self.account_conn(account)?;
+        let record = validate_agreement_row(conn, row)?;
+        let stored = select_path_agreement(conn, row.connection_id, &row.path_hash)?.ok_or(
+            StateError::RevisionMismatch {
+                expected: expected_revision,
+                actual: 0,
+            },
+        )?;
+        if stored.row.revision != expected_revision {
+            return Err(StateError::RevisionMismatch {
+                expected: expected_revision,
+                actual: stored.row.revision,
+            });
+        }
+        if stored.row.path != row.path {
+            return Err(StateError::invalid_state(
+                "path agreement",
+                &row.path,
+                "the stored record agrees about a different path",
+            ));
+        }
+        let stored_record = hfdrive_core::path_agreement::from_bytes(
+            stored.row.record_json.as_bytes(),
+        )
+        .map_err(|err| {
+            StateError::invalid_state(
+                "path agreement",
+                &row.path,
+                format!("stored record is unreadable: {err}"),
+            )
+        })?;
+        if stored_record.binding != record.binding {
+            return Err(StateError::invalid_state(
+                "path agreement",
+                &row.path,
+                "record binding does not match the stored record's binding",
+            ));
+        }
+        if manual_action_projection {
+            if record.revision != stored.row.revision {
+                return Err(StateError::invalid_state(
+                    "path agreement",
+                    &row.path,
+                    "local manual-action projection must preserve the shared revision",
+                ));
+            }
+            if row.record_json != stored.row.record_json {
+                let mut shared_record = stored_record.clone();
+                match (&mut shared_record.pending, &record.pending) {
+                    (Some(shared), Some(projected)) => {
+                        shared.manual_action = projected.manual_action.clone();
+                    }
+                    _ => {
+                        return Err(StateError::invalid_state(
+                            "path agreement",
+                            &row.path,
+                            "local projection requires the same pending transition",
+                        ));
+                    }
+                }
+                if shared_record != record {
+                    return Err(StateError::invalid_state(
+                        "path agreement",
+                        &row.path,
+                        "local projection may change only pending.manual_action",
+                    ));
+                }
+            }
+        } else if record.revision < stored.row.revision
+            || (record.revision == stored.row.revision && row.record_json != stored.row.record_json)
+        {
+            return Err(StateError::invalid_state(
+                "path agreement",
+                &row.path,
+                "record revision does not advance past the stored revision",
+            ));
+        }
+        if row == &stored.row
+            || (manual_action_projection && row.record_json == stored.row.record_json)
+        {
+            return Ok(stored);
+        }
+        let now = schema::checked_i64(schema::now_ms())?;
+        let changed = if manual_action_projection {
+            conn.execute(
+                "UPDATE path_agreements
+                 SET record_json = ?4, updated_at_ms = ?5
+                 WHERE connection_id = ?1 AND path_hash = ?2 AND revision = ?3",
+                params![
+                    row.connection_id.as_bytes().as_slice(),
+                    row.path_hash.as_bytes().as_slice(),
+                    schema::checked_i64(expected_revision)?,
+                    row.record_json,
+                    now,
+                ],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE path_agreements
+                 SET record_json = ?4, revision = ?5, remote_etag = ?6, staging_json = ?7,
+                     pending_operation_id = ?8, updated_at_ms = ?9
+                 WHERE connection_id = ?1 AND path_hash = ?2 AND revision = ?3",
+                params![
+                    row.connection_id.as_bytes().as_slice(),
+                    row.path_hash.as_bytes().as_slice(),
+                    schema::checked_i64(expected_revision)?,
+                    row.record_json,
+                    schema::checked_i64(row.revision)?,
+                    row.remote_etag,
+                    row.staging_json.as_ref().map(|json| json.to_string()),
+                    record
+                        .pending
+                        .as_ref()
+                        .map(|pending| pending.operation_id.as_bytes().as_slice()),
+                    now,
+                ],
+            )?
+        };
+        if changed != 1 {
+            let actual: Option<i64> = query_optional(
+                conn,
+                "SELECT revision FROM path_agreements WHERE connection_id = ?1 AND path_hash = ?2",
+                params![
+                    row.connection_id.as_bytes().as_slice(),
+                    row.path_hash.as_bytes().as_slice()
+                ],
+                |source| source.get(0).map_err(Into::into),
+            )?;
+            let actual = u64::try_from(actual.unwrap_or(0)).map_err(|_| {
+                StateError::invalid_state(
+                    "path agreement",
+                    &row.path,
+                    "stored revision is negative",
+                )
+            })?;
+            return Err(StateError::RevisionMismatch {
+                expected: expected_revision,
+                actual,
+            });
+        }
+        select_path_agreement(conn, row.connection_id, &row.path_hash)?
+            .ok_or_else(|| StateError::not_found("path agreement", &row.path))
+    }
+
+    /// The mirror row of one exact path, if this device has one. Absence is
+    /// never a deletion: an agreed Hub deletion is a row whose record carries
+    /// the agreed-deleted state, and a never-uploaded path has no row.
+    pub(crate) fn path_agreement(
+        &mut self,
+        account: AccountKey,
+        connection_id: ConnectionId,
+        path: &OrdinaryPath,
+    ) -> SResult<Option<PathAgreementWorkRow>> {
+        let conn = self.account_conn(account)?;
+        select_path_agreement(
+            conn,
+            connection_id,
+            &hfdrive_core::path_agreement::path_hash(path),
+        )
+    }
+
+    /// One connection's mirror rows in the stable `path_hash` keyset order.
+    /// `after` is a pure ordered position (the last hash of the previous
+    /// page), `limit` is 1..=200, and a short page ends the listing.
+    pub(crate) fn list_path_agreements(
+        &mut self,
+        account: AccountKey,
+        connection_id: ConnectionId,
+        after: Option<Sha256Digest>,
+        limit: u32,
+    ) -> SResult<Vec<PathAgreementWorkRow>> {
+        let bound = checked_list_limit(limit)?;
+        let conn = self.account_conn(account)?;
+        query_many(
+            conn,
+            &format!(
+                "SELECT {PATH_AGREEMENT_COLUMNS}, created_at_ms, updated_at_ms FROM path_agreements
+                 WHERE connection_id = ?1 AND (?2 IS NULL OR path_hash > ?2)
+                 ORDER BY path_hash LIMIT ?3"
+            ),
+            params![
+                connection_id.as_bytes().as_slice(),
+                after.map(|digest| digest.as_bytes().to_vec()),
+                bound
+            ],
+            read_path_agreement_work,
+        )
+    }
+
+    /// The mirror rows whose record carries an unfinished pending transition
+    /// (its durable operation identity), in durable oldest-first
+    /// `(created_at_ms, path_hash)` order: the pending-only scheduling view.
+    /// Settled rows are excluded in SQL and never rescanned.
+    pub(crate) fn list_pending_path_agreements(
+        &mut self,
+        account: AccountKey,
+        connection_id: ConnectionId,
+        limit: u32,
+    ) -> SResult<Vec<PathAgreementWorkRow>> {
+        let bound = checked_list_limit(limit)?;
+        let conn = self.account_conn(account)?;
+        query_many(
+            conn,
+            &format!(
+                "SELECT {PATH_AGREEMENT_COLUMNS}, created_at_ms, updated_at_ms FROM path_agreements
+                 WHERE connection_id = ?1 AND pending_operation_id IS NOT NULL
+                 ORDER BY created_at_ms, path_hash LIMIT ?2"
+            ),
+            params![connection_id.as_bytes().as_slice(), bound],
+            read_path_agreement_work,
+        )
+    }
+
+    /// The bounded user-action view. SQLite excludes settled and automatic
+    /// transitions before applying the durable order and display bound; the
+    /// `path_agreements_pending_manual` partial index makes that exclusion an
+    /// index search, so an automatic backlog of any size costs nothing.
+    pub(crate) fn list_pending_manual_path_agreements(
+        &mut self,
+        account: AccountKey,
+        connection_id: ConnectionId,
+        limit: u32,
+    ) -> SResult<Vec<PathAgreementWorkRow>> {
+        let bound = checked_list_limit(limit)?;
+        let conn = self.account_conn(account)?;
+        query_many(
+            conn,
+            &pending_manual_path_agreements_sql(),
+            params![connection_id.as_bytes().as_slice(), bound],
+            read_path_agreement_work,
         )
     }
 
@@ -3213,9 +5046,17 @@ impl Db {
 
     /// Reserves one exact key the probe run may create. Reservations are
     /// written before any external create effect.
-    pub(crate) fn reserve_probe_key(&mut self, account: AccountKey, record: &ProbeKeyRecord) -> SResult<ProbeKeyRecord> {
+    pub(crate) fn reserve_probe_key(
+        &mut self,
+        account: AccountKey,
+        record: &ProbeKeyRecord,
+    ) -> SResult<ProbeKeyRecord> {
         if record.state != ProbeKeyState::Reserved {
-            return Err(StateError::invalid_state("probe_key", &record.key, "keys start Reserved"));
+            return Err(StateError::invalid_state(
+                "probe_key",
+                &record.key,
+                "keys start Reserved",
+            ));
         }
         let now = schema::checked_i64(schema::now_ms())?;
         let conn = self.account_conn(account)?;
@@ -3258,7 +5099,8 @@ impl Db {
         if changed == 0 {
             return Err(StateError::not_found("probe_key", key));
         }
-        self.probe_key(account, connection_id, run_id, key)?.ok_or_else(|| StateError::not_found("probe_key", key))
+        self.probe_key(account, connection_id, run_id, key)?
+            .ok_or_else(|| StateError::not_found("probe_key", key))
     }
 
     pub(crate) fn probe_key(
@@ -3273,7 +5115,11 @@ impl Db {
             conn,
             "SELECT run_id, connection_id, setup_id, key, state FROM probe_keys
              WHERE run_id = ?1 AND connection_id = ?2 AND key = ?3",
-            params![run_id.as_bytes().as_slice(), connection_id.as_bytes().as_slice(), key],
+            params![
+                run_id.as_bytes().as_slice(),
+                connection_id.as_bytes().as_slice(),
+                key
+            ],
             s::read_probe_key,
         )
     }
@@ -3291,7 +5137,10 @@ impl Db {
             conn,
             "SELECT run_id, connection_id, setup_id, key, state FROM probe_keys
              WHERE run_id = ?1 AND connection_id = ?2 ORDER BY key",
-            params![run_id.as_bytes().as_slice(), connection_id.as_bytes().as_slice()],
+            params![
+                run_id.as_bytes().as_slice(),
+                connection_id.as_bytes().as_slice()
+            ],
             s::read_probe_key,
         )
     }
@@ -3314,6 +5163,26 @@ impl Db {
     // Settings (control for global scope, account for account scope)
     // ---------------------------------------------------------------
 
+    /// Evaluates account-activation admission in this worker job, before the
+    /// settings read/compare/write sequence. Rejection performs no durable work.
+    pub(crate) fn set_settings_if<F>(
+        &mut self,
+        account: AccountKey,
+        scope_id: &str,
+        value: &serde_json::Value,
+        expected_revision: Option<u64>,
+        admitted: F,
+    ) -> SResult<Option<SettingsRow>>
+    where
+        F: FnOnce() -> bool,
+    {
+        if !admitted() {
+            return Ok(None);
+        }
+        self.set_settings(Some(account), scope_id, value, expected_revision)
+            .map(Some)
+    }
+
     pub(crate) fn set_settings(
         &mut self,
         account: Option<AccountKey>,
@@ -3326,11 +5195,19 @@ impl Db {
         let existing = self.settings(account, scope_id)?;
         let revision = match (&existing, expected_revision) {
             (None, None) => 0u64,
-            (None, Some(expected)) => return Err(StateError::RevisionMismatch { expected, actual: 0 }),
+            (None, Some(expected)) => {
+                return Err(StateError::RevisionMismatch {
+                    expected,
+                    actual: 0,
+                });
+            }
             (Some(row), None) => row.revision,
             (Some(row), Some(expected)) => {
                 if row.revision != expected {
-                    return Err(StateError::RevisionMismatch { expected, actual: row.revision });
+                    return Err(StateError::RevisionMismatch {
+                        expected,
+                        actual: row.revision,
+                    });
                 }
                 row.revision
             }
@@ -3352,10 +5229,15 @@ impl Db {
                 params![scope_id, schema::checked_i64(new_revision)?, value_text, now],
             )?;
         }
-        self.settings(account, scope_id)?.ok_or_else(|| StateError::not_found("settings", scope_id))
+        self.settings(account, scope_id)?
+            .ok_or_else(|| StateError::not_found("settings", scope_id))
     }
 
-    pub(crate) fn settings(&mut self, account: Option<AccountKey>, scope_id: &str) -> SResult<Option<SettingsRow>> {
+    pub(crate) fn settings(
+        &mut self,
+        account: Option<AccountKey>,
+        scope_id: &str,
+    ) -> SResult<Option<SettingsRow>> {
         let conn = match account {
             None => &self.control,
             Some(key) => self.account_conn(key)?,
@@ -3424,14 +5306,29 @@ struct SetupMirror {
     account_committed: bool,
 }
 
+fn pending_repair_scope(setup_id: SetupId) -> String {
+    format!("setup/{setup_id}/pending-repair/v1")
+}
+
 fn setup_config(record: &SetupRecord) -> serde_json::Value {
     let mut config = serde_json::json!({
         "setup_id": record.setup_id.to_string(),
         "initialize": record.initialize,
         "evidence_generation": record.evidence_generation,
     });
-    for key in ["root_item_id", "visibility"] {
-        if let Some(value) = record.preview_json.as_ref().and_then(|preview| preview.get(key)).cloned() {
+    for key in [
+        "root_item_id",
+        "visibility",
+        "visibility_revision",
+        "accepted_visibility_revision",
+        "public_consent_required",
+    ] {
+        if let Some(value) = record
+            .preview_json
+            .as_ref()
+            .and_then(|preview| preview.get(key))
+            .cloned()
+        {
             config[key] = value;
         }
     }
@@ -3476,17 +5373,28 @@ pub(crate) fn request_digest(kind: &str, request: &serde_json::Value) -> Sha256D
 /// Durable outbox transitions with their evidence.
 #[derive(Debug, Clone)]
 pub enum OutboxTransition {
-    SnapshotReady { snapshot_id: SnapshotId },
-    Recaptured { snapshot_id: SnapshotId },
-    PayloadReady { object_ref: hfdrive_core::storage::ObjectRef },
+    SnapshotReady {
+        snapshot_id: SnapshotId,
+    },
+    Recaptured {
+        snapshot_id: SnapshotId,
+    },
+    PayloadReady {
+        object_ref: hfdrive_core::storage::ObjectRef,
+    },
     MetadataReady {
         candidate_commit: CommitId,
         candidate_head_json: serde_json::Value,
         expected_etag: String,
     },
-    PublishUnknown { retry_class: RetryClass, next_attempt_at_ms: Option<u64> },
+    PublishUnknown {
+        retry_class: RetryClass,
+        next_attempt_at_ms: Option<u64>,
+    },
     Published,
-    Rebased { snapshot_id: SnapshotId },
+    Rebased {
+        snapshot_id: SnapshotId,
+    },
     LocalApplyPending,
 }
 
@@ -3508,19 +5416,28 @@ impl OutboxTransition {
 /// Result of completing an operation's local side.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompletionOutcome {
-    Completed { generation: u64 },
-    CompletedWithNewerGeneration { operation_generation: u64, current_generation: u64 },
+    Completed {
+        generation: u64,
+    },
+    CompletedWithNewerGeneration {
+        operation_generation: u64,
+        current_generation: u64,
+    },
 }
 
 /// How the caller resolved an interrupted external operation.
 #[derive(Debug, Clone)]
 pub enum OperationResolution {
-    EffectFound { result: serde_json::Value },
+    EffectFound {
+        result: serde_json::Value,
+    },
     EffectAbsentSafeToRetry,
     /// Durable operation-specific evidence proves that partial effects can be
     /// resumed without duplication or overwriting an unrelated remote object.
     ResumeVerified,
-    GiveUp { reason: String },
+    GiveUp {
+        reason: String,
+    },
 }
 
 /// Selective flags for a local observation; `None` leaves the column alone.
@@ -3537,7 +5454,11 @@ pub struct ObservationFlags {
 /// offset prefix grows across calls.
 fn checked_list_limit(limit: u32) -> SResult<i64> {
     if !(1..=200).contains(&limit) {
-        return Err(StateError::invalid_state("work page", limit, "page limit must be 1..=200"));
+        return Err(StateError::invalid_state(
+            "work page",
+            limit,
+            "page limit must be 1..=200",
+        ));
     }
     Ok(i64::from(limit))
 }
@@ -3577,7 +5498,11 @@ fn insert_event_cursor_row(
 /// the row is explicitly unknown — it holds no cursor, no pending refresh and
 /// no scan evidence, so it is deletion-ineligible until `begin_scan` records
 /// the observed volume and journal.
-fn ensure_event_cursor_row(conn: &Connection, connection_id: ConnectionId, now: i64) -> SResult<()> {
+fn ensure_event_cursor_row(
+    conn: &Connection,
+    connection_id: ConnectionId,
+    now: i64,
+) -> SResult<()> {
     let existing: Option<()> = query_optional(
         conn,
         "SELECT 1 FROM event_cursors WHERE connection_id = ?1",
@@ -3770,7 +5695,11 @@ fn write_item(conn: &Connection, item: &ItemRecord) -> SResult<bool> {
 /// record would write, so the rewrite would be a byte-identical no-op on
 /// durable media. TEXT/BLOB equality is byte equality and `IS` covers the
 /// nullable columns; anything that differs is rewritten.
-fn item_stored_identically(conn: &Connection, item: &ItemRecord, metadata_json: &str) -> SResult<bool> {
+fn item_stored_identically(
+    conn: &Connection,
+    item: &ItemRecord,
+    metadata_json: &str,
+) -> SResult<bool> {
     let found: Option<i64> = query_optional(
         conn,
         "SELECT 1 FROM items
@@ -3802,9 +5731,299 @@ fn select_item(
     query_optional(
         conn,
         &format!("SELECT {ITEM_COLUMNS} FROM items WHERE connection_id = ?1 AND item_id = ?2"),
-        params![connection_id.as_bytes().as_slice(), item_id.as_bytes().as_slice()],
+        params![
+            connection_id.as_bytes().as_slice(),
+            item_id.as_bytes().as_slice()
+        ],
         s::read_item,
     )
+}
+
+/// Validates one mirror row before any write: `record_json` must decode as a
+/// canonical agreement record repeating the row's exact path and revision,
+/// the row's path hash must be the SHA-256 of that exact path (the entry-key
+/// identity), the record must carry the connection's stable owner/bucket/
+/// workspace identities, and the evidence columns must stay within bounds.
+fn validate_agreement_row(
+    conn: &Connection,
+    row: &PathAgreementRow,
+) -> SResult<hfdrive_core::path_agreement::PathAgreement> {
+    let invalid = |detail: String| StateError::invalid_state("path agreement", &row.path, detail);
+    let record = hfdrive_core::path_agreement::from_bytes(row.record_json.as_bytes())
+        .map_err(|err| invalid(format!("record is not a valid agreement record: {err}")))?;
+    if record.path != row.path {
+        return Err(invalid(
+            "record path does not match the mirror path".to_owned(),
+        ));
+    }
+    if record.revision != row.revision {
+        return Err(invalid(
+            "record revision does not match the mirror revision".to_owned(),
+        ));
+    }
+    if hfdrive_core::path_agreement::path_hash(&row.path) != row.path_hash {
+        return Err(invalid(
+            "mirror path hash does not match the exact path".to_owned(),
+        ));
+    }
+    let identities = query_optional(
+        conn,
+        "SELECT owner_id, bucket_id, workspace_id FROM connections WHERE connection_id = ?1",
+        params![row.connection_id.as_bytes().as_slice()],
+        |source| {
+            Ok((
+                c::text(source.get_ref(0)?, "owner_id")?,
+                c::text(source.get_ref(1)?, "bucket_id")?,
+                c::workspace_id(source.get_ref(2)?)?,
+            ))
+        },
+    )?
+    .ok_or(StateError::UnknownConnection(row.connection_id))?;
+    if record.binding.owner_id.as_str() != identities.0
+        || record.binding.bucket_id.as_str() != identities.1
+        || record.binding.workspace_id != identities.2
+    {
+        return Err(invalid(
+            "record binding does not match the connection's stable identities".to_owned(),
+        ));
+    }
+    if let Some(etag) = &row.remote_etag {
+        if etag.is_empty() || etag.len() > MAX_REMOTE_ETAG_BYTES {
+            return Err(invalid(
+                "remote validator is empty or exceeds its bound".to_owned(),
+            ));
+        }
+    }
+    if let Some(staging) = &row.staging_json {
+        if staging.to_string().len() > MAX_STAGING_EVIDENCE_BYTES {
+            return Err(invalid("staging evidence exceeds its bound".to_owned()));
+        }
+    }
+    Ok(record)
+}
+
+fn select_path_agreement(
+    conn: &Connection,
+    connection_id: ConnectionId,
+    path_hash: &Sha256Digest,
+) -> SResult<Option<PathAgreementWorkRow>> {
+    query_optional(
+        conn,
+        &format!(
+            "SELECT {PATH_AGREEMENT_COLUMNS}, created_at_ms, updated_at_ms FROM path_agreements
+             WHERE connection_id = ?1 AND path_hash = ?2"
+        ),
+        params![
+            connection_id.as_bytes().as_slice(),
+            path_hash.as_bytes().as_slice()
+        ],
+        read_path_agreement_work,
+    )
+}
+
+fn read_path_agreement_work(row: &rusqlite::Row<'_>) -> SResult<PathAgreementWorkRow> {
+    Ok(PathAgreementWorkRow {
+        row: s::read_path_agreement(row)?,
+        created_at_ms: c::unsigned(row.get_ref(7)?, "path_agreements.created_at_ms")?,
+        updated_at_ms: c::unsigned(row.get_ref(8)?, "path_agreements.updated_at_ms")?,
+    })
+}
+
+/// The bounded user-action statement, shared with its plan regression so the
+/// planned statement is the executed statement. Its filter is exactly the
+/// `path_agreements_pending_manual` partial index's predicate, so SQLite
+/// answers the page from that index in `(created_at_ms, path_hash)` order and
+/// stops at the display bound: settled rows and any automatic backlog are
+/// never walked.
+fn pending_manual_path_agreements_sql() -> String {
+    format!(
+        "SELECT {PATH_AGREEMENT_COLUMNS}, created_at_ms, updated_at_ms FROM path_agreements
+         WHERE connection_id = ?1 AND pending_operation_id IS NOT NULL
+           AND json_extract(record_json, '$.pending.manual_action') IS NOT NULL
+         ORDER BY created_at_ms, path_hash LIMIT ?2"
+    )
+}
+
+fn read_action_work_row(row: &rusqlite::Row<'_>) -> SResult<(u64, LocalAction)> {
+    Ok((
+        c::unsigned(row.get_ref(13)?, "local_actions.created_at_ms")?,
+        s::read_local_action(row)?,
+    ))
+}
+
+/// The explicit durable replay order of journaled local actions, shared by
+/// every read that drives execution: the oldest durable creation first, and
+/// within one creation instant core's apply blocks (`Other` is the
+/// `PreserveDirty` recovery step that must precede the destructive work it
+/// preserves for, then creates, renames, updates, deletes) with
+/// `CreatePlaceholder` rows ordered parents before children by the depth of
+/// their journaled target path. The journaled target paths are the only
+/// ordering evidence: the mutable item registry is never consulted, so an
+/// orphaned or cycle-truncated chain — or an insertion interrupted between
+/// rows — cannot demote a parent to child-first id order, and an unfiltered
+/// history read issues no per-row queries at all. A parent create is also
+/// promoted ahead of a descendant that journaled earlier (an older
+/// `created_at_ms` is insertion evidence, never dependency order) — see
+/// [`promote_ancestor_creates`]. Creates without a journaled target path
+/// cannot prove their depth and sort after the proven ones; equal keys fall
+/// back to item id and then action id. [`Db::list_action_rows`] deliberately
+/// keeps its `(created_at_ms, action_id)` work-page cursor order — it is the
+/// paged activity projection, never the execution read.
+fn action_replay_order(rows: &mut Vec<(u64, LocalAction)>) {
+    rows.sort_by_key(|(created_at_ms, action)| {
+        let depth = match (action.kind, action.target_path.as_deref()) {
+            (LocalActionKind::CreatePlaceholder, Some(path)) => (1u8, path_depth(path)),
+            (LocalActionKind::CreatePlaceholder, None) => (2u8, 0usize),
+            _ => (0u8, 0usize),
+        };
+        (
+            *created_at_ms,
+            action_replay_block(action.kind),
+            depth,
+            action.item_id,
+            action.action_id,
+        )
+    });
+    promote_ancestor_creates(rows);
+}
+
+/// The number of components of a journaled target path. A parent create's
+/// path is a strict component prefix of its descendant's, so it is always
+/// strictly shallower however the shared ancestors were journaled.
+fn path_depth(path: &Path) -> usize {
+    path.components().count()
+}
+
+/// Promotes each create ahead of its descendants even when a descendant
+/// journaled earlier (finding a smaller `created_at_ms`), while every row
+/// unrelated to the dependency keeps its exact slot: only the slots that
+/// dependency-constrained creates occupy are refilled, parents first and
+/// otherwise in the base order. The dependency edges come from journaled
+/// target paths — one nearest-ancestor edge per create, a forest — never
+/// from the mutable registry, whose ancestry may be missing, orphaned or
+/// cycle-truncated exactly when the journal already knows better.
+fn promote_ancestor_creates(rows: &mut Vec<(u64, LocalAction)>) {
+    let mut entries: Vec<JournalPath> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, action))| action.kind == LocalActionKind::CreatePlaceholder)
+        .filter_map(|(row, (_, action))| {
+            action
+                .target_path
+                .as_deref()
+                .and_then(|path| JournalPath::new(row, path))
+        })
+        .collect();
+    if entries.len() < 2 {
+        return;
+    }
+    // A path's descendants follow it contiguously in this order, so a stack
+    // sweep finds each create's nearest journaled ancestor in one pass.
+    entries.sort_by(|left, right| left.parts.cmp(&right.parts).then(left.row.cmp(&right.row)));
+    let mut parents: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut children: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for index in 0..entries.len() {
+        while let Some(&top) = stack.last() {
+            if is_strict_ancestor(&entries[top].parts, &entries[index].parts) {
+                break;
+            }
+            stack.pop();
+        }
+        if let Some(&top) = stack.last() {
+            let (parent, child) = (entries[top].row, entries[index].row);
+            parents.insert(child, parent);
+            children.entry(parent).or_default().push(child);
+        }
+        stack.push(index);
+    }
+    if parents.is_empty() {
+        return;
+    }
+    let constrained: BTreeSet<usize> = parents
+        .iter()
+        .flat_map(|(&child, &parent)| [child, parent])
+        .collect();
+    // The forest admits every parent-first order; the stable one keeps the
+    // base order wherever the dependencies leave a choice. Each create has at
+    // most one journaled ancestor, so a child becomes ready exactly once.
+    let mut ready: BTreeSet<usize> = constrained
+        .iter()
+        .copied()
+        .filter(|row| !parents.contains_key(row))
+        .collect();
+    let mut ordered = Vec::with_capacity(constrained.len());
+    while let Some(row) = ready.pop_first() {
+        ordered.push(row);
+        if let Some(descendants) = children.get(&row) {
+            ready.extend(descendants.iter().copied());
+        }
+    }
+    debug_assert_eq!(
+        ordered.len(),
+        constrained.len(),
+        "the journaled ancestry is acyclic"
+    );
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    for (slot, row) in constrained.iter().copied().zip(ordered) {
+        order[slot] = row;
+    }
+    let mut taken: Vec<Option<(u64, LocalAction)>> =
+        std::mem::take(rows).into_iter().map(Some).collect();
+    for index in order {
+        rows.push(
+            taken[index]
+                .take()
+                .expect("each journaled row is placed once"),
+        );
+    }
+}
+
+/// One journaled create's target path as an ancestry key: the components
+/// folded with the same collision key the registry uses for name equality
+/// (`name_key`), so a parent/child pair journaled under case- or
+/// normalization-variant spellings still relates.
+struct JournalPath {
+    row: usize,
+    parts: Vec<Vec<u8>>,
+}
+
+impl JournalPath {
+    fn new(row: usize, path: &Path) -> Option<Self> {
+        let parts: Vec<Vec<u8>> = path
+            .components()
+            .map(|component| {
+                hfdrive_core::names::collision_key(&component.as_os_str().to_string_lossy())
+            })
+            .collect();
+        if parts.is_empty() {
+            return None;
+        }
+        Some(Self { row, parts })
+    }
+}
+
+/// Whether `ancestor` names a strict component prefix of `path`.
+fn is_strict_ancestor(ancestor: &[Vec<u8>], path: &[Vec<u8>]) -> bool {
+    ancestor.len() < path.len() && path.starts_with(ancestor)
+}
+
+/// Core's apply-block order as the durable kind ranks it. `Other` is the
+/// provider's `PreserveDirty` recovery step and must stay ahead of the
+/// destructive action it preserves for; the block order otherwise reproduces
+/// the planner's `(kind, item_id)` sort.
+fn action_replay_block(kind: LocalActionKind) -> u8 {
+    match kind {
+        LocalActionKind::Other => 0,
+        LocalActionKind::CreatePlaceholder => 1,
+        LocalActionKind::Rename => 2,
+        LocalActionKind::UpdatePlaceholder => 3,
+        LocalActionKind::DeletePlaceholder => 4,
+        LocalActionKind::Hydrate
+        | LocalActionKind::Dehydrate
+        | LocalActionKind::SetPin
+        | LocalActionKind::ConvertToNormal => 5,
+    }
 }
 
 pub(crate) fn query_optional<T, F>(
@@ -3840,4 +6059,1924 @@ where
         out.push(map(row)?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hfdrive_core::ids::WorkspaceId;
+    use hfdrive_core::storage::{
+        BucketBinding, BucketId, BucketName, DriveBinding, Namespace, OwnerId, OwnerKind,
+        RemotePrefix,
+    };
+
+    fn previewed() -> (tempfile::TempDir, Db, AccountKey, SetupRecord) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = Db::open(crate::StatePaths::new(tmp.path().to_path_buf())).unwrap();
+        let account = AccountKey::from_subject("https://huggingface.co", "replay-order");
+        db.record_account(&AccountRecord {
+            account_key: account,
+            issuer: "https://huggingface.co".to_owned(),
+            subject: "replay-order".to_owned(),
+            namespace: "test-user".to_owned(),
+            credential_ref: CredentialRef("oauth.cred".to_owned()),
+            auth_epoch: 0,
+            status: AccountStatus::Active,
+        })
+        .unwrap();
+        let setup = db
+            .reserve_setup(&SetupDraft {
+                operation_id: OperationId::new(),
+                account_key: account,
+                binding: DriveBinding {
+                    account_key: account,
+                    workspace_id: WorkspaceId::new(),
+                    bucket: BucketBinding {
+                        bucket_id: BucketId::new("test-bucket".to_owned()).unwrap(),
+                        bucket_name: BucketName::new("test-bucket".to_owned()).unwrap(),
+                        owner_id: OwnerId::new("test-owner".to_owned()).unwrap(),
+                        owner_kind: OwnerKind::Personal,
+                        owner_namespace: Namespace::new("test-user".to_owned()).unwrap(),
+                    },
+                    prefix: RemotePrefix::workspace(),
+                },
+                initialize: true,
+            })
+            .unwrap();
+        let setup = db
+            .attach_setup_preview(
+                setup.setup_id,
+                serde_json::json!({}),
+                tmp.path().to_path_buf(),
+                ConnectionMode::Writable,
+            )
+            .unwrap();
+        (tmp, db, account, setup)
+    }
+
+    /// A registered writable connection in a fresh database, through the same
+    /// setup flow the integration tests drive.
+    fn connected() -> (tempfile::TempDir, Db, AccountKey, ConnectionId) {
+        let (tmp, mut db, account, setup) = previewed();
+        let connection = db.finalize_setup(setup.setup_id).unwrap().connection_id;
+        (tmp, db, account, connection)
+    }
+
+    #[test]
+    fn only_the_accepted_preview_can_finalize() {
+        let (tmp, mut db, account, setup) = previewed();
+        let root = tmp.path().to_path_buf();
+        let read_only_id = SetupId::new();
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({ "preview_id": read_only_id.to_string() }),
+            root.clone(),
+            ConnectionMode::ReadOnly,
+        )
+        .unwrap();
+        // A writable preview arrives after the read-only Connect validated
+        // its accepted document but before its worker-side finalization.
+        let writable_id = SetupId::new();
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({ "preview_id": writable_id.to_string() }),
+            root.clone(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+
+        let refused = db
+            .finalize_setup_preview(
+                setup.setup_id,
+                read_only_id,
+                root.clone(),
+                ConnectionMode::ReadOnly,
+                0,
+                || true,
+            )
+            .unwrap();
+        assert!(refused.is_none());
+        assert_eq!(
+            db.get_setup(setup.setup_id).unwrap().unwrap().status,
+            SetupStatus::Active
+        );
+        assert!(
+            db.get_connection(account, setup.connection_id)
+                .unwrap()
+                .is_none(),
+            "the stale read-only request installs no mixed-mode connection"
+        );
+
+        // The current writable review may finalize only with its own exact
+        // identity and credential generation.
+        assert!(
+            db.finalize_setup_preview(
+                setup.setup_id,
+                writable_id,
+                root.clone(),
+                ConnectionMode::Writable,
+                1,
+                || true,
+            )
+            .unwrap()
+            .is_none()
+        );
+        let finalized = db
+            .finalize_setup_preview(
+                setup.setup_id,
+                writable_id,
+                root,
+                ConnectionMode::Writable,
+                0,
+                || true,
+            )
+            .unwrap()
+            .expect("the current accepted preview finalizes");
+        assert_eq!(finalized.mode, Some(ConnectionMode::Writable));
+        assert_eq!(
+            db.get_connection(account, setup.connection_id)
+                .unwrap()
+                .unwrap()
+                .mode,
+            ConnectionMode::Writable
+        );
+    }
+
+    #[test]
+    fn first_credentials_preserve_accepted_preview_and_finalize_same_review() {
+        let (tmp, mut db, account, setup) = previewed();
+        let preview_id = SetupId::new();
+        let root_item_id = ItemId::new();
+        let root = tmp.path().to_path_buf();
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({
+                "preview_id": preview_id.to_string(),
+                "root_item_id": root_item_id.to_string(),
+                "evidence_generation": 0,
+                "credential_ref": null,
+            }),
+            root.clone(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+        let credential = CredentialRef("s3-setup-first-operation".to_owned());
+        let reviewed = db
+            .record_setup_credentials(setup.setup_id, credential.clone())
+            .unwrap();
+        let preview = reviewed.preview_json.as_ref().unwrap();
+        assert_eq!(preview["preview_id"], preview_id.to_string());
+        assert_eq!(preview["root_item_id"], root_item_id.to_string());
+        assert_eq!(preview["credential_ref"], credential.0);
+        assert_eq!(preview["evidence_generation"], 1);
+        assert_eq!(reviewed.root_path.as_deref(), Some(root.as_path()));
+        assert_eq!(reviewed.mode, Some(ConnectionMode::Writable));
+
+        assert!(
+            db.record_probe_evidence_for(
+                setup.setup_id,
+                1,
+                credential.clone(),
+                serde_json::json!({"probe": "first"}),
+            )
+            .unwrap()
+            .is_some()
+        );
+        let finalized = db
+            .finalize_setup_preview_probed(
+                setup.setup_id,
+                preview_id,
+                root,
+                ConnectionMode::Writable,
+                1,
+                credential.clone(),
+                || true,
+            )
+            .unwrap()
+            .expect("the original preview ID finalizes after first credentials");
+        assert_eq!(finalized.credential_ref, Some(credential.clone()));
+        assert_eq!(
+            db.get_connection(account, setup.connection_id)
+                .unwrap()
+                .unwrap()
+                .s3_ref,
+            Some(credential)
+        );
+    }
+
+    #[test]
+    fn denied_replacement_cannot_inherit_old_probe_or_finalize() {
+        let (tmp, mut db, account, setup) = previewed();
+        let preview_id = SetupId::new();
+        let root = tmp.path().to_path_buf();
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({"preview_id": preview_id.to_string(), "evidence_generation": 0}),
+            root.clone(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+        let first = CredentialRef("s3-setup-a".to_owned());
+        let denied = CredentialRef("s3-setup-b".to_owned());
+        db.record_setup_credentials(setup.setup_id, first.clone())
+            .unwrap();
+        // A's probe is in flight when B replaces the durable candidate. Its
+        // report and finalization both lose the exact generation/reference fence.
+        db.record_setup_credentials(setup.setup_id, denied.clone())
+            .unwrap();
+        assert!(
+            db.record_probe_evidence_for(
+                setup.setup_id,
+                1,
+                first.clone(),
+                serde_json::json!({"writable": true}),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            db.finalize_setup_preview_probed(
+                setup.setup_id,
+                preview_id,
+                root,
+                ConnectionMode::Writable,
+                1,
+                first,
+                || true,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            db.get_connection(account, setup.connection_id)
+                .unwrap()
+                .is_none()
+        );
+        let current = db.get_setup(setup.setup_id).unwrap().unwrap();
+        assert_eq!(current.credential_ref, Some(denied));
+        assert!(current.probe_evidence_json.is_none());
+    }
+
+    #[test]
+    fn credential_replacement_invalidates_only_consent_and_preserves_workspace_facts() {
+        let (tmp, mut db, _account, setup) = previewed();
+        let preview_id = SetupId::new();
+        let root_item_id = ItemId::new();
+        let root = tmp.path().to_path_buf();
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({
+                "preview_id": preview_id.to_string(),
+                "evidence_generation": 0,
+                "established": true,
+                "enable": false,
+                "binding_observed": true,
+                "root_item_id": root_item_id.to_string(),
+                "bootstrap": {"operation_id": OperationId::new().to_string()},
+            }),
+            root.clone(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+        db.record_setup_credentials(setup.setup_id, CredentialRef("s3-setup-old".to_owned()))
+            .unwrap();
+        let replacement = CredentialRef("s3-setup-corrected".to_owned());
+        let current = db
+            .record_setup_credentials(setup.setup_id, replacement.clone())
+            .unwrap();
+        let preview = current.preview_json.as_ref().unwrap();
+        assert_eq!(preview["preview_id"], serde_json::Value::Null);
+        assert_eq!(preview["established"], true);
+        assert_eq!(preview["enable"], false);
+        assert_eq!(preview["binding_observed"], true);
+        assert_eq!(preview["root_item_id"], root_item_id.to_string());
+        assert!(preview.get("bootstrap").is_some());
+        assert_eq!(preview["credential_ref"], replacement.0);
+        assert_eq!(preview["evidence_generation"], 2);
+        assert!(
+            db.finalize_setup_preview_probed(
+                setup.setup_id,
+                preview_id,
+                root,
+                ConnectionMode::Writable,
+                1,
+                CredentialRef("s3-setup-old".to_owned()),
+                || true,
+            )
+            .unwrap()
+            .is_none(),
+            "the invalidated consent can never finalize"
+        );
+    }
+
+    #[test]
+    fn connect_fences_refresh_returned_id_when_second_empty_root_wins_reread() {
+        let (tmp, mut db, account, setup) = previewed();
+        let first_root = tmp.path().join("first");
+        let second_root = tmp.path().join("second");
+        std::fs::create_dir(&first_root).unwrap();
+        std::fs::create_dir(&second_root).unwrap();
+        let first_id = SetupId::new();
+        let second_id = SetupId::new();
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({"preview_id": first_id.to_string(), "evidence_generation": 0}),
+            first_root.clone(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({"preview_id": second_id.to_string(), "evidence_generation": 0}),
+            second_root.clone(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+        // Both trees can have identical empty-local fingerprints; identity and
+        // root, not plan equality, decide which review may be persisted.
+        assert!(
+            db.attach_setup_preview_guarded(
+                setup.setup_id,
+                Some((first_id, 0)),
+                serde_json::json!({"preview_id": first_id.to_string(), "evidence_generation": 0}),
+                first_root.clone(),
+                ConnectionMode::Writable,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            db.finalize_setup_preview(
+                setup.setup_id,
+                first_id,
+                first_root,
+                ConnectionMode::Writable,
+                0,
+                || true,
+            )
+            .unwrap()
+            .is_none()
+        );
+        let current = db.get_setup(setup.setup_id).unwrap().unwrap();
+        assert_eq!(current.root_path.as_deref(), Some(second_root.as_path()));
+        assert_eq!(
+            current.preview_json.unwrap()["preview_id"],
+            second_id.to_string()
+        );
+        assert!(
+            db.get_connection(account, setup.connection_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn re_review_cannot_replace_current_durable_remote_root() {
+        let (tmp, mut db, account, setup) = previewed();
+        let preview_id = SetupId::new();
+        let durable_root = ItemId::new();
+        let root = tmp.path().to_path_buf();
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({
+                "preview_id": preview_id.to_string(),
+                "root_item_id": durable_root.to_string(),
+                "evidence_generation": 0,
+            }),
+            root.clone(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+        db.finalize_setup(setup.setup_id).unwrap();
+        let replacement_root = ItemId::new();
+        let replacement_id = SetupId::new();
+        // The preview began before registration observed root X, but its remote
+        // read completed with Y. The worker sees X at persistence and refuses Y.
+        assert!(
+            db.attach_setup_preview_guarded(
+                setup.setup_id,
+                None,
+                serde_json::json!({
+                    "preview_id": replacement_id.to_string(),
+                    "root_item_id": replacement_root.to_string(),
+                    "evidence_generation": 0,
+                }),
+                root,
+                ConnectionMode::Writable,
+            )
+            .unwrap()
+            .is_none()
+        );
+        let current = db.get_setup(setup.setup_id).unwrap().unwrap();
+        assert_eq!(
+            current.preview_json.unwrap()["root_item_id"],
+            durable_root.to_string()
+        );
+        assert_eq!(
+            db.get_connection(account, setup.connection_id)
+                .unwrap()
+                .unwrap()
+                .config_json["root_item_id"],
+            durable_root.to_string()
+        );
+    }
+
+    #[test]
+    fn standalone_preview_cannot_overwrite_a_newer_credential_generation() {
+        let (tmp, mut db, _account, setup) = previewed();
+        let root = tmp.path().to_path_buf();
+        let old_id = SetupId::new();
+        let old_preview = serde_json::json!({
+            "preview_id": old_id.to_string(),
+            "evidence_generation": 0,
+            "marker": "old-pair",
+        });
+        db.attach_setup_preview_guarded(
+            setup.setup_id,
+            None,
+            old_preview.clone(),
+            root.clone(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+        db.record_setup_credentials(setup.setup_id, CredentialRef("s3-first".to_owned()))
+            .unwrap();
+        db.record_setup_credentials(setup.setup_id, CredentialRef("s3-replacement".to_owned()))
+            .unwrap();
+        let new_id = SetupId::new();
+        db.attach_setup_preview_guarded(
+            setup.setup_id,
+            None,
+            serde_json::json!({
+                "preview_id": new_id.to_string(),
+                "evidence_generation": 2,
+                "marker": "replacement-pair",
+            }),
+            root.clone(),
+            ConnectionMode::Writable,
+        )
+        .unwrap()
+        .expect("the replacement generation preview persists");
+
+        assert!(
+            db.attach_setup_preview_guarded(
+                setup.setup_id,
+                None,
+                old_preview,
+                root,
+                ConnectionMode::Writable,
+            )
+            .unwrap()
+            .is_none(),
+            "the old pair's slow standalone preview loses its generation fence"
+        );
+        let current = db.get_setup(setup.setup_id).unwrap().unwrap();
+        assert_eq!(
+            current.preview_json.unwrap()["preview_id"],
+            new_id.to_string()
+        );
+    }
+
+    #[test]
+    fn non_established_credential_replacement_retains_probe_run_without_consent() {
+        let (tmp, mut db, _account, setup) = previewed();
+        let probe_run = GenerationId::new();
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({
+                "preview_id": SetupId::new().to_string(),
+                "evidence_generation": 0,
+                "established": false,
+                "enable": true,
+                "probe_run_id": probe_run.to_string(),
+                "credential_ref": null,
+            }),
+            tmp.path().to_path_buf(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+        db.record_setup_credentials(setup.setup_id, CredentialRef("s3-denied".to_owned()))
+            .unwrap();
+        let replaced = db
+            .record_setup_credentials(setup.setup_id, CredentialRef("s3-corrected".to_owned()))
+            .unwrap();
+        let preview = replaced.preview_json.unwrap();
+        assert_eq!(preview["probe_run_id"], probe_run.to_string());
+        assert!(preview.get("preview_id").is_none());
+        assert!(preview.get("bootstrap").is_none());
+    }
+
+    #[test]
+    fn confirmed_enable_identity_survives_consent_replacement_and_delayed_preview() {
+        let (tmp, mut db, _account, setup) = previewed();
+        let root_item = ItemId::new();
+        let bootstrap = serde_json::json!({
+            "operation_id": OperationId::new().to_string(),
+            "commit_id": CommitId::new().to_string(),
+            "generation_id": GenerationId::new().to_string(),
+            "probe_run_id": GenerationId::new().to_string(),
+            "created_at": "2026-12-03T00:00:00Z",
+        });
+        let root = tmp.path().to_path_buf();
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({
+                "preview_id": SetupId::new().to_string(),
+                "evidence_generation": 0,
+                "established": false,
+                "enable": true,
+                "binding_observed": false,
+                "binding_confirmed": true,
+                "root_item_id": root_item.to_string(),
+                "bootstrap": bootstrap,
+            }),
+            root.clone(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+        db.record_setup_credentials(setup.setup_id, CredentialRef("s3-first".to_owned()))
+            .unwrap();
+        let replaced = db
+            .record_setup_credentials(setup.setup_id, CredentialRef("s3-replacement".to_owned()))
+            .unwrap();
+        let retained = replaced.preview_json.as_ref().unwrap();
+        assert_eq!(retained["preview_id"], serde_json::Value::Null);
+        assert_eq!(retained["binding_confirmed"], true);
+        assert_eq!(retained["root_item_id"], root_item.to_string());
+        assert_eq!(retained["bootstrap"], bootstrap);
+
+        // A standalone scan that started before confirmation has the current
+        // credential generation but a new consent ID and no observed binding.
+        // It may replace review evidence, never the confirmed remote identity.
+        let delayed = db
+            .attach_setup_preview_guarded(
+                setup.setup_id,
+                None,
+                serde_json::json!({
+                    "preview_id": SetupId::new().to_string(),
+                    "evidence_generation": 2,
+                    "established": false,
+                    "enable": true,
+                    "binding_observed": false,
+                    "root_item_id": root_item.to_string(),
+                    "bootstrap": bootstrap,
+                }),
+                root.clone(),
+                ConnectionMode::Writable,
+            )
+            .unwrap()
+            .expect("the same-identity delayed review remains current");
+        let retained = delayed.preview_json.as_ref().unwrap();
+        assert_eq!(retained["binding_confirmed"], true);
+        assert_eq!(retained["root_item_id"], root_item.to_string());
+        assert_eq!(retained["bootstrap"], bootstrap);
+        assert!(
+            db.attach_setup_preview_guarded(
+                setup.setup_id,
+                None,
+                serde_json::json!({
+                    "preview_id": SetupId::new().to_string(),
+                    "evidence_generation": 2,
+                    "root_item_id": ItemId::new().to_string(),
+                    "bootstrap": bootstrap,
+                }),
+                root,
+                ConnectionMode::Writable,
+            )
+            .unwrap()
+            .is_none(),
+            "a delayed preview cannot substitute a different confirmed root"
+        );
+    }
+
+    #[test]
+    fn repair_commit_consumes_only_the_exact_staged_operation() {
+        let (tmp, mut db, account, connection) = connected();
+        let setup = db.get_setup_by_connection(connection).unwrap().unwrap();
+        let operation_a = OperationId::new();
+        let operation_b = OperationId::new();
+        db.stage_storage_repair_credentials(
+            setup.setup_id,
+            operation_a,
+            CredentialRef("s3-staged-a".to_owned()),
+        )
+        .unwrap();
+        // A connected preview is independent of pending repair input.
+        db.attach_setup_preview_guarded(
+            setup.setup_id,
+            None,
+            serde_json::json!({
+                "preview_id": SetupId::new().to_string(),
+                "evidence_generation": 0,
+            }),
+            tmp.path().to_path_buf(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+        assert_eq!(
+            db.pending_storage_repair_credentials(setup.setup_id)
+                .unwrap(),
+            Some((operation_a, CredentialRef("s3-staged-a".to_owned())))
+        );
+
+        db.stage_storage_repair_credentials(
+            setup.setup_id,
+            operation_b,
+            CredentialRef("s3-staged-b".to_owned()),
+        )
+        .unwrap();
+        let before = db.get_connection(account, connection).unwrap().unwrap();
+        assert!(
+            db.commit_staged_storage_repair_if(
+                connection,
+                before.s3_ref.clone(),
+                CredentialRef("s3-repair-a".to_owned()),
+                serde_json::json!({"candidate": "a"}),
+                Some(operation_a),
+                || true,
+            )
+            .unwrap()
+            .is_none(),
+            "A cannot commit or erase B after B stages during A's probe"
+        );
+        assert_eq!(
+            db.pending_storage_repair_credentials(setup.setup_id)
+                .unwrap(),
+            Some((operation_b, CredentialRef("s3-staged-b".to_owned())))
+        );
+        assert_eq!(
+            db.get_connection(account, connection)
+                .unwrap()
+                .unwrap()
+                .s3_ref,
+            before.s3_ref.clone()
+        );
+
+        let committed = db
+            .commit_staged_storage_repair_if(
+                connection,
+                before.s3_ref,
+                CredentialRef("s3-repair-b".to_owned()),
+                serde_json::json!({"candidate": "b"}),
+                Some(operation_b),
+                || true,
+            )
+            .unwrap()
+            .expect("B commits its own verified candidate");
+        assert_eq!(
+            committed.credential_ref,
+            Some(CredentialRef("s3-repair-b".to_owned()))
+        );
+        assert!(
+            db.pending_storage_repair_credentials(setup.setup_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rejected_worker_admission_preserves_repair_credentials() {
+        let (_tmp, mut db, account, connection) = connected();
+        let before = db.get_connection(account, connection).unwrap().unwrap();
+        let committed = db
+            .commit_storage_repair_if(
+                connection,
+                before.s3_ref.clone(),
+                CredentialRef("s3-replacement.cred".to_owned()),
+                serde_json::json!({"connection_id": connection.to_string()}),
+                || false,
+            )
+            .unwrap();
+        assert!(committed.is_none());
+        let after = db.get_connection(account, connection).unwrap().unwrap();
+        assert_eq!(after.s3_ref, before.s3_ref);
+        assert_eq!(after.config_json, before.config_json);
+    }
+
+    #[test]
+    fn connected_replay_persists_private_to_public_visibility() {
+        let (tmp, mut db, account, connection) = connected();
+        let setup = db.get_setup_by_connection(connection).unwrap().unwrap();
+        let root_item_id = ItemId::new();
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({
+                "preview_id": SetupId::new().to_string(),
+                "root_item_id": root_item_id.to_string(),
+                "visibility": "private",
+            }),
+            tmp.path().to_path_buf(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+        db.finalize_setup(setup.setup_id).unwrap();
+        let initial = db.get_connection(account, connection).unwrap().unwrap();
+        assert_eq!(initial.config_json["visibility"], "private");
+        assert_eq!(
+            initial.config_json["visibility_revision"], 1,
+            "the connected Private preview advanced the initial observation"
+        );
+
+        assert!(
+            db.record_connected_visibility_if(connection, true, 1, true, || true)
+                .unwrap()
+                .1
+                .is_some()
+        );
+        let setup = db.get_setup_by_connection(connection).unwrap().unwrap();
+        assert_eq!(setup.preview_json.unwrap()["visibility"], "public");
+        assert_eq!(
+            db.get_connection(account, connection)
+                .unwrap()
+                .unwrap()
+                .config_json["visibility"],
+            "public"
+        );
+        // Reconciliation cannot reapply the old private review.
+        db.reconcile_setup_commits(setup.setup_id).unwrap();
+        assert_eq!(
+            db.get_connection(account, connection)
+                .unwrap()
+                .unwrap()
+                .config_json["visibility"],
+            "public"
+        );
+    }
+
+    #[test]
+    fn stale_visibility_replay_is_rejected_before_and_after_restart() {
+        let (tmp, mut db, account, setup) = previewed();
+        let connection = setup.connection_id;
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({
+                "preview_id": SetupId::new().to_string(),
+                "visibility": "private",
+                "visibility_revision": 0,
+            }),
+            tmp.path().to_path_buf(),
+            ConnectionMode::ReadOnly,
+        )
+        .unwrap();
+        db.finalize_setup(setup.setup_id).unwrap();
+
+        // A Public preview lands first without granting release consent. The
+        // older Private observation still carries revision zero and must not
+        // overwrite it or release the runtime.
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({
+                "preview_id": SetupId::new().to_string(),
+                "visibility": "public",
+                "visibility_revision": 0,
+            }),
+            tmp.path().to_path_buf(),
+            ConnectionMode::ReadOnly,
+        )
+        .unwrap();
+        assert!(
+            db.record_connected_visibility_if(connection, false, 0, false, || true)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        let setup = db.get_setup_by_connection(connection).unwrap().unwrap();
+        assert_eq!(setup.preview_json.as_ref().unwrap()["visibility"], "public");
+        assert_eq!(
+            setup.preview_json.as_ref().unwrap()["visibility_revision"],
+            1
+        );
+
+        drop(db);
+        let mut db = Db::open(crate::StatePaths::new(tmp.path().to_path_buf())).unwrap();
+        assert!(
+            db.record_connected_visibility_if(connection, false, 0, false, || true)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        let setup = db.get_setup_by_connection(connection).unwrap().unwrap();
+        assert_eq!(setup.preview_json.as_ref().unwrap()["visibility"], "public");
+        assert_eq!(
+            setup.preview_json.as_ref().unwrap()["visibility_revision"],
+            1
+        );
+        let connection = db.get_connection(account, connection).unwrap().unwrap();
+        assert_eq!(connection.config_json["visibility"], "public");
+        assert_eq!(connection.config_json["visibility_revision"], 1);
+        assert!(
+            connection
+                .config_json
+                .get("accepted_visibility_revision")
+                .is_none()
+        );
+        assert_eq!(
+            connection.config_json["public_consent_required"], true,
+            "the rejected Private replay leaves a durable release block after reopen"
+        );
+    }
+
+    #[test]
+    fn held_connected_preview_cannot_overwrite_newer_public_replay() {
+        let (tmp, mut db, account, setup) = previewed();
+        let connection = setup.connection_id;
+        let root = tmp.path().to_path_buf();
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({
+                "preview_id": SetupId::new().to_string(),
+                "root_item_id": ItemId::new().to_string(),
+                "visibility": "private",
+                "visibility_revision": 0,
+            }),
+            root.clone(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+        db.finalize_setup(setup.setup_id).unwrap();
+        let held_private = serde_json::json!({
+            "preview_id": SetupId::new().to_string(),
+            "root_item_id": db.get_setup(setup.setup_id).unwrap().unwrap()
+                .preview_json.unwrap()["root_item_id"].clone(),
+            "visibility": "private",
+            "visibility_revision": 0,
+        });
+
+        assert!(
+            db.record_connected_visibility_if(connection, true, 0, true, || true)
+                .unwrap()
+                .1
+                .is_some()
+        );
+        assert!(
+            db.attach_setup_preview_guarded(
+                setup.setup_id,
+                None,
+                held_private,
+                root.clone(),
+                ConnectionMode::Writable,
+            )
+            .unwrap()
+            .is_none(),
+            "the held Private preview loses the worker-side visibility CAS"
+        );
+        let current = db.get_setup(setup.setup_id).unwrap().unwrap();
+        assert_eq!(
+            current.preview_json.as_ref().unwrap()["visibility"],
+            "public"
+        );
+        assert_eq!(
+            current.preview_json.as_ref().unwrap()["visibility_revision"],
+            1
+        );
+        assert!(
+            db.record_connected_visibility_if(connection, true, 1, true, || true)
+                .unwrap()
+                .1
+                .is_some(),
+            "the next replay still matches the durable revision and succeeds"
+        );
+
+        // A fresh connected preview at the now-current revision is accepted
+        // and itself advances both journal and connection, preventing two
+        // concurrent previews from sharing one visibility observation stamp.
+        let current = db.get_setup(setup.setup_id).unwrap().unwrap();
+        let root_item_id = current.preview_json.as_ref().unwrap()["root_item_id"].clone();
+        let fresh = db
+            .attach_setup_preview_guarded(
+                setup.setup_id,
+                None,
+                serde_json::json!({
+                    "preview_id": SetupId::new().to_string(),
+                    "root_item_id": root_item_id,
+                    "visibility": "public",
+                    "visibility_revision": 2,
+                }),
+                root,
+                ConnectionMode::Writable,
+            )
+            .unwrap()
+            .expect("the fresh preview is current");
+        assert_eq!(
+            fresh.preview_json.as_ref().unwrap()["visibility_revision"],
+            3
+        );
+        assert_eq!(
+            db.get_connection(account, connection)
+                .unwrap()
+                .unwrap()
+                .config_json["visibility_revision"],
+            3
+        );
+    }
+
+    #[test]
+    fn rejected_settings_admission_performs_no_write() {
+        let (_tmp, mut db, account, connection) = connected();
+        let scope = format!("connection/{connection}/paused");
+        db.set_settings(Some(account), &scope, &serde_json::Value::Bool(true), None)
+            .unwrap();
+        let before = db.settings(Some(account), &scope).unwrap().unwrap();
+        assert!(
+            db.set_settings_if(
+                account,
+                &scope,
+                &serde_json::Value::Bool(false),
+                Some(before.revision),
+                || false,
+            )
+            .unwrap()
+            .is_none()
+        );
+        let after = db.settings(Some(account), &scope).unwrap().unwrap();
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(after.value_json, serde_json::Value::Bool(true));
+    }
+
+    #[test]
+    fn status_evidence_reads_one_baseline_and_scan_snapshot() {
+        let (_tmp, mut db, account, connection) = connected();
+        let commit = hfdrive_core::ids::CommitId::from_uuid(uuid::Uuid::new_v4()).unwrap();
+        db.set_baseline(account, connection, BaselineKind::Observed, Some(commit))
+            .unwrap();
+        db.begin_scan(account, connection, "status-volume", "status-journal")
+            .unwrap();
+        let expected_scan = db.complete_scan(account, connection, Some(17)).unwrap();
+
+        let evidence = db.status_evidence(account, connection).unwrap();
+        assert_eq!(evidence.baseline, db.baseline(account, connection).unwrap());
+        assert_eq!(evidence.scan, Some(expected_scan));
+    }
+
+    #[test]
+    fn aggregate_counts_keep_pending_files_and_upload_bytes_in_one_snapshot() {
+        let (_tmp, mut db, account, connection) = connected();
+        let item = ItemId::new();
+        let operation = OperationId::new();
+        let snapshot = SnapshotId::new();
+        {
+            let conn = db.account_conn(account).unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            tx.execute(
+                "INSERT INTO items (connection_id, item_id, parent_id, name, name_key, kind, revision, content_version_id, deleted, metadata_json)
+                 VALUES (?1, ?2, NULL, 'pending.txt', 'pending.txt', 'file', ?3, NULL, 0, '{}')",
+                params![connection.as_bytes().as_slice(), item.as_bytes().as_slice(), operation.as_bytes().as_slice()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO snapshots (connection_id, snapshot_id, path, size, sha256, status, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 'pending.snap', 4096, NULL, 'ready', 1, 1)",
+                params![connection.as_bytes().as_slice(), snapshot.as_bytes().as_slice()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO outbox (connection_id, operation_id, item_id, observed_generation, intent_json, state, snapshot_id, retry_class, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, 1, '{}', 'snapshot_ready', ?4, 'none', 1, 1)",
+                params![
+                    connection.as_bytes().as_slice(),
+                    operation.as_bytes().as_slice(),
+                    item.as_bytes().as_slice(),
+                    snapshot.as_bytes().as_slice(),
+                ],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let (work, storage) = db.aggregate_counts(account, connection).unwrap();
+        assert_eq!(work.pending_files, 1);
+        assert_eq!(storage.pending_upload_bytes, 4096);
+        db.account_conn(account)
+            .unwrap()
+            .execute(
+                "UPDATE outbox SET state = 'complete' WHERE connection_id = ?1 AND operation_id = ?2",
+                params![connection.as_bytes().as_slice(), operation.as_bytes().as_slice()],
+            )
+            .unwrap();
+        let (work, storage) = db.aggregate_counts(account, connection).unwrap();
+        assert_eq!(work.pending_files, 0);
+        assert_eq!(storage.pending_upload_bytes, 0);
+    }
+
+    fn create_row(
+        connection: ConnectionId,
+        action_id: ActionId,
+        item_id: ItemId,
+        target: &str,
+    ) -> LocalAction {
+        LocalAction {
+            connection_id: connection,
+            action_id,
+            item_id: Some(item_id),
+            kind: LocalActionKind::CreatePlaceholder,
+            expected_file_id: None,
+            expected_generation: None,
+            expected_usn: None,
+            old_version: None,
+            new_version: None,
+            source_path: None,
+            target_path: Some(PathBuf::from(target)),
+            recovery_path: None,
+            state: LocalActionState::Pending,
+        }
+    }
+
+    fn rename_row(
+        connection: ConnectionId,
+        action_id: ActionId,
+        item_id: ItemId,
+        target: &str,
+    ) -> LocalAction {
+        LocalAction {
+            kind: LocalActionKind::Rename,
+            source_path: Some(PathBuf::from("old.txt")),
+            ..create_row(connection, action_id, item_id, target)
+        }
+    }
+
+    /// Sets one journaled row's creation evidence explicitly, so tests hold
+    /// `created_at_ms` relationships instead of racing the clock.
+    fn set_created_at(db: &mut Db, account: AccountKey, action_id: ActionId, created_at_ms: u64) {
+        db.account_conn(account)
+            .unwrap()
+            .execute(
+                "UPDATE local_actions SET created_at_ms = ?2 WHERE action_id = ?1",
+                params![
+                    action_id.as_bytes().as_slice(),
+                    schema::checked_i64(created_at_ms).unwrap()
+                ],
+            )
+            .unwrap();
+    }
+
+    fn agreement_row(
+        connection: &ConnectionRecord,
+        path: &str,
+        pending: Option<Option<String>>,
+    ) -> PathAgreementRow {
+        use hfdrive_core::path_agreement::{
+            AgreedDeletion, AgreedState, AgreementBinding, DesiredState, PathAgreement,
+            PendingTransition, TransitionEvidence, TransitionKind,
+        };
+        let path = OrdinaryPath::new(path.to_owned()).unwrap();
+        let record = PathAgreement {
+            schema_version: hfdrive_core::format::SCHEMA_VERSION,
+            revision: 1,
+            binding: AgreementBinding {
+                owner_id: connection.binding.bucket.owner_id.clone(),
+                bucket_id: connection.binding.bucket.bucket_id.clone(),
+                workspace_id: connection.binding.workspace_id,
+                root_id: ItemId::new(),
+            },
+            path: path.clone(),
+            agreed: AgreedState::Deleted(AgreedDeletion {
+                item_id: ItemId::new(),
+                revision: OperationId::new(),
+            }),
+            pending: pending.map(|manual_action| PendingTransition {
+                operation_id: OperationId::new(),
+                kind: TransitionKind::Delete,
+                desired: DesiredState::Deleted,
+                evidence: TransitionEvidence {
+                    candidate: None,
+                    destination: None,
+                },
+                intent: None,
+                manual_action,
+            }),
+        };
+        let record_json =
+            String::from_utf8(hfdrive_core::path_agreement::to_bytes(&record).unwrap()).unwrap();
+        PathAgreementRow {
+            connection_id: connection.connection_id,
+            path_hash: hfdrive_core::path_agreement::path_hash(&path),
+            path,
+            record_json,
+            revision: 1,
+            remote_etag: None,
+            staging_json: None,
+        }
+    }
+
+    fn set_agreement_created_at(
+        db: &mut Db,
+        account: AccountKey,
+        row: &PathAgreementRow,
+        created_at_ms: u64,
+    ) {
+        db.account_conn(account).unwrap().execute(
+            "UPDATE path_agreements SET created_at_ms = ?3 WHERE connection_id = ?1 AND path_hash = ?2",
+            params![
+                row.connection_id.as_bytes().as_slice(),
+                row.path_hash.as_bytes().as_slice(),
+                schema::checked_i64(created_at_ms).unwrap(),
+            ],
+        ).unwrap();
+    }
+
+    fn replayed(actions: &[LocalAction]) -> Vec<ActionId> {
+        actions.iter().map(|action| action.action_id).collect()
+    }
+
+    #[test]
+    fn manual_actions_are_filtered_ordered_and_bounded_in_sqlite() {
+        let (_tmp, mut db, account, connection) = connected();
+        let record = db.get_connection(account, connection).unwrap().unwrap();
+
+        // Settled rows and a page's worth of earlier automatic transitions
+        // must not consume the manual-action limit or require provider paging.
+        for index in 0..30 {
+            let settled = agreement_row(&record, &format!("settled/{index}.txt"), None);
+            db.insert_path_agreement(account, &settled).unwrap();
+            set_agreement_created_at(&mut db, account, &settled, 0);
+            let automatic = agreement_row(&record, &format!("automatic/{index}.txt"), Some(None));
+            db.insert_path_agreement(account, &automatic).unwrap();
+            set_agreement_created_at(&mut db, account, &automatic, 1);
+        }
+
+        let mut expected = Vec::new();
+        for index in 0..30u64 {
+            let action = format!("Remove manual/{index}.txt in the Hub");
+            let manual = agreement_row(
+                &record,
+                &format!("manual/{index}.txt"),
+                Some(Some(action.clone())),
+            );
+            db.insert_path_agreement(account, &manual).unwrap();
+            let created_at_ms = 50 + index / 10;
+            set_agreement_created_at(&mut db, account, &manual, created_at_ms);
+            expected.push((created_at_ms, manual.path_hash, action));
+        }
+        expected.sort_by(|left, right| (left.0, left.1).cmp(&(right.0, right.1)));
+        expected.truncate(25);
+
+        let rows = db
+            .list_pending_manual_path_agreements(account, connection, 25)
+            .unwrap();
+        assert_eq!(rows.len(), 25);
+        let actual = rows
+            .into_iter()
+            .map(|row| {
+                let decoded =
+                    hfdrive_core::path_agreement::from_bytes(row.row.record_json.as_bytes())
+                        .unwrap();
+                let action = decoded
+                    .pending
+                    .and_then(|pending| pending.manual_action)
+                    .unwrap();
+                (row.created_at_ms, row.row.path_hash, action)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        assert!(
+            db.list_pending_manual_path_agreements(account, connection, 0)
+                .is_err()
+        );
+    }
+
+    /// The manual page runs on the `path_agreements_pending_manual` partial
+    /// index alone: an ordered index search bounded by the display limit, not
+    /// a walk of the all-pending index and not a sort of the backlog. An
+    /// automatic backlog well beyond the bound stays invisible to the page.
+    #[test]
+    fn manual_lookup_uses_the_partial_index_with_a_large_automatic_backlog() {
+        let (_tmp, mut db, account, connection) = connected();
+        let record = db.get_connection(account, connection).unwrap().unwrap();
+
+        // A backlog well beyond the display bound: settled rows and automatic
+        // transitions, all older than the manual rows.
+        for index in 0..25u64 {
+            let settled = agreement_row(&record, &format!("settled/{index}.txt"), None);
+            db.insert_path_agreement(account, &settled).unwrap();
+            set_agreement_created_at(&mut db, account, &settled, 0);
+        }
+        for index in 0..90u64 {
+            let automatic = agreement_row(&record, &format!("automatic/{index}.txt"), Some(None));
+            db.insert_path_agreement(account, &automatic).unwrap();
+            set_agreement_created_at(&mut db, account, &automatic, 1);
+        }
+
+        let mut expected = Vec::new();
+        for index in 0..3u64 {
+            let action = format!("Remove manual/{index}.txt in the Hub");
+            let manual = agreement_row(
+                &record,
+                &format!("manual/{index}.txt"),
+                Some(Some(action.clone())),
+            );
+            db.insert_path_agreement(account, &manual).unwrap();
+            set_agreement_created_at(&mut db, account, &manual, 100 + index);
+            expected.push((100 + index, manual.path_hash, action));
+        }
+
+        // The plan of the exact executed statement: an ordered search of the
+        // manual partial index, never the all-pending index and never a sort.
+        let plan: Vec<String> = {
+            let conn = db.account_conn(account).unwrap();
+            let mut stmt = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    pending_manual_path_agreements_sql()
+                ))
+                .unwrap();
+            stmt.query_map(params![connection.as_bytes().as_slice(), 25i64], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+        assert!(
+            plan.iter()
+                .any(|detail| detail.contains("USING INDEX path_agreements_pending_manual")),
+            "the manual page must run on the manual partial index, plan: {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|detail| detail.contains("USING INDEX path_agreements_pending (")),
+            "the manual page must not walk every pending transition, plan: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|detail| detail.contains("TEMP B-TREE")),
+            "the partial index must supply the (created_at_ms, path_hash) order, plan: {plan:?}"
+        );
+
+        let rows = db
+            .list_pending_manual_path_agreements(account, connection, 25)
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            3,
+            "backlog rows must not consume the display bound"
+        );
+        let actual = rows
+            .into_iter()
+            .map(|row| {
+                let decoded =
+                    hfdrive_core::path_agreement::from_bytes(row.row.record_json.as_bytes())
+                        .unwrap();
+                let action = decoded
+                    .pending
+                    .and_then(|pending| pending.manual_action)
+                    .unwrap();
+                (row.created_at_ms, row.row.path_hash, action)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+
+    /// A pending parent create must replay before its descendant even when
+    /// the child journaled first with an explicitly older `created_at_ms`:
+    /// the ancestor create is promoted into the descendant's slot while the
+    /// unrelated create and rename between them keep their exact slots.
+    #[test]
+    fn a_parent_create_replays_before_a_descendant_with_an_older_timestamp() {
+        let (_tmp, mut db, account, connection) = connected();
+        let child_action: ActionId = "00000000-0000-4000-8000-000000000002".parse().unwrap();
+        let parent_action: ActionId = "00000000-0000-4000-8000-000000000003".parse().unwrap();
+        let other_action: ActionId = "00000000-0000-4000-8000-000000000004".parse().unwrap();
+        let rename_id: ActionId = "00000000-0000-4000-8000-000000000005".parse().unwrap();
+        db.record_local_action(
+            account,
+            &create_row(
+                connection,
+                child_action,
+                "00000000-0000-4000-8000-000000000002".parse().unwrap(),
+                "docs/leaf.txt",
+            ),
+        )
+        .unwrap();
+        db.record_local_action(
+            account,
+            &create_row(
+                connection,
+                other_action,
+                "00000000-0000-4000-8000-000000000004".parse().unwrap(),
+                "misc/other.txt",
+            ),
+        )
+        .unwrap();
+        db.record_local_action(
+            account,
+            &rename_row(
+                connection,
+                rename_id,
+                "00000000-0000-4000-8000-000000000005".parse().unwrap(),
+                "moved.txt",
+            ),
+        )
+        .unwrap();
+        db.record_local_action(
+            account,
+            &create_row(
+                connection,
+                parent_action,
+                "00000000-0000-4000-8000-000000000003".parse().unwrap(),
+                "docs",
+            ),
+        )
+        .unwrap();
+        // The child is explicitly older than the parent it depends on.
+        set_created_at(&mut db, account, child_action, 1_000);
+        set_created_at(&mut db, account, other_action, 1_500);
+        set_created_at(&mut db, account, rename_id, 1_750);
+        set_created_at(&mut db, account, parent_action, 2_000);
+        let expected = vec![parent_action, other_action, rename_id, child_action];
+        for actions in [
+            db.pending_local_actions(account, connection).unwrap(),
+            db.list_local_actions(account, connection, None).unwrap(),
+        ] {
+            assert_eq!(replayed(&actions), expected);
+        }
+    }
+
+    /// Parent-first replay must not need registry rows: with tied creation
+    /// timestamps — where the `(created_at_ms, action_id)` cursor alone would
+    /// name the child first — the journaled target paths order the parent
+    /// ahead of its child, and the activity projection keeps its existing
+    /// cursor order untouched.
+    #[test]
+    fn tied_timestamp_creates_replay_parents_first_without_registry_rows() {
+        let (_tmp, mut db, account, connection) = connected();
+        // Fixed ids: the child sorts before the parent by item and action id.
+        let child_action: ActionId = "00000000-0000-4000-8000-000000000002".parse().unwrap();
+        let parent_action: ActionId = "00000000-0000-4000-8000-000000000003".parse().unwrap();
+        db.record_local_action(
+            account,
+            &create_row(
+                connection,
+                child_action,
+                "00000000-0000-4000-8000-000000000002".parse().unwrap(),
+                "docs/leaf.txt",
+            ),
+        )
+        .unwrap();
+        db.record_local_action(
+            account,
+            &create_row(
+                connection,
+                parent_action,
+                "00000000-0000-4000-8000-000000000003".parse().unwrap(),
+                "docs",
+            ),
+        )
+        .unwrap();
+        set_created_at(&mut db, account, child_action, 1_000);
+        set_created_at(&mut db, account, parent_action, 1_000);
+        // No `items` rows exist: registry ancestry can prove nothing, and the
+        // journaled target paths must carry the whole order.
+        for actions in [
+            db.pending_local_actions(account, connection).unwrap(),
+            db.list_local_actions(account, connection, None).unwrap(),
+        ] {
+            assert_eq!(replayed(&actions), vec![parent_action, child_action]);
+        }
+        let rows = db.list_action_rows(account, connection, None, 10).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.action.action_id)
+                .collect::<Vec<_>>(),
+            vec![child_action, parent_action],
+            "the activity projection keeps its (created_at_ms, action_id) cursor order"
+        );
+    }
+
+    /// Unfiltered history and execution reads order historical creates from
+    /// the journaled target paths alone. With the item registry dropped (an
+    /// `item_ancestry` walk now fails outright) the reads still succeed and
+    /// settle parents first, so N completed creates trigger no N ancestry
+    /// queries.
+    #[test]
+    fn completed_creates_replay_without_registry_ancestry_queries() {
+        let (_tmp, mut db, account, connection) = connected();
+        // Deepest first, each journaled strictly later than its descendant:
+        // creation order alone is child-first throughout.
+        let paths = ["a/b/c/d/e", "a/b/c/d", "a/b/c", "a/b", "a", "a/x/y", "a/x"];
+        let mut journaled = Vec::new();
+        for (index, path) in paths.iter().enumerate() {
+            let row = create_row(connection, ActionId::new(), ItemId::new(), path);
+            db.record_local_action(account, &row).unwrap();
+            // The `a/x` rows stay pending for the execution read below.
+            if !matches!(*path, "a/x" | "a/x/y") {
+                db.complete_local_action(
+                    account,
+                    connection,
+                    row.action_id,
+                    LocalActionState::Applied,
+                    None,
+                )
+                .unwrap();
+            }
+            set_created_at(
+                &mut db,
+                account,
+                row.action_id,
+                1_000 + u64::try_from(index).unwrap() * 100,
+            );
+            journaled.push(row.action_id);
+        }
+        // Poison the registry: any ancestry walk would now fail, so reads
+        // that still order correctly issue zero statements against `items`.
+        db.account_conn(account)
+            .unwrap()
+            .execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE items;")
+            .unwrap();
+        assert!(
+            db.item_ancestry(account, connection, ItemId::new())
+                .is_err(),
+            "the registry poison must bite any ancestry walk"
+        );
+        let history = db.list_local_actions(account, connection, None).unwrap();
+        assert_eq!(
+            replayed(&history),
+            vec![
+                journaled[4], // a
+                journaled[3], // a/b
+                journaled[2], // a/b/c
+                journaled[1], // a/b/c/d
+                journaled[0], // a/b/c/d/e
+                journaled[6], // a/x
+                journaled[5], // a/x/y
+            ]
+        );
+        let pending = db.pending_local_actions(account, connection).unwrap();
+        assert_eq!(replayed(&pending), vec![journaled[6], journaled[5]]);
+    }
+
+    #[test]
+    fn dispatched_binding_survives_credential_replacement_and_success_confirmation() {
+        let (tmp, mut db, account, setup) = previewed();
+        let root = tmp.path().to_path_buf();
+        let preview_id = SetupId::new();
+        let root_item = ItemId::new();
+        let bootstrap = serde_json::json!({
+            "operation_id": OperationId::new().to_string(),
+            "commit_id": CommitId::new().to_string(),
+            "generation_id": GenerationId::new().to_string(),
+            "probe_run_id": GenerationId::new().to_string(),
+            "author_device_id": hfdrive_core::ids::DeviceId::new().to_string(),
+            "created_at": "2026-12-03T00:00:00Z",
+        });
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({
+                "preview_id": preview_id.to_string(),
+                "evidence_generation": 0,
+                "established": false,
+                "enable": true,
+                "binding_observed": false,
+                "root_item_id": root_item.to_string(),
+                "bootstrap": bootstrap,
+            }),
+            root.clone(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+        db.record_setup_credentials(setup.setup_id, CredentialRef("s3-old".to_owned()))
+            .unwrap();
+        let create_operation = OperationId::new();
+        assert!(
+            db.dispatch_setup_binding(setup.setup_id, preview_id, 1, create_operation)
+                .unwrap()
+                .is_some()
+        );
+
+        // The replacement lands while the guarded PUT is outstanding. It
+        // invalidates consent, not the immutable dispatched identity.
+        db.record_setup_credentials(setup.setup_id, CredentialRef("s3-new".to_owned()))
+            .unwrap();
+        let replaced = db.get_setup(setup.setup_id).unwrap().unwrap();
+        let preview = replaced.preview_json.as_ref().unwrap();
+        assert_eq!(preview["preview_id"], serde_json::Value::Null);
+        assert_eq!(preview["binding_dispatched"], true);
+        assert_eq!(preview["root_item_id"], root_item.to_string());
+        assert_eq!(preview["bootstrap"], bootstrap);
+
+        // The successful PUT's confirmation is not fenced to retired consent.
+        db.confirm_setup_binding(setup.setup_id).unwrap();
+        let delayed = db
+            .attach_setup_preview_guarded(
+                setup.setup_id,
+                None,
+                serde_json::json!({
+                    "preview_id": SetupId::new().to_string(),
+                    "evidence_generation": 2,
+                    "established": false,
+                    "enable": true,
+                    "binding_observed": false,
+                    "root_item_id": root_item.to_string(),
+                    "bootstrap": bootstrap,
+                }),
+                root,
+                ConnectionMode::Writable,
+            )
+            .unwrap()
+            .unwrap();
+        let retained = delayed.preview_json.unwrap();
+        assert_eq!(retained["binding_confirmed"], true);
+        assert_eq!(retained["binding_dispatched"], true);
+        assert_eq!(retained["bootstrap"], bootstrap);
+        assert!(
+            db.get_connection(account, setup.connection_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn second_connect_cannot_claim_binding_after_first_confirmation() {
+        let (tmp, mut db, _account, setup) = previewed();
+        let preview_id = SetupId::new();
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({
+                "preview_id": preview_id.to_string(),
+                "evidence_generation": 0,
+                "binding_observed": false,
+            }),
+            tmp.path().to_path_buf(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+        let first = OperationId::new();
+        let second = OperationId::new();
+        assert!(
+            db.dispatch_setup_binding(setup.setup_id, preview_id, 0, first)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db.dispatch_setup_binding(setup.setup_id, preview_id, 0, second)
+                .unwrap()
+                .is_none(),
+            "the first outstanding claim excludes a second PUT"
+        );
+        db.confirm_setup_binding_create(setup.setup_id, first)
+            .unwrap()
+            .expect("the owning create confirms");
+
+        // Removing the remote key does not rewind durable ownership. The
+        // provider dispatches PUT only after Some, so this second Connect has
+        // no remote effect even with the key now absent.
+        assert!(
+            db.dispatch_setup_binding(setup.setup_id, preview_id, 0, second)
+                .unwrap()
+                .is_none()
+        );
+        let preview = db
+            .get_setup(setup.setup_id)
+            .unwrap()
+            .unwrap()
+            .preview_json
+            .unwrap();
+        assert_eq!(preview["binding_confirmed"], true);
+        assert_eq!(preview["binding_create_claim"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn unanswered_binding_create_is_not_proven_noncreation() {
+        let (tmp, mut db, _account, setup) = previewed();
+        let preview_id = SetupId::new();
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({
+                "preview_id": preview_id.to_string(),
+                "evidence_generation": 0,
+                "binding_observed": false,
+            }),
+            tmp.path().to_path_buf(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+        let interrupted = OperationId::new();
+        db.dispatch_setup_binding(setup.setup_id, preview_id, 0, interrupted)
+            .unwrap()
+            .expect("the create is claimed before its unanswered outcome");
+        db.settle_setup_binding_create(setup.setup_id, interrupted, false)
+            .unwrap()
+            .expect("the unanswered outcome releases only the operation claim");
+        let current = db.get_setup(setup.setup_id).unwrap().unwrap();
+        let preview = current.preview_json.as_ref().unwrap();
+        assert_eq!(preview["binding_create_unanswered"], true);
+        assert_eq!(preview["binding_create_rejected"], false);
+        assert_ne!(preview["binding_confirmed"], true);
+        assert!(
+            db.dispatch_setup_binding(setup.setup_id, preview_id, 0, OperationId::new())
+                .unwrap()
+                .is_none(),
+            "an unanswered create is never relabeled as retryable non-creation"
+        );
+    }
+
+    #[test]
+    fn rejected_binding_create_retries_after_credential_replacement_and_review() {
+        let (tmp, mut db, _account, setup) = previewed();
+        let root = tmp.path().to_path_buf();
+        let preview_id = SetupId::new();
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({
+                "preview_id": preview_id.to_string(),
+                "evidence_generation": 0,
+                "binding_observed": false,
+            }),
+            root.clone(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+        let denied = OperationId::new();
+        db.dispatch_setup_binding(setup.setup_id, preview_id, 0, denied)
+            .unwrap()
+            .expect("the first create is claimed");
+        db.settle_setup_binding_create(setup.setup_id, denied, true)
+            .unwrap()
+            .expect("the 403 settles as proven non-creation");
+        let rejected = db.get_setup(setup.setup_id).unwrap().unwrap();
+        let rejected_preview = rejected.preview_json.as_ref().unwrap();
+        assert_eq!(rejected_preview["binding_create_rejected"], true);
+        assert_eq!(rejected_preview["binding_create_unanswered"], false);
+        assert_ne!(rejected_preview["binding_confirmed"], true);
+
+        db.record_setup_credentials(setup.setup_id, CredentialRef("s3-denied".to_owned()))
+            .unwrap();
+        db.record_setup_credentials(setup.setup_id, CredentialRef("s3-replacement".to_owned()))
+            .unwrap();
+        assert_eq!(
+            db.get_setup(setup.setup_id)
+                .unwrap()
+                .unwrap()
+                .evidence_generation,
+            2
+        );
+        let fresh_id = SetupId::new();
+        let fresh = db
+            .attach_setup_preview_guarded(
+                setup.setup_id,
+                None,
+                serde_json::json!({
+                    "preview_id": fresh_id.to_string(),
+                    "evidence_generation": 2,
+                    "binding_observed": false,
+                }),
+                root,
+                ConnectionMode::Writable,
+            )
+            .unwrap()
+            .expect("the fresh review keeps the same reservation and rejected outcome");
+        assert_eq!(fresh.preview_json.unwrap()["binding_create_rejected"], true);
+
+        let retry = OperationId::new();
+        assert!(
+            db.dispatch_setup_binding(setup.setup_id, fresh_id, 2, retry)
+                .unwrap()
+                .is_some(),
+            "proven non-creation is retryable after fresh review"
+        );
+        assert!(
+            db.settle_setup_binding_create(setup.setup_id, denied, false)
+                .unwrap()
+                .is_none(),
+            "the old denied operation cannot settle the new claim"
+        );
+        db.confirm_setup_binding_create(setup.setup_id, retry)
+            .unwrap()
+            .expect("the replacement credential's create succeeds");
+        let confirmed = db.get_setup(setup.setup_id).unwrap().unwrap();
+        assert_eq!(confirmed.preview_json.unwrap()["binding_confirmed"], true);
+    }
+
+    #[test]
+    fn reverse_completing_binding_preview_cannot_erase_established_head() {
+        let (tmp, mut db, _account, setup) = previewed();
+        let root = tmp.path().to_path_buf();
+        let root_item = ItemId::new();
+        let operation = OperationId::new();
+        let commit = CommitId::new();
+        let generation = GenerationId::new();
+        let bootstrap = serde_json::json!({
+            "operation_id": operation.to_string(),
+            "commit_id": commit.to_string(),
+            "generation_id": generation.to_string(),
+            "probe_run_id": GenerationId::new().to_string(),
+            "author_device_id": hfdrive_core::ids::DeviceId::new().to_string(),
+            "created_at": "2026-12-03T00:00:00Z",
+        });
+        let binding_only = serde_json::json!({
+            "preview_id": SetupId::new().to_string(),
+            "evidence_generation": 0,
+            "established": false,
+            "enable": true,
+            "binding_observed": true,
+            "binding_confirmed": true,
+            "root_item_id": root_item.to_string(),
+            "bootstrap": bootstrap,
+        });
+        db.attach_setup_preview(
+            setup.setup_id,
+            binding_only.clone(),
+            root.clone(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+        let mut with_head = binding_only.clone();
+        with_head["preview_id"] = serde_json::json!(SetupId::new().to_string());
+        with_head["established"] = serde_json::Value::Bool(true);
+        with_head["enable"] = serde_json::Value::Bool(false);
+        with_head["head_generation"] = serde_json::json!(generation.to_string());
+        with_head["head_commit_id"] = serde_json::json!(commit.to_string());
+        db.attach_setup_preview(
+            setup.setup_id,
+            with_head,
+            root.clone(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+
+        // The older observation completes last. It may replace review samples,
+        // but never the established evidence for the same confirmed binding.
+        let mut delayed = binding_only;
+        delayed["preview_id"] = serde_json::json!(SetupId::new().to_string());
+        let current = db
+            .attach_setup_preview(setup.setup_id, delayed, root, ConnectionMode::Writable)
+            .unwrap();
+        let preview = current.preview_json.unwrap();
+        assert_eq!(preview["established"], true);
+        assert_eq!(preview["enable"], false);
+        assert_eq!(preview["head_generation"], generation.to_string());
+        assert_eq!(preview["head_commit_id"], commit.to_string());
+        assert_eq!(preview["binding_confirmed"], true);
+    }
+
+    #[test]
+    fn delayed_empty_preview_cannot_erase_head_only_review() {
+        let (tmp, mut db, _account, setup) = previewed();
+        let root = tmp.path().to_path_buf();
+        let generation = GenerationId::new();
+        let commit = CommitId::new();
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({
+                "preview_id": SetupId::new().to_string(),
+                "evidence_generation": 0,
+                "enable": false,
+                "established": true,
+                "binding_observed": false,
+                "binding_confirmed": false,
+                "binding_dispatched": false,
+                "head_generation": generation.to_string(),
+                "head_commit_id": commit.to_string(),
+            }),
+            root.clone(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+
+        let delayed = db
+            .attach_setup_preview(
+                setup.setup_id,
+                serde_json::json!({
+                    "preview_id": SetupId::new().to_string(),
+                    "evidence_generation": 0,
+                    "enable": true,
+                    "established": false,
+                    "binding_observed": false,
+                    "binding_confirmed": false,
+                    "binding_dispatched": false,
+                }),
+                root,
+                ConnectionMode::Writable,
+            )
+            .unwrap();
+        let preview = delayed.preview_json.unwrap();
+        assert_eq!(preview["established"], true);
+        assert_eq!(preview["enable"], false);
+        assert_eq!(preview["head_generation"], generation.to_string());
+        assert_eq!(preview["head_commit_id"], commit.to_string());
+    }
+
+    #[test]
+    fn read_only_registration_does_not_freeze_peer_completed_binding() {
+        let (tmp, mut db, account, setup) = previewed();
+        let root = tmp.path().to_path_buf();
+        let root_item = ItemId::new();
+        let generation = GenerationId::new();
+        let commit = CommitId::new();
+        let invented = serde_json::json!({"operation_id": OperationId::new().to_string()});
+        // Model the legacy marker inferred solely from read-only registration:
+        // no binding was observed, yet the old preview called it confirmed and
+        // dispatched. Those bits must not freeze the invented bootstrap below.
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({
+                "preview_id": SetupId::new().to_string(),
+                "evidence_generation": 0,
+                "enable": false,
+                "established": true,
+                "binding_observed": false,
+                "binding_confirmed": true,
+                "binding_dispatched": true,
+                "root_item_id": root_item.to_string(),
+                "bootstrap": invented,
+                "head_generation": generation.to_string(),
+                "head_commit_id": commit.to_string(),
+            }),
+            root.clone(),
+            ConnectionMode::ReadOnly,
+        )
+        .unwrap();
+        db.finalize_setup(setup.setup_id).unwrap();
+        assert!(
+            db.get_connection(account, setup.connection_id)
+                .unwrap()
+                .is_some()
+        );
+
+        let peer = serde_json::json!({
+            "operation_id": OperationId::new().to_string(),
+            "commit_id": CommitId::new().to_string(),
+        });
+        let reviewed = db
+            .attach_setup_preview_guarded(
+                setup.setup_id,
+                None,
+                serde_json::json!({
+                    "preview_id": SetupId::new().to_string(),
+                    "evidence_generation": 0,
+                    "enable": false,
+                    "established": true,
+                    "binding_observed": true,
+                    "binding_confirmed": false,
+                    "binding_dispatched": false,
+                    "root_item_id": root_item.to_string(),
+                    "bootstrap": peer,
+                    "head_generation": generation.to_string(),
+                    "head_commit_id": commit.to_string(),
+                }),
+                root,
+                ConnectionMode::ReadOnly,
+            )
+            .unwrap()
+            .expect("the real peer binding is not rejected as a replacement of invented IDs");
+        let preview = reviewed.preview_json.unwrap();
+        assert_eq!(preview["bootstrap"], peer);
+        assert_ne!(preview["binding_confirmed"], true);
+        assert_ne!(preview["binding_dispatched"], true);
+    }
+
+    #[test]
+    fn visibility_journal_and_connection_gate_survive_mirror_crash_together() {
+        let (tmp, mut db, account, connection) = connected();
+        let setup = db.get_setup_by_connection(connection).unwrap().unwrap();
+        db.attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({
+                "preview_id": SetupId::new().to_string(),
+                "root_item_id": ItemId::new().to_string(),
+                "visibility": "private",
+            }),
+            tmp.path().to_path_buf(),
+            ConnectionMode::Writable,
+        )
+        .unwrap();
+        db.finalize_setup(setup.setup_id).unwrap();
+        db.control
+            .execute(
+                "CREATE TRIGGER fail_public_visibility_mirror BEFORE UPDATE ON setup_registry \
+                 BEGIN SELECT RAISE(FAIL, 'injected visibility mirror crash'); END",
+                [],
+            )
+            .unwrap();
+
+        // The account transaction contains both authoritative rows. Failure
+        // at the first control mirror therefore cannot split their visibility.
+        assert!(
+            db.record_connected_visibility_if(connection, true, 1, false, || true)
+                .is_err()
+        );
+        let setup = db.get_setup_by_connection(connection).unwrap().unwrap();
+        assert!(!setup.control_committed);
+        assert_eq!(setup.preview_json.as_ref().unwrap()["visibility"], "public");
+        let gated = db.get_connection(account, connection).unwrap().unwrap();
+        assert_eq!(gated.config_json["visibility"], "public");
+        assert_eq!(gated.config_json["public_consent_required"], true);
+        db.control
+            .execute("DROP TRIGGER fail_public_visibility_mirror", [])
+            .unwrap();
+        drop(db);
+
+        let mut reopened = Db::open(crate::StatePaths::new(tmp.path().to_path_buf())).unwrap();
+        let gated = reopened
+            .get_connection(account, connection)
+            .unwrap()
+            .unwrap();
+        assert_eq!(gated.config_json["visibility"], "public");
+        assert_eq!(gated.config_json["public_consent_required"], true);
+        reopened.reconcile_connections().unwrap();
+        let gated = reopened
+            .get_connection(account, connection)
+            .unwrap()
+            .unwrap();
+        assert_eq!(gated.config_json["visibility"], "public");
+        assert_eq!(gated.config_json["public_consent_required"], true);
+    }
 }

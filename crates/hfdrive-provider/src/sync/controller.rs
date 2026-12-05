@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use hfdrive_core::ids::{
-    ConnectionId, DeviceId, ItemId, OperationId, UploadId, VersionId, WorkspaceId,
+    ActionId, ConnectionId, DeviceId, ItemId, OperationId, UploadId, VersionId, WorkspaceId,
 };
 use hfdrive_core::reconcile::ReconcileMode;
 use hfdrive_state::{AccountStore, LocalActionState, ObservationFlags, OutboxEntry, OutboxState};
@@ -1781,6 +1781,7 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                         item_id,
                         is_directory,
                         state,
+                        replaces,
                     } => {
                         self.persist_change(
                             item_id,
@@ -1788,6 +1789,7 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                             Some(is_directory),
                             &state,
                             true,
+                            replaces,
                         )
                         .await?;
                     }
@@ -1798,6 +1800,7 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                             None,
                             &state,
                             false,
+                            None,
                         )
                         .await?;
                     }
@@ -1843,7 +1846,14 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
         is_directory: Option<bool>,
         state: &FileState,
         is_create: bool,
+        replaces: Option<ActionId>,
     ) -> Result<(), ()> {
+        // A creation that replaces an interrupted `CreatePlaceholder`
+        // commits as that action's replacement entry: its registry row and
+        // intent commit together under the action's operation, so the requeued
+        // intent path adopts the recorded replacement instead of minting a
+        // second identity.
+        let operation = replaces.and_then(|action| OperationId::from_uuid(*action.as_uuid()).ok());
         let Some(parent) = self.resolve_parent(relative_path).await else {
             return Err(());
         };
@@ -1891,10 +1901,14 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                 } else {
                     hfdrive_state::ItemKind::File
                 },
-                revision: OperationId::new(),
+                revision: operation.unwrap_or_else(OperationId::new),
                 content_version_id: None,
                 deleted: false,
-                metadata_json: serde_json::json!({ "size": state.size, "modified_at": display_timestamp(state.last_write_time_100ns) }),
+                metadata_json: serde_json::json!({
+                    "size": state.size,
+                    "modified_at": display_timestamp(state.last_write_time_100ns),
+                    "file_id": hex::encode(state.identity.file_id),
+                }),
             })
         } else {
             None
@@ -1903,6 +1917,7 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             intent,
             item,
             state.usn.and_then(|usn| u64::try_from(usn).ok()),
+            operation,
         )
         .await
     }
@@ -1925,6 +1940,7 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             },
             None,
             _state.usn.and_then(|usn| u64::try_from(usn).ok()),
+            None,
         )
         .await
     }
@@ -1956,11 +1972,14 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
     }
 
     /// Item identity, generation, and intent commit together before capture.
+    /// A replacement of an interrupted journaled action commits under that
+    /// action's own operation; every other intent gets a fresh one.
     async fn persist_intent(
         &self,
         intent: SyncIntent,
         item: Option<hfdrive_state::ItemRecord>,
         usn: Option<u64>,
+        operation: Option<OperationId>,
     ) -> Result<(), ()> {
         let result = async {
             let base = self
@@ -1970,7 +1989,7 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                 .applied_commit;
             let entry = intent_entry(
                 self.config.connection_id,
-                OperationId::new(),
+                operation.unwrap_or_else(OperationId::new),
                 Some(intent.item_id()),
                 base,
                 None,
@@ -2174,6 +2193,7 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                             SyncIntent::Delete {
                                 item_id: *item.item_id.as_uuid(),
                             },
+                            None,
                             None,
                             None,
                         )
@@ -2614,6 +2634,7 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                 },
                 None,
                 state.usn.and_then(|usn| u64::try_from(usn).ok()),
+                None,
             )
             .await;
     }
@@ -2862,7 +2883,8 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                 }
                 _ => crate::sync::apply::TargetProof::Missing,
             };
-            let installed_update = if action.kind == hfdrive_state::LocalActionKind::UpdatePlaceholder
+            let installed_update = if action.kind
+                == hfdrive_state::LocalActionKind::UpdatePlaceholder
                 && action.new_version.is_some()
             {
                 action.target_path.as_ref().map(|path| {
@@ -2926,47 +2948,46 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             } else {
                 true
             };
-            let decision = if installed_update
-                == Some(crate::sync::apply::TargetProof::JournaledObject)
-            {
-                // CfUpdatePlaceholder installed the selected identity before
-                // completion was durable. Its post-update USN cannot match the
-                // journaled pre-update value; identity plus the same NTFS
-                // object and generation is the exact completion receipt.
-                crate::sync::apply::RecoveryDecision::Done
-            } else if landed_combined_rename && !post_move_proven {
-                // A landed rename without its durable post-move USN cannot
-                // distinguish the move from a later destination edit. Retry
-                // only an untouched source; otherwise preserve the actual
-                // destination as fresh local work instead of accepting it.
-                let source_unchanged = match (&live, expected.as_ref()) {
-                    (crate::sync::apply::Probe::Present(state), Some(expected)) => {
-                        crate::sync::apply::verify_expected(expected, state, generation)
+            let decision =
+                if installed_update == Some(crate::sync::apply::TargetProof::JournaledObject) {
+                    // CfUpdatePlaceholder installed the selected identity before
+                    // completion was durable. Its post-update USN cannot match the
+                    // journaled pre-update value; identity plus the same NTFS
+                    // object and generation is the exact completion receipt.
+                    crate::sync::apply::RecoveryDecision::Done
+                } else if landed_combined_rename && !post_move_proven {
+                    // A landed rename without its durable post-move USN cannot
+                    // distinguish the move from a later destination edit. Retry
+                    // only an untouched source; otherwise preserve the actual
+                    // destination as fresh local work instead of accepting it.
+                    let source_unchanged = match (&live, expected.as_ref()) {
+                        (crate::sync::apply::Probe::Present(state), Some(expected)) => {
+                            crate::sync::apply::verify_expected(expected, state, generation)
+                        }
+                        _ => false,
+                    };
+                    if source_unchanged {
+                        crate::sync::apply::RecoveryDecision::Retry
+                    } else {
+                        crate::sync::apply::RecoveryDecision::Requeue
                     }
-                    _ => false,
-                };
-                if source_unchanged {
+                } else if matches!(
+                    intermediate,
+                    Some(
+                        crate::sync::apply::TargetProof::JournaledObject
+                            | crate::sync::apply::TargetProof::Unreadable
+                    )
+                ) {
                     crate::sync::apply::RecoveryDecision::Retry
                 } else {
-                    crate::sync::apply::RecoveryDecision::Requeue
-                }
-            } else if matches!(
-                intermediate,
-                Some(
-                    crate::sync::apply::TargetProof::JournaledObject
-                        | crate::sync::apply::TargetProof::Unreadable
-                )
-            ) {
-                crate::sync::apply::RecoveryDecision::Retry
-            } else {
-                crate::sync::apply::classify_recovered(
-                    action.kind,
-                    expected.as_ref(),
-                    &live,
-                    generation,
-                    target,
-                )
-            };
+                    crate::sync::apply::classify_recovered(
+                        action.kind,
+                        expected.as_ref(),
+                        &live,
+                        generation,
+                        target,
+                    )
+                };
             match decision {
                 crate::sync::apply::RecoveryDecision::Done => {
                     let mut echo = self.echo.lock().await;
@@ -4579,6 +4600,323 @@ mod tests {
         );
         cancel.cancel();
         runtime.disconnect().await.unwrap();
+        fixture.state.close().await.unwrap();
+    }
+
+    /// The crash window between `persist_plan_records` durably recording a
+    /// remote create-target registry row and its filesystem effects: startup
+    /// recovery requeues the refused creation, and discovery must record the
+    /// plain local occupant as a separate local creation (a fresh item with
+    /// its own payload), never as the create target's content. The fresh
+    /// Create commits as the interrupted action's replacement, so the requeued
+    /// intent path adopts it instead of minting a second identity.
+    #[tokio::test]
+    async fn startup_scan_of_requeued_first_attach_create_mints_a_new_item() {
+        let fixture = crate::sync::test_support::connection_fixture().await;
+        // The remote create target's registry row, as persist_target_records
+        // records it before any effect.
+        let target = ItemId::new();
+        fixture
+            .account
+            .upsert_item(hfdrive_state::ItemRecord {
+                connection_id: fixture.connection,
+                item_id: target,
+                parent_id: Some(fixture.root_item),
+                name: "collide.txt".to_owned(),
+                name_key: "collide.txt".to_owned(),
+                kind: hfdrive_state::ItemKind::File,
+                revision: OperationId::new(),
+                content_version_id: Some(VersionId::new()),
+                deleted: false,
+                metadata_json: serde_json::json!({ "size": 4 }),
+            })
+            .await
+            .unwrap();
+        let action_id = hfdrive_core::ids::ActionId::new();
+        fixture
+            .account
+            .record_local_action(hfdrive_state::LocalAction {
+                connection_id: fixture.connection,
+                action_id,
+                item_id: Some(target),
+                kind: hfdrive_state::LocalActionKind::CreatePlaceholder,
+                expected_file_id: None,
+                expected_generation: None,
+                expected_usn: None,
+                old_version: None,
+                new_version: Some(VersionId::new()),
+                source_path: None,
+                target_path: Some(PathBuf::from("collide.txt")),
+                recovery_path: None,
+                state: LocalActionState::Pending,
+            })
+            .await
+            .unwrap();
+        // The crash: the placeholder never landed and the user's own plain
+        // file occupies the create target.
+        std::fs::write(fixture.root.join("collide.txt"), b"plain local bytes").unwrap();
+        let (runtime, cancel) = unlink_runtime(&fixture);
+        // Startup recovery refuses the occupied creation and requeues it.
+        assert_eq!(runtime.recover_actions().await.unwrap(), 1);
+        assert_eq!(
+            fixture
+                .account
+                .local_action(fixture.connection, action_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            LocalActionState::Requeued
+        );
+        // Windows case variants resolve to the same contested create target.
+        let case_state = hfdrive_windows::filesystem::volume::query_file_state(
+            &fixture.root.join("COLLIDE.TXT"),
+        )
+        .unwrap();
+        assert!(matches!(
+            crate::sync::observe::create_target_occupant(
+                &fixture.account,
+                fixture.connection,
+                fixture.root_item,
+                Path::new("COLLIDE.TXT"),
+                &case_state,
+            )
+            .await,
+            Some(crate::sync::observe::CreateTargetOccupant::FreshCreation {
+                action_id: id,
+            }) if id == action_id
+        ));
+        // Startup discovery resolves the occupant against the requeued
+        // create target.
+        runtime.start_observer().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !runtime.local_ready.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let entries = fixture
+            .account
+            .list_outbox(fixture.connection, None, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            entries.len(),
+            1,
+            "the occupant gets one fresh Create and no content edit"
+        );
+        let entry = entries[0].clone();
+        let created = match parse_intent(&entry).unwrap() {
+            SyncIntent::Create {
+                item_id,
+                kind,
+                content,
+                ..
+            } => {
+                assert_eq!(kind, IntentKind::File);
+                assert!(content.is_some(), "a file creation carries its payload");
+                ItemId::from_uuid(item_id).unwrap()
+            }
+            intent => panic!("the occupant must receive a fresh Create, got {intent:?}"),
+        };
+        assert_ne!(
+            created, target,
+            "the occupant is never the create target's item"
+        );
+        assert_eq!(
+            entry.operation_id,
+            OperationId::from_uuid(*action_id.as_uuid()).unwrap(),
+            "the fresh Create is the interrupted action's replacement"
+        );
+        let item = fixture
+            .account
+            .item(fixture.connection, created)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.parent_id, Some(fixture.root_item));
+        assert_eq!(item.name, "collide.txt");
+        assert_eq!(item.kind, hfdrive_state::ItemKind::File);
+        // The requeued intent path adopts the recorded replacement: it mints
+        // no second identity and never rewrites the entry.
+        assert_eq!(
+            crate::sync::publish::execute_pending_actions(&runtime.round_context(&cancel))
+                .await
+                .unwrap(),
+            crate::sync::publish::LocalActionOutcome {
+                applied: 0,
+                requeued: 1,
+            },
+        );
+        let entries = fixture
+            .account
+            .list_outbox(fixture.connection, None, 100)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].operation_id, entry.operation_id);
+        assert_eq!(entries[0].intent_json, entry.intent_json);
+        assert_eq!(
+            std::fs::read(fixture.root.join("collide.txt")).unwrap(),
+            b"plain local bytes"
+        );
+        // An unchanged scan of the pending replacement is clean evidence,
+        // not another content generation or upload.
+        let unchanged = crate::sync::observe::classify_observation(
+            &fixture.account,
+            fixture.connection,
+            fixture.root_item,
+            &fixture.root,
+            &crate::sync::observe::EchoTable::default(),
+            Path::new("collide.txt"),
+            hfdrive_windows::filesystem::WatchAction::Modified,
+            0,
+        )
+        .await;
+        assert!(matches!(
+            unchanged,
+            crate::sync::observe::Classification::Ignored
+        ));
+        assert_eq!(
+            fixture
+                .account
+                .list_outbox(fixture.connection, None, 100)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        // Once that replacement completes, its historical action must not
+        // capture a later occupant as the replacement item's content.
+        for transition in [
+            hfdrive_state::OutboxTransition::MetadataReady {
+                candidate_commit: hfdrive_core::ids::CommitId::new(),
+                candidate_head_json: serde_json::json!({}),
+                expected_etag: String::new(),
+            },
+            hfdrive_state::OutboxTransition::Published,
+            hfdrive_state::OutboxTransition::LocalApplyPending,
+        ] {
+            fixture
+                .account
+                .transition_outbox(fixture.connection, entry.operation_id, transition)
+                .await
+                .unwrap();
+        }
+        crate::sync::apply::complete_publication(
+            &fixture.account,
+            fixture.connection,
+            entry.operation_id,
+        )
+        .await
+        .unwrap();
+        let unchanged_completed = crate::sync::observe::classify_observation(
+            &fixture.account,
+            fixture.connection,
+            fixture.root_item,
+            &fixture.root,
+            &crate::sync::observe::EchoTable::default(),
+            Path::new("collide.txt"),
+            hfdrive_windows::filesystem::WatchAction::Modified,
+            0,
+        )
+        .await;
+        assert!(matches!(
+            unchanged_completed,
+            crate::sync::observe::Classification::Ignored
+        ));
+        std::fs::write(fixture.root.join("collide.txt"), b"later local bytes").unwrap();
+        let same_object_edit = crate::sync::observe::classify_observation(
+            &fixture.account,
+            fixture.connection,
+            fixture.root_item,
+            &fixture.root,
+            &crate::sync::observe::EchoTable::default(),
+            Path::new("collide.txt"),
+            hfdrive_windows::filesystem::WatchAction::Modified,
+            0,
+        )
+        .await;
+        assert!(matches!(
+            same_object_edit,
+            crate::sync::observe::Classification::ContentChanged { item_id, .. }
+                if item_id == created
+        ));
+        let mut renamed = item.clone();
+        renamed.name = "collide-renamed.txt".to_owned();
+        renamed.name_key = String::from_utf8(hfdrive_core::names::collision_key(&renamed.name))
+            .expect("collision keys are UTF-8");
+        fixture.account.upsert_item(renamed).await.unwrap();
+        std::fs::remove_file(fixture.root.join("collide.txt")).unwrap();
+        std::fs::write(fixture.root.join("collide.txt"), b"replacement occupant").unwrap();
+        let later = crate::sync::observe::classify_observation(
+            &fixture.account,
+            fixture.connection,
+            fixture.root_item,
+            &fixture.root,
+            &crate::sync::observe::EchoTable::default(),
+            Path::new("collide.txt"),
+            hfdrive_windows::filesystem::WatchAction::Modified,
+            0,
+        )
+        .await;
+        let (new_item, new_state) = match later {
+            crate::sync::observe::Classification::Created {
+                item_id,
+                is_directory,
+                state,
+                replaces: None,
+            } => {
+                assert_ne!(item_id, created);
+                (item_id, (is_directory, state))
+            }
+            other => panic!("a replaced occupant must be a fresh creation, got {other:?}"),
+        };
+        cancel.cancel();
+        runtime.disconnect().await.unwrap();
+        runtime
+            .persist_change(
+                new_item,
+                Path::new("collide.txt"),
+                Some(new_state.0),
+                &new_state.1,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        let entries_before = fixture
+            .account
+            .list_outbox(fixture.connection, None, 100)
+            .await
+            .unwrap()
+            .len();
+        let unchanged_after_create = crate::sync::observe::classify_observation(
+            &fixture.account,
+            fixture.connection,
+            fixture.root_item,
+            &fixture.root,
+            &crate::sync::observe::EchoTable::default(),
+            Path::new("collide.txt"),
+            hfdrive_windows::filesystem::WatchAction::Modified,
+            0,
+        )
+        .await;
+        assert!(matches!(
+            unchanged_after_create,
+            crate::sync::observe::Classification::Ignored
+        ));
+        assert_eq!(
+            fixture
+                .account
+                .list_outbox(fixture.connection, None, 100)
+                .await
+                .unwrap()
+                .len(),
+            entries_before,
+            "an unchanged post-replacement scan must not duplicate the creation"
+        );
         fixture.state.close().await.unwrap();
     }
 

@@ -284,7 +284,10 @@ impl CatalogView {
             let mut cur = id;
             loop {
                 let Some(state) = map.get(&cur) else {
-                    missing.push(MissingRef::Ancestor { item_id: id, missing: cur });
+                    missing.push(MissingRef::Ancestor {
+                        item_id: id,
+                        missing: cur,
+                    });
                     break;
                 };
                 if !seen.insert(cur) {
@@ -315,7 +318,9 @@ impl CatalogView {
             || !root_state.name.is_empty()
             || root_state.content_version_id.is_some()
         {
-            return Err(ReconcileError::InvalidView("root is not a live empty directory"));
+            return Err(ReconcileError::InvalidView(
+                "root is not a live empty directory",
+            ));
         }
         let mut slots: BTreeSet<(ItemId, Vec<u8>)> = BTreeSet::new();
         for state in map.values() {
@@ -324,9 +329,9 @@ impl CatalogView {
             }
             if let Some(parent) = state.parent_id {
                 names::validate_name(&state.name)?;
-                let parent_state = map
-                    .get(&parent)
-                    .ok_or(ReconcileError::InvalidView("live item under an absent parent"))?;
+                let parent_state = map.get(&parent).ok_or(ReconcileError::InvalidView(
+                    "live item under an absent parent",
+                ))?;
                 if parent_state.deleted || parent_state.kind != ItemKind::Directory {
                     return Err(ReconcileError::InvalidView(
                         "live item under a parent that is not a live directory",
@@ -525,7 +530,8 @@ pub fn conflict_identity(
         Uuid::new_v5(&namespace, &name)
     };
     ConflictIdentity {
-        conflict_id: ConflictId::from_uuid(derive("conflict")).expect("a UUIDv5 result is never nil"),
+        conflict_id: ConflictId::from_uuid(derive("conflict"))
+            .expect("a UUIDv5 result is never nil"),
         copy_item_id: ItemId::from_uuid(derive("conflict-item"))
             .expect("a UUIDv5 result is never nil"),
         recovered_dir_id: ItemId::from_uuid(derive("recovered-dir"))
@@ -977,7 +983,9 @@ fn apply_intents(
     for state in base.iter() {
         map.insert(state.item_id, state.clone());
     }
-    let root = base.root_id().ok_or(ReconcileError::InvalidView("no root"))?;
+    let root = base
+        .root_id()
+        .ok_or(ReconcileError::InvalidView("no root"))?;
     // Digests traceable to a known binding, for echo validation: every
     // committed binding on either side plus every payload captured in this
     // batch, regardless of intent order.
@@ -989,7 +997,9 @@ fn apply_intents(
     }
     for intent in intents {
         let content = match &intent.change {
-            LocalChange::Create { content: Some(c), .. }
+            LocalChange::Create {
+                content: Some(c), ..
+            }
             | LocalChange::Content { content: c }
             | LocalChange::MoveAndContent { content: c, .. } => Some(c),
             _ => None,
@@ -1000,7 +1010,9 @@ fn apply_intents(
     }
     for intent in intents {
         if intent.item_id == root {
-            return Err(ReconcileError::InconsistentIntent("the root item cannot change"));
+            return Err(ReconcileError::InconsistentIntent(
+                "the root item cannot change",
+            ));
         }
         match &intent.change {
             LocalChange::Materialized { state } => {
@@ -1022,7 +1034,12 @@ fn apply_intents(
                 }
                 map.insert(state.item_id, state.clone());
             }
-            LocalChange::Create { parent_id, name, kind, content } => {
+            LocalChange::Create {
+                parent_id,
+                name,
+                kind,
+                content,
+            } => {
                 if intent.origin != LocalOrigin::LocalEdit {
                     return Err(ReconcileError::InconsistentIntent(
                         "creation must come from a local edit",
@@ -1032,9 +1049,12 @@ fn apply_intents(
                     return Err(ReconcileError::InconsistentIntent("duplicate create"));
                 }
                 names::validate_name(name)?;
-                let parent = map.get(parent_id).ok_or(ReconcileError::MissingContext(vec![
-                    MissingRef::Parent { item_id: intent.item_id, missing: *parent_id },
-                ]))?;
+                let parent = map
+                    .get(parent_id)
+                    .ok_or(ReconcileError::MissingContext(vec![MissingRef::Parent {
+                        item_id: intent.item_id,
+                        missing: *parent_id,
+                    }]))?;
                 if parent.deleted || parent.kind != ItemKind::Directory {
                     return Err(ReconcileError::InconsistentIntent(
                         "creation parent is not a live directory",
@@ -1053,7 +1073,7 @@ fn apply_intents(
                     _ => {
                         return Err(ReconcileError::InconsistentIntent(
                             "file creation needs content and directory creation forbids it",
-                        ))
+                        ));
                     }
                 };
                 map.insert(
@@ -1094,9 +1114,11 @@ fn apply_intents(
         // `map` above ends first.
         match &intent.change {
             LocalChange::Content { content } => {
-                let state = map.get_mut(&intent.item_id).ok_or(ReconcileError::MissingContext(
-                    vec![MissingRef::Item { item_id: intent.item_id }],
-                ))?;
+                let state = map
+                    .get_mut(&intent.item_id)
+                    .ok_or(ReconcileError::MissingContext(vec![MissingRef::Item {
+                        item_id: intent.item_id,
+                    }]))?;
                 if state.deleted || state.kind != ItemKind::File {
                     return Err(ReconcileError::InconsistentIntent(
                         "content change needs a live file",
@@ -1110,17 +1132,22 @@ fn apply_intents(
             }
             LocalChange::Move { parent_id, name } => {
                 names::validate_name(name)?;
-                let parent = map.get(parent_id).ok_or(ReconcileError::MissingContext(vec![
-                    MissingRef::Parent { item_id: intent.item_id, missing: *parent_id },
-                ]))?;
+                let parent = map
+                    .get(parent_id)
+                    .ok_or(ReconcileError::MissingContext(vec![MissingRef::Parent {
+                        item_id: intent.item_id,
+                        missing: *parent_id,
+                    }]))?;
                 if parent.deleted || parent.kind != ItemKind::Directory {
                     return Err(ReconcileError::InconsistentIntent(
                         "move target is not a live directory",
                     ));
                 }
-                let state = map.get_mut(&intent.item_id).ok_or(ReconcileError::MissingContext(
-                    vec![MissingRef::Item { item_id: intent.item_id }],
-                ))?;
+                let state = map
+                    .get_mut(&intent.item_id)
+                    .ok_or(ReconcileError::MissingContext(vec![MissingRef::Item {
+                        item_id: intent.item_id,
+                    }]))?;
                 if state.deleted {
                     return Err(ReconcileError::InconsistentIntent("move of a deleted item"));
                 }
@@ -1129,19 +1156,28 @@ fn apply_intents(
                 state.location_operation = intent.operation_id;
                 state.item_revision = intent.operation_id;
             }
-            LocalChange::MoveAndContent { parent_id, name, content } => {
+            LocalChange::MoveAndContent {
+                parent_id,
+                name,
+                content,
+            } => {
                 names::validate_name(name)?;
-                let parent = map.get(parent_id).ok_or(ReconcileError::MissingContext(vec![
-                    MissingRef::Parent { item_id: intent.item_id, missing: *parent_id },
-                ]))?;
+                let parent = map
+                    .get(parent_id)
+                    .ok_or(ReconcileError::MissingContext(vec![MissingRef::Parent {
+                        item_id: intent.item_id,
+                        missing: *parent_id,
+                    }]))?;
                 if parent.deleted || parent.kind != ItemKind::Directory {
                     return Err(ReconcileError::InconsistentIntent(
                         "move target is not a live directory",
                     ));
                 }
-                let state = map.get_mut(&intent.item_id).ok_or(ReconcileError::MissingContext(
-                    vec![MissingRef::Item { item_id: intent.item_id }],
-                ))?;
+                let state = map
+                    .get_mut(&intent.item_id)
+                    .ok_or(ReconcileError::MissingContext(vec![MissingRef::Item {
+                        item_id: intent.item_id,
+                    }]))?;
                 if state.deleted || state.kind != ItemKind::File {
                     return Err(ReconcileError::InconsistentIntent(
                         "content change needs a live file",
@@ -1157,9 +1193,12 @@ fn apply_intents(
                 state.item_revision = intent.operation_id;
             }
             LocalChange::Delete => {
-                let state = map.get(&intent.item_id).ok_or(ReconcileError::MissingContext(vec![
-                    MissingRef::Item { item_id: intent.item_id },
-                ]))?;
+                let Some(state) = map.get(&intent.item_id) else {
+                    // A local-only create can be removed before its payload is
+                    // bound. Both verified catalogs prove there is no remote
+                    // tombstone to publish for that item.
+                    continue;
+                };
                 if state.deleted {
                     // Watcher replay and parent/child removal notifications
                     // can describe an already-applied deletion.
@@ -1186,11 +1225,7 @@ fn apply_intents(
     Ok(map)
 }
 
-fn collect_subtree(
-    map: &BTreeMap<ItemId, ItemState>,
-    root: ItemId,
-    out: &mut Vec<ItemId>,
-) {
+fn collect_subtree(map: &BTreeMap<ItemId, ItemState>, root: ItemId, out: &mut Vec<ItemId>) {
     let mut stack = vec![root];
     let mut seen: BTreeSet<ItemId> = BTreeSet::new();
     while let Some(id) = stack.pop() {
@@ -1228,10 +1263,20 @@ struct Draft {
 
 impl Draft {
     fn plain(state: ItemState) -> Self {
-        Self { state, generated: false, derived: false, conflict_id: None }
+        Self {
+            state,
+            generated: false,
+            derived: false,
+            conflict_id: None,
+        }
     }
     fn generated(state: ItemState, conflict_id: ConflictId) -> Self {
-        Self { state, generated: true, derived: true, conflict_id: Some(conflict_id) }
+        Self {
+            state,
+            generated: true,
+            derived: true,
+            conflict_id: Some(conflict_id),
+        }
     }
 }
 
@@ -1294,7 +1339,9 @@ impl<'s> Builder<'s> {
                 _ => {}
             }
             let content = match &intent.change {
-                LocalChange::Create { content: Some(c), .. }
+                LocalChange::Create {
+                    content: Some(c), ..
+                }
                 | LocalChange::Content { content: c }
                 | LocalChange::MoveAndContent { content: c, .. } => Some(c),
                 _ => None,
@@ -1368,7 +1415,9 @@ impl<'s> Builder<'s> {
         }
         if let (Some(a), Some(c)) = (&b, &l) {
             if a.kind != c.kind {
-                return Err(ReconcileError::InconsistentIntent("item kind changed locally"));
+                return Err(ReconcileError::InconsistentIntent(
+                    "item kind changed locally",
+                ));
             }
         }
         if let (Some(a), Some(c)) = (&b, &r) {
@@ -1425,7 +1474,9 @@ impl<'s> Builder<'s> {
                 Ok(())
             }
             (Some(_), _, None) | (Some(_), None, _) => {
-                Err(ReconcileError::MissingContext(vec![MissingRef::Item { item_id: id }]))
+                Err(ReconcileError::MissingContext(vec![MissingRef::Item {
+                    item_id: id,
+                }]))
             }
         }
     }
@@ -1447,9 +1498,9 @@ impl<'s> Builder<'s> {
             // Local delete versus a committed remote change: the change
             // survives, the deletion is recorded and dropped.
             self.drafts.insert(id, Draft::plain(r.clone()));
-            let del_op = l
-                .deletion_operation
-                .ok_or(ReconcileError::InvalidView("deleted without deletion operation"))?;
+            let del_op = l.deletion_operation.ok_or(ReconcileError::InvalidView(
+                "deleted without deletion operation",
+            ))?;
             self.push_delete_vs_change(id, del_op, &l, &r)?;
             return Ok(());
         }
@@ -1460,9 +1511,9 @@ impl<'s> Builder<'s> {
             merged.deleted = false;
             merged.deletion_operation = None;
             self.drafts.insert(id, Draft::plain(merged));
-            let del_op = r
-                .deletion_operation
-                .ok_or(ReconcileError::InvalidView("deleted without deletion operation"))?;
+            let del_op = r.deletion_operation.ok_or(ReconcileError::InvalidView(
+                "deleted without deletion operation",
+            ))?;
             self.push_delete_vs_change(id, del_op, &r, &l)?;
             return Ok(());
         }
@@ -1524,15 +1575,38 @@ impl<'s> Builder<'s> {
                 l.location_operation,
                 r.location_operation,
             ];
-            let ident = conflict_identity(self.workspace_id, ConflictKind::ContentAndLocation, &[id], &ops);
-            self.push_keep_both(id, ident, ConflictKind::ContentAndLocation, loser, &merged, &ops)?;
+            let ident = conflict_identity(
+                self.workspace_id,
+                ConflictKind::ContentAndLocation,
+                &[id],
+                &ops,
+            );
+            self.push_keep_both(
+                id,
+                ident,
+                ConflictKind::ContentAndLocation,
+                loser,
+                &merged,
+                &ops,
+            )?;
         } else {
             if content_race {
                 let loser = if content_side == Side::Local { &r } else { &l };
                 let ops = [l.content_operation, r.content_operation];
-                let ident =
-                    conflict_identity(self.workspace_id, ConflictKind::ContentDivergence, &[id], &ops);
-                self.push_keep_both(id, ident, ConflictKind::ContentDivergence, loser, &merged, &ops)?;
+                let ident = conflict_identity(
+                    self.workspace_id,
+                    ConflictKind::ContentDivergence,
+                    &[id],
+                    &ops,
+                );
+                self.push_keep_both(
+                    id,
+                    ident,
+                    ConflictKind::ContentDivergence,
+                    loser,
+                    &merged,
+                    &ops,
+                )?;
             }
             if location_race {
                 let loser = if location_side == Side::Local { &r } else { &l };
@@ -1593,7 +1667,12 @@ impl<'s> Builder<'s> {
         survivor: &ItemState,
     ) -> Result<(), ReconcileError> {
         let ops = [del_op, survivor.item_revision];
-        let ident = conflict_identity(self.workspace_id, ConflictKind::DeleteVsChange, &[item_id], &ops);
+        let ident = conflict_identity(
+            self.workspace_id,
+            ConflictKind::DeleteVsChange,
+            &[item_id],
+            &ops,
+        );
         self.conflicts.push(ConflictBuild {
             identity: ident,
             kind: ConflictKind::DeleteVsChange,
@@ -1624,12 +1703,7 @@ impl<'s> Builder<'s> {
         conflict_id: ConflictId,
     ) -> Result<ItemId, ReconcileError> {
         let id = generated.item_id;
-        if let Some(existing) = self
-            .remote
-            .get(id)
-            .or_else(|| self.base.get(id))
-            .cloned()
-        {
+        if let Some(existing) = self.remote.get(id).or_else(|| self.base.get(id)).cloned() {
             let same_claim = existing.kind == generated.kind
                 && !existing.deleted
                 && existing.content_equal(&generated);
@@ -1639,10 +1713,12 @@ impl<'s> Builder<'s> {
                 ));
             }
             // Adopt the committed placement so retries converge.
-            self.drafts.insert(id, Draft::generated(existing, conflict_id));
+            self.drafts
+                .insert(id, Draft::generated(existing, conflict_id));
             return Ok(id);
         }
-        self.drafts.insert(id, Draft::generated(generated, conflict_id));
+        self.drafts
+            .insert(id, Draft::generated(generated, conflict_id));
         Ok(id)
     }
 
@@ -1672,7 +1748,7 @@ impl<'s> Builder<'s> {
                         Some(_) => {
                             return Err(ReconcileError::InvalidView(
                                 "live item under a parent that is not a directory",
-                            ))
+                            ));
                         }
                         None => violations.push(id),
                     },
@@ -1715,7 +1791,8 @@ impl<'s> Builder<'s> {
                 );
                 let place_near = pid;
                 let dir = self.ensure_recovered_dir(ident, place_near, del_ops[0], root)?;
-                let survivor = &mut self.drafts
+                let survivor = &mut self
+                    .drafts
                     .get_mut(&id)
                     .expect("violation item has a draft")
                     .state;
@@ -1749,7 +1826,11 @@ impl<'s> Builder<'s> {
                     .iter_mut()
                     .find(|c| c.identity.conflict_id == ident.conflict_id)
                 {
-                    if !build.sides.iter().any(|side| side.operation_id == survivor_side.operation_id) {
+                    if !build
+                        .sides
+                        .iter()
+                        .any(|side| side.operation_id == survivor_side.operation_id)
+                    {
                         build.sides.push(survivor_side);
                         build.sides = sorted_sides(std::mem::take(&mut build.sides));
                     }
@@ -1762,12 +1843,8 @@ impl<'s> Builder<'s> {
                     .iter()
                     .map(|id| self.drafts[id].state.location_operation)
                     .collect();
-                let ident = conflict_identity(
-                    self.workspace_id,
-                    ConflictKind::CycleMove,
-                    &members,
-                    &ops,
-                );
+                let ident =
+                    conflict_identity(self.workspace_id, ConflictKind::CycleMove, &members, &ops);
                 // The cycle-producing move (greatest location operation) is
                 // not applied; its subtree is preserved under a root-level
                 // recovered directory.
@@ -1778,10 +1855,14 @@ impl<'s> Builder<'s> {
                 let loser_op = self.drafts[&loser].state.location_operation;
                 let recovery_op = self.causal_location_operation(loser, loser_op, &ops)?;
                 let sides = sorted_sides(
-                    members.iter().map(|id| side_of(&self.drafts[id].state)).collect(),
+                    members
+                        .iter()
+                        .map(|id| side_of(&self.drafts[id].state))
+                        .collect(),
                 );
                 let dir = self.ensure_recovered_dir(ident, root, recovery_op, root)?;
-                let survivor = &mut self.drafts
+                let survivor = &mut self
+                    .drafts
                     .get_mut(&loser)
                     .expect("cycle member has a draft")
                     .state;
@@ -1819,7 +1900,8 @@ impl<'s> Builder<'s> {
         }
         if let Some(existing) = self.remote.get(id).or_else(|| self.base.get(id)).cloned() {
             if existing.kind == ItemKind::Directory && !existing.deleted {
-                self.drafts.insert(id, Draft::generated(existing, ident.conflict_id));
+                self.drafts
+                    .insert(id, Draft::generated(existing, ident.conflict_id));
                 return Ok(id);
             }
             return Err(ReconcileError::InconsistentIntent(
@@ -1864,7 +1946,7 @@ impl<'s> Builder<'s> {
             }
             match self.drafts.get(&cur) {
                 Some(d) if !d.state.deleted && d.state.kind == ItemKind::Directory => {
-                    return Ok(cur)
+                    return Ok(cur);
                 }
                 Some(d) => match d.state.parent_id {
                     Some(parent) => cur = parent,
@@ -1888,12 +1970,14 @@ impl<'s> Builder<'s> {
                 .or_default()
                 .push(*id);
         }
-        // Deterministic loser order across all groups.
+        // Deterministic loser order across all groups: exact-name intruders
+        // yield first, then the frozen operation order picks the winner.
         let mut renames: Vec<(ItemId, ItemId, ConflictIdentity)> = Vec::new();
         for ((_, _), mut members) in groups.into_iter().filter(|(_, v)| v.len() > 1) {
             members.sort_by_key(|id| {
                 (
                     self.drafts[id].derived,
+                    self.displaces_committed_name(*id),
                     self.drafts[id].state.location_operation,
                     *id,
                 )
@@ -1987,6 +2071,23 @@ impl<'s> Builder<'s> {
         Ok(())
     }
 
+    /// Whether this draft's exact name spelling is already committed live for
+    /// a **different** item. Taking that name would displace a published
+    /// claim, so such a draft is the intruder of an exact-name contest and
+    /// yields the contested name even when its operation is lower: its claim
+    /// is published under the deterministic conflict name instead, which only
+    /// needs a free key. Claims that merely share one portable collision key
+    /// keep the frozen lower-operation rule.
+    fn displaces_committed_name(&self, id: ItemId) -> bool {
+        let draft = &self.drafts[&id].state;
+        self.remote.iter().any(|state| {
+            state.item_id != id
+                && !state.deleted
+                && state.parent_id == draft.parent_id
+                && state.name == draft.name
+        })
+    }
+
     // -- phase 3.5: NTFS-only collisions -----------------------------------
 
     fn plan_aliases(&mut self) {
@@ -2008,7 +2109,13 @@ impl<'s> Builder<'s> {
                 classes.entry(fold).or_default().push(*id);
             }
             for (_, mut class) in classes.into_iter().filter(|(_, v)| v.len() > 1) {
-                class.sort_by_key(|id| (self.drafts[id].derived, self.drafts[id].state.location_operation, *id));
+                class.sort_by_key(|id| {
+                    (
+                        self.drafts[id].derived,
+                        self.drafts[id].state.location_operation,
+                        *id,
+                    )
+                });
                 for window in class.windows(2) {
                     let (a, b) = (window[0], window[1]);
                     let name_a = self.drafts[&a].state.name.clone();
@@ -2174,7 +2281,11 @@ impl<'s> Builder<'s> {
             let mut tombstones: Vec<ItemId> = Vec::new();
             let mut upserts: Vec<ItemId> = Vec::new();
             for (id, draft) in &self.drafts {
-                if self.remote.get(*id).is_some_and(|old| draft.state.meaningful_equal(old)) {
+                if self
+                    .remote
+                    .get(*id)
+                    .is_some_and(|old| draft.state.meaningful_equal(old))
+                {
                     continue;
                 }
                 if draft.state.deleted {
@@ -2253,7 +2364,9 @@ impl<'s> Builder<'s> {
         if is_new_cause(preferred) {
             return Ok(preferred);
         }
-        causes.iter().copied()
+        causes
+            .iter()
+            .copied()
             .filter(|operation| is_new_cause(*operation))
             .min()
             .ok_or(ReconcileError::NotConverged)
@@ -2265,7 +2378,9 @@ impl<'s> Builder<'s> {
         let parent = state.parent_id;
         let op = state.location_operation;
         let location_op = self.causal_location_operation(
-            demote, op, &[op, state.item_revision, state.content_operation],
+            demote,
+            op,
+            &[op, state.item_revision, state.content_operation],
         )?;
         let side = side_of(state);
         let ident = conflict_identity(
@@ -2499,8 +2614,9 @@ impl<'s> Builder<'s> {
             }
             let local = self.local_map.get(&intent.item_id);
             let remote = self.remote.get(intent.item_id);
-            let satisfied = match (local, remote) {
-                (Some(l), Some(r)) => l.meaningful_equal(r),
+            let satisfied = match (&intent.change, local, remote) {
+                (LocalChange::Delete, None, None) => true,
+                (_, Some(l), Some(r)) => l.meaningful_equal(r),
                 _ => false,
             };
             let conflict = conflicts
@@ -2603,11 +2719,7 @@ fn finalize_revision(change: ChangeKind, new: &ItemState, old: Option<&ItemState
     }
 }
 
-fn detect_cycles(
-    drafts: &BTreeMap<ItemId, Draft>,
-    live: &[ItemId],
-    cycles: &mut Vec<Vec<ItemId>>,
-) {
+fn detect_cycles(drafts: &BTreeMap<ItemId, Draft>, live: &[ItemId], cycles: &mut Vec<Vec<ItemId>>) {
     let mut status: BTreeMap<ItemId, u8> = BTreeMap::new();
     for &start in live {
         if status.get(&start).copied().unwrap_or(0) == 2 {
@@ -2685,7 +2797,16 @@ fn place_one(
             })
         };
         if !available(placed) {
-            place_one(builder, parent, needs, placed, occ, children, order, in_progress)?;
+            place_one(
+                builder,
+                parent,
+                needs,
+                placed,
+                occ,
+                children,
+                order,
+                in_progress,
+            )?;
             if !available(placed) {
                 return Err(None);
             }
@@ -2698,14 +2819,33 @@ fn place_one(
             if placed.contains(&child) {
                 return Err(None);
             }
-            place_one(builder, child, needs, placed, occ, children, order, in_progress)?;
+            place_one(
+                builder,
+                child,
+                needs,
+                placed,
+                occ,
+                children,
+                order,
+                in_progress,
+            )?;
         }
     }
     let target = (!state.deleted).then(|| (state.parent_id, names::collision_key(&state.name)));
     if let Some(target) = &target {
         if let Some(&other) = occ.get(target) {
             if other != id {
-                if place_one(builder, other, needs, placed, occ, children, order, in_progress).is_err()
+                if place_one(
+                    builder,
+                    other,
+                    needs,
+                    placed,
+                    occ,
+                    children,
+                    order,
+                    in_progress,
+                )
+                .is_err()
                     || occ.get(target).is_some_and(|occupant| *occupant != id)
                 {
                     // Propagate the outer name claimant, preserving the

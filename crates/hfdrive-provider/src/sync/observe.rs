@@ -23,13 +23,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use hfdrive_core::ids::ItemId;
+use hfdrive_core::ids::{ActionId, ItemId, OperationId};
 use hfdrive_core::names::collision_key;
-use hfdrive_state::{AccountStore, LocalAction, LocalActionState, ScanState};
+use hfdrive_state::{
+    AccountStore, ItemKind, LocalAction, LocalActionState, OutboxState, ScanState,
+};
 use hfdrive_windows::filesystem::volume::FileState;
 use hfdrive_windows::filesystem::{
-    MetadataEntry, ScanBudget, ScanReport, WatchAction, WatchEvent,
-    scan_metadata,
+    MetadataEntry, ScanBudget, ScanReport, WatchAction, WatchEvent, scan_metadata,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -63,12 +64,20 @@ pub enum Classification {
     Excluded,
     /// Clean presence after inclusion: restore deletion evidence without
     /// creating a local edit or clearing a newer generation.
-    Materialized { item_id: ItemId, observed_usn: Option<u64> },
+    Materialized {
+        item_id: ItemId,
+        observed_usn: Option<u64>,
+    },
     /// A brand-new local item (file or directory).
     Created {
         item_id: ItemId,
         is_directory: bool,
         state: FileState,
+        /// Set when this creation is the plain occupant of an interrupted
+        /// journaled `CreatePlaceholder` target: its Create must commit under
+        /// that action's operation, so the requeued intent path adopts the
+        /// recorded replacement instead of minting a second identity.
+        replaces: Option<ActionId>,
     },
     /// New content generation for a known item (also covers atomic
     /// replacement at the same path).
@@ -97,11 +106,17 @@ fn clean_presence_classification(
     if !in_sync && !usn_matches {
         return None;
     }
-    Some(if observation.is_some_and(|observation| observation.generation == 0 && !observation.dirty) {
-        Classification::Materialized { item_id, observed_usn }
-    } else {
-        Classification::Ignored
-    })
+    Some(
+        if observation.is_some_and(|observation| observation.generation == 0 && !observation.dirty)
+        {
+            Classification::Materialized {
+                item_id,
+                observed_usn,
+            }
+        } else {
+            Classification::Ignored
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -114,15 +129,19 @@ pub fn echo_matches(action: &LocalAction, item_id: ItemId, relative_path: &Path)
     if action.item_id != Some(item_id) {
         return false;
     }
-    if !matches!(action.state, LocalActionState::InProgress | LocalActionState::Applied) {
+    if !matches!(
+        action.state,
+        LocalActionState::InProgress | LocalActionState::Applied
+    ) {
         return false;
     }
     let path_matches = [action.source_path.as_ref(), action.target_path.as_ref()]
         .into_iter()
         .flatten()
         .any(|path| path == relative_path);
-    path_matches || crate::sync::apply::case_rename_intermediate(action)
-        .is_some_and(|path| path == relative_path)
+    path_matches
+        || crate::sync::apply::case_rename_intermediate(action)
+            .is_some_and(|path| path == relative_path)
 }
 
 /// True when a disappearance may become a deletion intent.
@@ -195,7 +214,9 @@ impl Coalescer {
             .map(|(item, (change, at))| (at, item, change))
             .collect();
         all.sort_by_key(|(at, _, _)| *at);
-        all.into_iter().map(|(_, item, change)| (item, change)).collect()
+        all.into_iter()
+            .map(|(_, item, change)| (item, change))
+            .collect()
     }
 }
 
@@ -242,8 +263,13 @@ impl EchoTable {
         if action.kind == hfdrive_state::LocalActionKind::Other {
             return;
         }
-        let Some(item_id) = action.item_id else { return; };
-        for path in [action.source_path.as_ref(), action.target_path.as_ref()].into_iter().flatten() {
+        let Some(item_id) = action.item_id else {
+            return;
+        };
+        for path in [action.source_path.as_ref(), action.target_path.as_ref()]
+            .into_iter()
+            .flatten()
+        {
             self.note_path(item_id, path, root);
         }
         if let Some(intermediate) = crate::sync::apply::case_rename_intermediate(action) {
@@ -260,9 +286,9 @@ impl EchoTable {
     }
 
     fn matching_item(&self, path: &Path, facts: &crate::sync::apply::Probe) -> Option<ItemId> {
-        self.applied.get(path).and_then(|(item_id, applied)| {
-            (applied == facts).then_some(*item_id)
-        })
+        self.applied
+            .get(path)
+            .and_then(|(item_id, applied)| (applied == facts).then_some(*item_id))
     }
 
     /// True while any path of the item's provider-applied action is unconsumed.
@@ -305,7 +331,10 @@ pub fn enumerate_metadata(
 pub enum ScanOutcome {
     /// The scan completed; disappearance may now be inferred until the next
     /// invalidation.
-    Complete { entries: usize, usn_cursor: Option<i64> },
+    Complete {
+        entries: usize,
+        usn_cursor: Option<i64>,
+    },
     /// The scan did not complete (denied directories, budget, cancellation):
     /// deletion evidence remains void.
     Incomplete { entries: usize },
@@ -314,9 +343,14 @@ pub enum ScanOutcome {
 /// Classifies a scan report into durable evidence.
 pub fn scan_outcome(report: &ScanReport) -> ScanOutcome {
     if report.complete && !report.overflow {
-        ScanOutcome::Complete { entries: report.entries, usn_cursor: None }
+        ScanOutcome::Complete {
+            entries: report.entries,
+            usn_cursor: None,
+        }
     } else {
-        ScanOutcome::Incomplete { entries: report.entries }
+        ScanOutcome::Incomplete {
+            entries: report.entries,
+        }
     }
 }
 
@@ -374,7 +408,10 @@ pub struct PathDebounce {
 
 impl PathDebounce {
     pub fn new(quiet: std::time::Duration) -> Self {
-        Self { quiet, pending: HashMap::new() }
+        Self {
+            quiet,
+            pending: HashMap::new(),
+        }
     }
 
     /// Records one event for `key`, moving that path's deadline to
@@ -389,7 +426,10 @@ impl PathDebounce {
     /// exactly this instant and drains there, so a ready entry never waits
     /// for a fixed tick boundary.
     pub fn next_deadline(&self) -> Option<std::time::Instant> {
-        self.pending.values().map(|entry| entry.at + self.quiet).min()
+        self.pending
+            .values()
+            .map(|entry| entry.at + self.quiet)
+            .min()
     }
 
     /// Drains every path whose deadline elapsed by `now`, in observation
@@ -403,10 +443,18 @@ impl PathDebounce {
             }
         }
         keys.sort_by(|a, b| {
-            self.pending[a].at.cmp(&self.pending[b].at).then_with(|| a.cmp(b))
+            self.pending[a]
+                .at
+                .cmp(&self.pending[b].at)
+                .then_with(|| a.cmp(b))
         });
         keys.into_iter()
-            .map(|key| self.pending.remove(&key).expect("key collected from pending").observation)
+            .map(|key| {
+                self.pending
+                    .remove(&key)
+                    .expect("key collected from pending")
+                    .observation
+            })
             .collect()
     }
 
@@ -415,7 +463,10 @@ impl PathDebounce {
     pub fn drain_all(&mut self) -> Vec<RawObservation> {
         let mut entries: Vec<_> = self.pending.drain().collect();
         entries.sort_by(|(a_key, a), (b_key, b)| a.at.cmp(&b.at).then_with(|| a_key.cmp(b_key)));
-        entries.into_iter().map(|(_, entry)| entry.observation).collect()
+        entries
+            .into_iter()
+            .map(|(_, entry)| entry.observation)
+            .collect()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -432,9 +483,13 @@ impl LocalObserver {
     ) -> Result<Self, hfdrive_windows::filesystem::FsError> {
         let (watch_tx, mut watch_rx) = mpsc::channel::<WatchEvent>(1024);
         let root = config.root.clone();
-        let watcher = tokio::task::spawn_blocking(move ||
+        let watcher = tokio::task::spawn_blocking(move || {
             hfdrive_windows::filesystem::DirectoryWatcher::start(&root, watch_tx)
-        ).await.map_err(|error| hfdrive_windows::filesystem::FsError::Io(std::io::Error::other(error)))??;
+        })
+        .await
+        .map_err(|error| {
+            hfdrive_windows::filesystem::FsError::Io(std::io::Error::other(error))
+        })??;
         let loop_cancel = cancel.clone();
         let task = tokio::spawn(async move {
             // Keyed by lowercase spelling so case-only renames stay visible
@@ -494,7 +549,11 @@ impl LocalObserver {
                 }
             }
         });
-        Ok(Self { watcher: Some(watcher), cancel, task: Some(task) })
+        Ok(Self {
+            watcher: Some(watcher),
+            cancel,
+            task: Some(task),
+        })
     }
 
     pub fn is_running(&self) -> bool {
@@ -502,16 +561,22 @@ impl LocalObserver {
     }
 
     pub fn begin_scan(&self) {
-        if let Some(watcher) = &self.watcher { watcher.clear_overflowed(); }
+        if let Some(watcher) = &self.watcher {
+            watcher.clear_overflowed();
+        }
     }
 
     pub fn overflowed(&self) -> bool {
-        self.watcher.as_ref().is_none_or(|watcher| watcher.overflowed())
+        self.watcher
+            .as_ref()
+            .is_none_or(|watcher| watcher.overflowed())
     }
 
     pub async fn shutdown(mut self) {
         self.cancel.cancel();
-        if let Some(task) = self.task.take() { let _ = task.await; }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
         if let Some(mut watcher) = self.watcher.take() {
             let _ = tokio::task::spawn_blocking(move || watcher.shutdown()).await;
         }
@@ -565,7 +630,9 @@ pub async fn classify_observation(
     //    names the rename source, or already hides a deleted item.
     if let Some(applied_item) = echo.matching_item(relative_path, &facts) {
         if item_id.is_none_or(|item| item == applied_item) {
-            return Classification::Echo { item_id: applied_item };
+            return Classification::Echo {
+                item_id: applied_item,
+            };
         }
     }
     if let Ok(actions) = state
@@ -573,14 +640,21 @@ pub async fn classify_observation(
         .await
     {
         for journal in &actions {
-            let Some(journal_item) = journal.item_id else { continue; };
+            let Some(journal_item) = journal.item_id else {
+                continue;
+            };
             if item_id.is_none_or(|item| item == journal_item)
                 && echo_matches(journal, journal_item, relative_path)
                 && facts != crate::sync::apply::Probe::Unreadable
-                && live.is_none_or(|live| journal.expected_file_id.as_deref().is_none_or(|id|
-                    crate::sync::publish::parse_hex_file_id(id) == Some(live.identity.file_id)))
+                && live.is_none_or(|live| {
+                    journal.expected_file_id.as_deref().is_none_or(|id| {
+                        crate::sync::publish::parse_hex_file_id(id) == Some(live.identity.file_id)
+                    })
+                })
             {
-                return Classification::Echo { item_id: journal_item };
+                return Classification::Echo {
+                    item_id: journal_item,
+                };
             }
         }
     }
@@ -588,35 +662,56 @@ pub async fn classify_observation(
     // path is absent. Only its journaled NTFS object at the exact intermediate
     // may cover those observations; pending creates and foreign occupants
     // must remain genuine local work.
-    if let Ok(actions) = state.list_local_actions(connection, Some(LocalActionState::Pending)).await {
+    if let Ok(actions) = state
+        .list_local_actions(connection, Some(LocalActionState::Pending))
+        .await
+    {
         for journal in &actions {
-            let Some(journal_item) = journal.item_id else { continue; };
-            let Some(intermediate) = crate::sync::apply::case_rename_intermediate(journal) else { continue; };
+            let Some(journal_item) = journal.item_id else {
+                continue;
+            };
+            let Some(intermediate) = crate::sync::apply::case_rename_intermediate(journal) else {
+                continue;
+            };
             if facts == crate::sync::apply::Probe::Unreadable
                 || item_id.is_some_and(|item| item != journal_item)
                 || (relative_path != intermediate.as_path()
                     && ![journal.source_path.as_ref(), journal.target_path.as_ref()]
-                        .into_iter().flatten().any(|path| path == relative_path))
+                        .into_iter()
+                        .flatten()
+                        .any(|path| path == relative_path))
             {
                 continue;
             }
             let (Some(file_id), Some(expected_generation)) = (
-                journal.expected_file_id.as_deref().and_then(crate::sync::publish::parse_hex_file_id),
+                journal
+                    .expected_file_id
+                    .as_deref()
+                    .and_then(crate::sync::publish::parse_hex_file_id),
                 journal.expected_generation,
-            ) else { continue; };
+            ) else {
+                continue;
+            };
             if crate::sync::apply::probe(&root.join(journal.source_path.as_ref().unwrap()))
                 != crate::sync::apply::Probe::Missing
             {
                 continue;
             }
             let crate::sync::apply::Probe::Present(moved) =
-                crate::sync::apply::probe(&root.join(&intermediate)) else { continue; };
+                crate::sync::apply::probe(&root.join(&intermediate))
+            else {
+                continue;
+            };
             let generation = match state.observation(connection, journal_item).await {
-                Ok(observation) => observation.map_or(expected_generation, |observation| observation.generation),
+                Ok(observation) => {
+                    observation.map_or(expected_generation, |observation| observation.generation)
+                }
                 Err(_) => continue,
             };
             if moved.identity.file_id == file_id && generation == expected_generation {
-                return Classification::Echo { item_id: journal_item };
+                return Classification::Echo {
+                    item_id: journal_item,
+                };
             }
         }
     }
@@ -628,8 +723,74 @@ pub async fn classify_observation(
         }
     }
 
+    // A plain occupant of a pending or requeued `CreatePlaceholder` target is
+    // never that item's content: the interrupted creation refused to
+    // overwrite an occupant that is not its placeholder, so the occupant is
+    // preserved as local work of its own at the contested name. A placeholder
+    // occupant (the creation's own landed target, or a foreign reparse point)
+    // keeps the normal classification below.
+    if !matches!(
+        action,
+        WatchAction::Removed | WatchAction::RenamedFrom | WatchAction::RenamedTo
+    ) {
+        if let Some(live) = live
+            && is_supported_new_entry(live, &components)
+        {
+            let is_directory = live.identity.attributes & 0x10 != 0; // FILE_ATTRIBUTE_DIRECTORY
+            match create_target_occupant(state, connection, root_item_id, relative_path, live).await
+            {
+                Some(CreateTargetOccupant::FreshCreation { action_id }) => {
+                    return Classification::Created {
+                        item_id: ItemId::new(),
+                        is_directory,
+                        state: live.clone(),
+                        replaces: Some(action_id),
+                    };
+                }
+                Some(CreateTargetOccupant::ReplacementContent {
+                    item_id,
+                    completed,
+                    same_object,
+                }) => {
+                    if completed && !same_object {
+                        return Classification::Created {
+                            item_id: ItemId::new(),
+                            is_directory,
+                            state: live.clone(),
+                            replaces: None,
+                        };
+                    }
+                    let observation = match state.observation(connection, item_id).await {
+                        Ok(observation) => observation,
+                        Err(_) => return Classification::RescanRequired,
+                    };
+                    if let Some(classification) = clean_presence_classification(
+                        item_id,
+                        observation.as_ref(),
+                        live.usn.and_then(|usn| u64::try_from(usn).ok()),
+                        hfdrive_windows::filesystem::volume::placeholder_state(
+                            live.identity.attributes,
+                            live.identity.reparse_tag,
+                        )
+                        .is_in_sync(),
+                    ) {
+                        return classification;
+                    }
+                    return Classification::ContentChanged {
+                        item_id,
+                        state: live.clone(),
+                    };
+                }
+                Some(CreateTargetOccupant::Recorded) => return Classification::Ignored,
+                None => {}
+            }
+        }
+    }
 
-    if !matches!(action, WatchAction::Removed | WatchAction::RenamedFrom | WatchAction::RenamedTo) {
+    if !matches!(
+        action,
+        WatchAction::Removed | WatchAction::RenamedFrom | WatchAction::RenamedTo
+    ) {
         if let (Some(item_id), Some(live)) = (item_id, live.as_ref()) {
             let observation = match state.observation(connection, item_id).await {
                 Ok(observation) => observation,
@@ -640,8 +801,10 @@ pub async fn classify_observation(
                 observation.as_ref(),
                 live.usn.and_then(|usn| u64::try_from(usn).ok()),
                 hfdrive_windows::filesystem::volume::placeholder_state(
-                    live.identity.attributes, live.identity.reparse_tag,
-                ).is_in_sync(),
+                    live.identity.attributes,
+                    live.identity.reparse_tag,
+                )
+                .is_in_sync(),
             ) {
                 return classification;
             }
@@ -666,7 +829,12 @@ pub async fn classify_observation(
             if is_supported_new_entry(&state_now, &components) {
                 let new_id = ItemId::new();
                 let is_directory = state_now.identity.attributes & 0x10 != 0; // FILE_ATTRIBUTE_DIRECTORY
-                Classification::Created { item_id: new_id, is_directory, state: state_now }
+                Classification::Created {
+                    item_id: new_id,
+                    is_directory,
+                    state: state_now,
+                    replaces: None,
+                }
             } else {
                 Classification::Ignored
             }
@@ -674,9 +842,152 @@ pub async fn classify_observation(
         (Some(item_id), WatchAction::RenamedFrom | WatchAction::RenamedTo) => {
             // The stable file identity decides: same identity at a new path is
             // a move of the known item.
-            Classification::Moved { item_id, state: state_now }
+            Classification::Moved {
+                item_id,
+                state: state_now,
+            }
         }
-        (Some(item_id), _) => Classification::ContentChanged { item_id, state: state_now },
+        (Some(item_id), _) => Classification::ContentChanged {
+            item_id,
+            state: state_now,
+        },
+    }
+}
+
+/// The recorded fate of a plain local occupant at a pending or requeued
+/// `CreatePlaceholder` target ([`create_target_occupant`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateTargetOccupant {
+    /// No replacement intent has been recorded for the interrupted action
+    /// yet (the crash window between the plan's durable records and its
+    /// filesystem effects): the occupant is a separate local creation whose
+    /// Create must commit as the action's replacement entry.
+    FreshCreation { action_id: ActionId },
+    /// The action's replacement entry exists: the occupant is that entry's
+    /// item's content, never the create target's. `completed` selects fresh
+    /// creation only after clean-presence evidence rules out an unchanged scan.
+    ReplacementContent {
+        item_id: ItemId,
+        completed: bool,
+        same_object: bool,
+    },
+    /// The replacement entry exists and its item takes no content: the
+    /// observation is bookkeeping only, never a second identity and never a
+    /// rewrite of the recorded replacement.
+    Recorded,
+}
+
+fn paths_equivalent(left: &Path, right: &Path) -> bool {
+    let Some(left) = split_components(left) else {
+        return false;
+    };
+    let Some(right) = split_components(right) else {
+        return false;
+    };
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|(left, right)| names_equivalent(left, right))
+}
+
+/// Decides how a plain local occupant of a pending or requeued
+/// `CreatePlaceholder` target must be recorded. The interrupted creation
+/// refuses to overwrite an occupant that is not its placeholder, so such an
+/// occupant is never the create target's content: it is either a separate
+/// local creation or the file of the replacement entry that already records
+/// it. `None` means the path is not a contested create target and normal
+/// classification applies.
+pub async fn create_target_occupant(
+    state: &AccountStore,
+    connection: hfdrive_core::ids::ConnectionId,
+    root_item_id: ItemId,
+    relative_path: &Path,
+    occupant: &FileState,
+) -> Option<CreateTargetOccupant> {
+    let occupant_is_directory = occupant.identity.attributes & 0x10 != 0;
+    let actions = state.list_local_actions(connection, None).await.ok()?;
+    let action = actions.iter().find(|action| {
+        action.kind == hfdrive_state::LocalActionKind::CreatePlaceholder
+            && matches!(
+                action.state,
+                LocalActionState::Pending | LocalActionState::Requeued
+            )
+            && action
+                .target_path
+                .as_deref()
+                .is_some_and(|target| paths_equivalent(target, relative_path))
+    })?;
+    // The action UUID identifies its replacement, exactly as in the requeued
+    // intent path: one replacement per interrupted action, never a second one.
+    let operation = OperationId::from_uuid(*action.action_id.as_uuid()).ok()?;
+    let Some(replacement) = state.outbox_entry(connection, operation).await.ok()? else {
+        return Some(CreateTargetOccupant::FreshCreation {
+            action_id: action.action_id,
+        });
+    };
+    let completed = replacement.state == OutboxState::Complete;
+    let item = state.item(connection, replacement.item_id?).await.ok()??;
+    let file_id_matches = |candidate: &hfdrive_state::ItemRecord| {
+        candidate
+            .metadata_json
+            .get("file_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|file_id| {
+                crate::sync::publish::parse_hex_file_id(file_id) == Some(occupant.identity.file_id)
+            })
+    };
+    let same_object = item
+        .metadata_json
+        .get("file_id")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(|file_id| {
+            crate::sync::publish::parse_hex_file_id(file_id) == Some(occupant.identity.file_id)
+        });
+    if completed && !same_object {
+        // A previous post-completion replacement may already have created the
+        // current occupant's item. Resolve the historical target, not the
+        // original item's possibly renamed current location.
+        let components = split_components(relative_path)?;
+        let target_name = components.last()?;
+        let parent = if components.len() == 1 {
+            Some(root_item_id)
+        } else {
+            resolve_item(
+                state,
+                connection,
+                root_item_id,
+                &components[..components.len() - 1],
+            )
+            .await
+        }?;
+        if let Some(children) = state
+            .list_children(connection, Some(parent), false)
+            .await
+            .ok()
+        {
+            for child in children {
+                if child.item_id != item.item_id
+                    && names_equivalent(&child.name, target_name)
+                    && file_id_matches(&child)
+                {
+                    return Some(CreateTargetOccupant::ReplacementContent {
+                        item_id: child.item_id,
+                        completed: false,
+                        same_object: true,
+                    });
+                }
+            }
+        }
+    }
+    if completed || (item.kind == ItemKind::File && !occupant_is_directory) {
+        Some(CreateTargetOccupant::ReplacementContent {
+            item_id: item.item_id,
+            completed,
+            same_object,
+        })
+    } else {
+        Some(CreateTargetOccupant::Recorded)
     }
 }
 
@@ -739,9 +1050,10 @@ pub async fn excluded_here(
 }
 
 fn is_supported_new_entry(state: &FileState, components: &[String]) -> bool {
-    if components.iter().any(|name| {
-        hfdrive_windows::filesystem::names::validate_component(name).is_err()
-    }) {
+    if components
+        .iter()
+        .any(|name| hfdrive_windows::filesystem::names::validate_component(name).is_err())
+    {
         return false;
     }
     // Foreign reparse points, EFS and multiply linked files are preserved
@@ -765,7 +1077,10 @@ pub fn usn_catchup_outcome(catch_up: &hfdrive_windows::filesystem::CatchUp) -> S
 
 /// Builds the display metadata pair for a captured local file.
 pub fn display_for(state: &FileState, name: &str) -> (String, String) {
-    (name.to_owned(), display_timestamp(state.last_write_time_100ns))
+    (
+        name.to_owned(),
+        display_timestamp(state.last_write_time_100ns),
+    )
 }
 
 /// Tracks the pending classification of a disappearance until scan evidence
@@ -812,24 +1127,49 @@ mod tests {
     fn clean_presence_materializes_generation_zero_without_hiding_newer_work() {
         let item_id = ItemId::new();
         let mut observation = hfdrive_state::LocalObservation {
-            connection_id: ConnectionId::new(), item_id, generation: 0, observed_usn: None,
-            dirty: false, pin_requested: false, pin_complete: false, excluded: false, scan_epoch: 0,
+            connection_id: ConnectionId::new(),
+            item_id,
+            generation: 0,
+            observed_usn: None,
+            dirty: false,
+            pin_requested: false,
+            pin_complete: false,
+            excluded: false,
+            scan_epoch: 0,
         };
         assert_eq!(
             clean_presence_classification(item_id, Some(&observation), Some(17), true),
-            Some(Classification::Materialized { item_id, observed_usn: Some(17) }),
+            Some(Classification::Materialized {
+                item_id,
+                observed_usn: Some(17)
+            }),
         );
-        assert_eq!(clean_presence_classification(item_id, Some(&observation), None, false), None);
+        assert_eq!(
+            clean_presence_classification(item_id, Some(&observation), None, false),
+            None
+        );
         observation.observed_usn = Some(17);
         assert_eq!(
             clean_presence_classification(item_id, Some(&observation), Some(17), false),
-            Some(Classification::Materialized { item_id, observed_usn: Some(17) }),
+            Some(Classification::Materialized {
+                item_id,
+                observed_usn: Some(17)
+            }),
         );
-        assert_eq!(clean_presence_classification(item_id, Some(&observation), Some(18), false), None);
+        assert_eq!(
+            clean_presence_classification(item_id, Some(&observation), Some(18), false),
+            None
+        );
         observation.dirty = true;
-        assert_eq!(clean_presence_classification(item_id, Some(&observation), Some(17), true), Some(Classification::Ignored));
+        assert_eq!(
+            clean_presence_classification(item_id, Some(&observation), Some(17), true),
+            Some(Classification::Ignored)
+        );
         observation.generation = 2;
-        assert_eq!(clean_presence_classification(item_id, Some(&observation), Some(17), true), Some(Classification::Ignored));
+        assert_eq!(
+            clean_presence_classification(item_id, Some(&observation), Some(17), true),
+            Some(Classification::Ignored)
+        );
     }
 
     fn action(item_id: ItemId, state: LocalActionState) -> LocalAction {
@@ -855,12 +1195,25 @@ mod tests {
         let item = ItemId::new();
         let active = action(item, LocalActionState::InProgress);
         assert!(echo_matches(&active, item, Path::new("docs\\report.txt")));
-        assert!(!echo_matches(&action(item, LocalActionState::Pending), item, Path::new("docs\\report.txt")));
+        assert!(!echo_matches(
+            &action(item, LocalActionState::Pending),
+            item,
+            Path::new("docs\\report.txt")
+        ));
         assert!(!echo_matches(&active, item, Path::new("report.txt")));
         let done = action(item, LocalActionState::Applied);
         assert!(echo_matches(&done, item, Path::new("docs\\report.txt")));
         let requeued = action(item, LocalActionState::Requeued);
-        assert!(!echo_matches(&requeued, item, Path::new("docs\\report.txt")));
+        assert!(!echo_matches(
+            &requeued,
+            item,
+            Path::new("docs\\report.txt")
+        ));
+        // A replaced action's retired row is kept as `Requeued` history and
+        // never applied: its paths must never absorb a later user edit as an
+        // echo.
+        let retired = action(item, LocalActionState::Requeued);
+        assert!(!echo_matches(&retired, item, Path::new("docs\\report.txt")));
         let other = action(ItemId::new(), LocalActionState::InProgress);
         assert!(!echo_matches(&other, item, Path::new("docs\\report.txt")));
         assert!(!echo_matches(&active, item, Path::new("docs\\other.txt")));
@@ -914,21 +1267,39 @@ mod tests {
 
     #[test]
     fn overflow_and_incomplete_scans_void_deletion_evidence() {
-        let complete = ScanReport { complete: true, entries: 10, denied: vec![], overflow: false };
+        let complete = ScanReport {
+            complete: true,
+            entries: 10,
+            denied: vec![],
+            overflow: false,
+        };
         assert_eq!(
             scan_outcome(&complete),
-            ScanOutcome::Complete { entries: 10, usn_cursor: None }
+            ScanOutcome::Complete {
+                entries: 10,
+                usn_cursor: None
+            }
         );
-        let overflowed =
-            ScanReport { complete: false, entries: 10, denied: vec![], overflow: true };
-        assert_eq!(scan_outcome(&overflowed), ScanOutcome::Incomplete { entries: 10 });
+        let overflowed = ScanReport {
+            complete: false,
+            entries: 10,
+            denied: vec![],
+            overflow: true,
+        };
+        assert_eq!(
+            scan_outcome(&overflowed),
+            ScanOutcome::Incomplete { entries: 10 }
+        );
         let denied = ScanReport {
             complete: false,
             entries: 3,
             denied: vec![PathBuf::from("locked")],
             overflow: false,
         };
-        assert_eq!(scan_outcome(&denied), ScanOutcome::Incomplete { entries: 3 });
+        assert_eq!(
+            scan_outcome(&denied),
+            ScanOutcome::Incomplete { entries: 3 }
+        );
     }
 
     #[test]
@@ -942,7 +1313,10 @@ mod tests {
     }
 
     fn raw(name: &str, action: WatchAction) -> RawObservation {
-        RawObservation { relative_path: PathBuf::from(name), action }
+        RawObservation {
+            relative_path: PathBuf::from(name),
+            action,
+        }
     }
 
     #[test]
@@ -957,7 +1331,11 @@ mod tests {
         // A later event for `a.txt` postpones only that path's deadline.
         let t1 = t0 + quiet / 4;
         debounce.record("a.txt".into(), raw("a.txt", WatchAction::Modified), t1);
-        assert_eq!(debounce.next_deadline(), Some(t0 + quiet), "b.txt still owns the earliest deadline");
+        assert_eq!(
+            debounce.next_deadline(),
+            Some(t0 + quiet),
+            "b.txt still owns the earliest deadline"
+        );
         let due = debounce.drain_due(t0 + quiet);
         assert_eq!(due.len(), 1, "only b.txt is due");
         assert_eq!(due[0].relative_path, PathBuf::from("b.txt"));
@@ -969,16 +1347,32 @@ mod tests {
         let quiet = COALESCE_WINDOW;
         let t0 = std::time::Instant::now();
         let mut debounce = PathDebounce::new(quiet);
-        debounce.record("busy.bin".into(), raw("busy.bin", WatchAction::Modified), t0);
-        debounce.record("idle.txt".into(), raw("idle.txt", WatchAction::Modified), t0);
+        debounce.record(
+            "busy.bin".into(),
+            raw("busy.bin", WatchAction::Modified),
+            t0,
+        );
+        debounce.record(
+            "idle.txt".into(),
+            raw("idle.txt", WatchAction::Modified),
+            t0,
+        );
 
         // Continuous writes keep moving busy.bin's deadline forward.
         for step in 1..=5 {
             let at = t0 + quiet / 8 * step;
-            debounce.record("busy.bin".into(), raw("busy.bin", WatchAction::Modified), at);
+            debounce.record(
+                "busy.bin".into(),
+                raw("busy.bin", WatchAction::Modified),
+                at,
+            );
         }
         let t_end = t0 + quiet / 8 * 5;
-        assert_eq!(debounce.next_deadline(), Some(t0 + quiet), "idle.txt is still due first");
+        assert_eq!(
+            debounce.next_deadline(),
+            Some(t0 + quiet),
+            "idle.txt is still due first"
+        );
 
         let due = debounce.drain_due(t0 + quiet);
         assert_eq!(due.len(), 1);
@@ -986,7 +1380,11 @@ mod tests {
 
         // busy.bin is due exactly one quiet window after its last event — not
         // later, and without a full extra tick of slack.
-        assert!(debounce.drain_due(t_end + quiet - std::time::Duration::from_millis(1)).is_empty());
+        assert!(
+            debounce
+                .drain_due(t_end + quiet - std::time::Duration::from_millis(1))
+                .is_empty()
+        );
         let due = debounce.drain_due(t_end + quiet);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].relative_path, PathBuf::from("busy.bin"));
@@ -1002,7 +1400,11 @@ mod tests {
         // The runtime sleeps until exactly this deadline: one quiet window
         // after the last event, with no fixed-tick quantization.
         assert_eq!(debounce.next_deadline(), Some(t0 + quiet));
-        assert!(debounce.drain_due(t0 + quiet - std::time::Duration::from_nanos(1)).is_empty());
+        assert!(
+            debounce
+                .drain_due(t0 + quiet - std::time::Duration::from_nanos(1))
+                .is_empty()
+        );
         let due = debounce.drain_due(t0 + quiet);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].relative_path, PathBuf::from("a.txt"));
@@ -1016,11 +1418,21 @@ mod tests {
         let t0 = std::time::Instant::now();
         let mut debounce = PathDebounce::new(quiet);
         debounce.record("z.txt".into(), raw("z.txt", WatchAction::Modified), t0);
-        debounce.record("m.txt".into(), raw("m.txt", WatchAction::Modified), t0 + quiet / 8);
-        debounce.record("a.txt".into(), raw("a.txt", WatchAction::Added), t0 + quiet / 4);
+        debounce.record(
+            "m.txt".into(),
+            raw("m.txt", WatchAction::Modified),
+            t0 + quiet / 8,
+        );
+        debounce.record(
+            "a.txt".into(),
+            raw("a.txt", WatchAction::Added),
+            t0 + quiet / 4,
+        );
         let due = debounce.drain_due(t0 + quiet * 2);
-        let names: Vec<_> =
-            due.iter().map(|o| o.relative_path.to_string_lossy().into_owned()).collect();
+        let names: Vec<_> = due
+            .iter()
+            .map(|o| o.relative_path.to_string_lossy().into_owned())
+            .collect();
         assert_eq!(names, vec!["z.txt", "m.txt", "a.txt"]);
     }
 
@@ -1049,26 +1461,54 @@ mod tests {
         let queued_at = std::time::Instant::now();
         let delayed_until = queued_at + std::time::Duration::from_secs(300);
         let mut queue = PathDebounce::new(COALESCE_WINDOW);
-        queue.record("before.txt".into(), raw("before.txt", WatchAction::RenamedFrom), queued_at);
-        queue.record("after.txt".into(), raw("after.txt", WatchAction::RenamedTo), delayed_until);
-        table.note_applied(&action(ItemId::new(), LocalActionState::Applied), directory.path());
+        queue.record(
+            "before.txt".into(),
+            raw("before.txt", WatchAction::RenamedFrom),
+            queued_at,
+        );
+        queue.record(
+            "after.txt".into(),
+            raw("after.txt", WatchAction::RenamedTo),
+            delayed_until,
+        );
+        table.note_applied(
+            &action(ItemId::new(), LocalActionState::Applied),
+            directory.path(),
+        );
         let first = queue.drain_due(delayed_until).remove(0);
-        assert_eq!(table.matching_item(&first.relative_path, &crate::sync::apply::Probe::Missing), Some(item));
+        assert_eq!(
+            table.matching_item(&first.relative_path, &crate::sync::apply::Probe::Missing),
+            Some(item)
+        );
         table.forget(&first.relative_path);
-        assert!(table.in_window(item), "the rename target has not been consumed");
-        assert_eq!(table.matching_item(target, &crate::sync::apply::Probe::Missing), Some(item));
+        assert!(
+            table.in_window(item),
+            "the rename target has not been consumed"
+        );
+        assert_eq!(
+            table.matching_item(target, &crate::sync::apply::Probe::Missing),
+            Some(item)
+        );
         let second = queue.drain_due(delayed_until + COALESCE_WINDOW).remove(0);
         table.forget(&second.relative_path);
         assert!(!table.in_window(item));
-        assert_eq!(table.matching_item(target, &crate::sync::apply::Probe::Missing), None);
+        assert_eq!(
+            table.matching_item(target, &crate::sync::apply::Probe::Missing),
+            None
+        );
 
         // Even identical metadata cannot reuse consumed coverage, and changed
         // bytes do not match still-unconsumed provider facts.
         let original = crate::sync::apply::Probe::Present(dummy_state());
-        table.applied.insert(target.clone(), (item, original.clone()));
+        table
+            .applied
+            .insert(target.clone(), (item, original.clone()));
         let mut changed = dummy_state();
         changed.size = 7;
-        assert_eq!(table.matching_item(target, &crate::sync::apply::Probe::Present(changed)), None);
+        assert_eq!(
+            table.matching_item(target, &crate::sync::apply::Probe::Present(changed)),
+            None
+        );
         table.forget(target);
         assert_eq!(table.matching_item(target, &original), None);
     }
