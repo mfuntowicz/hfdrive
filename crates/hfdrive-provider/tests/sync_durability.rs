@@ -12,7 +12,8 @@ use hfdrive_provider::sync::apply::{
 use hfdrive_provider::sync::observe::{EchoTable, PendingRemovals, echo_matches};
 use hfdrive_provider::sync::outbox::{
     CaptureEvidence, IntentKind, PendingContent, PhaseStep, Recovery, SyncIntent,
-    allows_remote_dispatch, display_timestamp, intent_entry, next_step, parse_intent, recover_entry,
+    allows_remote_dispatch, display_timestamp, intent_entry, next_step, parse_intent,
+    recover_entry,
 };
 use hfdrive_state::{
     LocalAction, LocalActionKind, LocalActionState, OutboxEntry, OutboxState, RetryClass, ScanState,
@@ -62,7 +63,10 @@ fn entry_for(state: OutboxState, intent: SyncIntent, generation: u64) -> OutboxE
 #[test]
 fn every_outbox_phase_maps_to_its_next_durable_step() {
     // Observed + content intent: capture first; metadata-only: plan directly.
-    assert_eq!(next_step(&content_entry(OutboxState::Observed), 0), PhaseStep::Capture);
+    assert_eq!(
+        next_step(&content_entry(OutboxState::Observed), 0),
+        PhaseStep::Capture
+    );
     let move_only = SyncIntent::Move {
         item_id: uuid::Uuid::new_v4(),
         parent_id: uuid::Uuid::new_v4(),
@@ -73,12 +77,30 @@ fn every_outbox_phase_maps_to_its_next_durable_step() {
         PhaseStep::Plan
     );
 
-    assert_eq!(next_step(&content_entry(OutboxState::SnapshotReady), 0), PhaseStep::Upload);
-    assert_eq!(next_step(&content_entry(OutboxState::PayloadReady), 0), PhaseStep::Plan);
-    assert_eq!(next_step(&content_entry(OutboxState::MetadataReady), 0), PhaseStep::Publish);
-    assert_eq!(next_step(&content_entry(OutboxState::PublishUnknown), 0), PhaseStep::Resolve);
-    assert_eq!(next_step(&content_entry(OutboxState::Published), 0), PhaseStep::Apply);
-    assert_eq!(next_step(&content_entry(OutboxState::LocalApplyPending), 0), PhaseStep::Complete);
+    assert_eq!(
+        next_step(&content_entry(OutboxState::SnapshotReady), 0),
+        PhaseStep::Upload
+    );
+    assert_eq!(
+        next_step(&content_entry(OutboxState::PayloadReady), 0),
+        PhaseStep::Plan
+    );
+    assert_eq!(
+        next_step(&content_entry(OutboxState::MetadataReady), 0),
+        PhaseStep::Publish
+    );
+    assert_eq!(
+        next_step(&content_entry(OutboxState::PublishUnknown), 0),
+        PhaseStep::Resolve
+    );
+    assert_eq!(
+        next_step(&content_entry(OutboxState::Published), 0),
+        PhaseStep::Apply
+    );
+    assert_eq!(
+        next_step(&content_entry(OutboxState::LocalApplyPending), 0),
+        PhaseStep::Complete
+    );
 }
 
 #[test]
@@ -102,7 +124,10 @@ fn a_staged_capture_resumes_upload_and_a_bound_payload_skips_to_planning() {
     let mut staged = content_entry(OutboxState::Observed);
     staged.snapshot_id = Some(SnapshotId::new());
     assert_eq!(next_step(&staged, 0), PhaseStep::Upload);
-    assert_eq!(recover_entry(&staged, &[]), Recovery::Resume(PhaseStep::Upload));
+    assert_eq!(
+        recover_entry(&staged, &[]),
+        Recovery::Resume(PhaseStep::Upload)
+    );
 
     let mut rebased = content_entry(OutboxState::Observed);
     rebased.snapshot_id = Some(SnapshotId::new());
@@ -118,11 +143,17 @@ fn a_staged_capture_resumes_upload_and_a_bound_payload_skips_to_planning() {
 #[test]
 fn interrupted_entries_never_replay_blindly() {
     // Never captured: recapture.
-    assert_eq!(recover_entry(&content_entry(OutboxState::Observed), &[]), Recovery::Recapture);
+    assert_eq!(
+        recover_entry(&content_entry(OutboxState::Observed), &[]),
+        Recovery::Recapture
+    );
     // Snapshot staged: resume upload, not recapture.
     let mut staged = content_entry(OutboxState::Observed);
     staged.snapshot_id = Some(SnapshotId::new());
-    assert_eq!(recover_entry(&staged, &[]), Recovery::Resume(PhaseStep::Upload));
+    assert_eq!(
+        recover_entry(&staged, &[]),
+        Recovery::Resume(PhaseStep::Upload)
+    );
     // Metadata prepared: the conditional write resolves through ancestry.
     assert_eq!(
         recover_entry(&content_entry(OutboxState::PublishUnknown), &[]),
@@ -158,7 +189,10 @@ fn parked_retries_wait_but_never_dispatch() {
 // Generation and identity guards
 // ---------------------------------------------------------------------------
 
-fn file_state(file_id: [u8; 16], usn: Option<i64>) -> hfdrive_windows::filesystem::volume::FileState {
+fn file_state(
+    file_id: [u8; 16],
+    usn: Option<i64>,
+) -> hfdrive_windows::filesystem::volume::FileState {
     hfdrive_windows::filesystem::volume::FileState {
         identity: hfdrive_windows::filesystem::volume::FileIdentity {
             volume_serial_number: 7,
@@ -197,12 +231,23 @@ fn identity_size_time_and_usn_all_guard_the_transition() {
         usn: Some(11),
     };
     // USN drift: the file changed after planning.
-    assert!(!verify_expected(&expected, &file_state([3; 16], Some(12)), 4));
+    assert!(!verify_expected(
+        &expected,
+        &file_state([3; 16], Some(12)),
+        4
+    ));
     // Different file identity (atomic replacement at the same path).
-    assert!(!verify_expected(&expected, &file_state([4; 16], Some(11)), 4));
+    assert!(!verify_expected(
+        &expected,
+        &file_state([4; 16], Some(11)),
+        4
+    ));
     // Unknown USN on either side is never a match — no fabricated in-sync
     // success.
-    let no_usn = ExpectedLocal { usn: None, ..expected };
+    let no_usn = ExpectedLocal {
+        usn: None,
+        ..expected
+    };
     assert!(!verify_expected(&no_usn, &file_state([3; 16], None), 4));
     assert!(!verify_expected(&expected, &file_state([3; 16], None), 4));
 }
@@ -213,15 +258,33 @@ fn interrupted_local_actions_classify_against_real_file_facts() {
     // A create closes only when the target provably holds this item's exact
     // placeholder: mere target existence is never "already done".
     assert_eq!(
-        classify_recovered(K::CreatePlaceholder, None, &Probe::Missing, 0, TargetProof::JournaledObject),
+        classify_recovered(
+            K::CreatePlaceholder,
+            None,
+            &Probe::Missing,
+            0,
+            TargetProof::JournaledObject
+        ),
         RecoveryDecision::Done
     );
     assert_eq!(
-        classify_recovered(K::CreatePlaceholder, None, &Probe::Missing, 0, TargetProof::Missing),
+        classify_recovered(
+            K::CreatePlaceholder,
+            None,
+            &Probe::Missing,
+            0,
+            TargetProof::Missing
+        ),
         RecoveryDecision::Retry
     );
     assert_eq!(
-        classify_recovered(K::CreatePlaceholder, None, &Probe::Missing, 0, TargetProof::ForeignObject),
+        classify_recovered(
+            K::CreatePlaceholder,
+            None,
+            &Probe::Missing,
+            0,
+            TargetProof::ForeignObject
+        ),
         RecoveryDecision::Requeue
     );
     let expected = ExpectedLocal {
@@ -255,17 +318,35 @@ fn interrupted_local_actions_classify_against_real_file_facts() {
     // them.
     let dirty = file_state([3; 16], Some(5));
     assert_eq!(
-        classify_recovered(K::DeletePlaceholder, None, &Probe::Present(dirty), 0, TargetProof::Missing),
+        classify_recovered(
+            K::DeletePlaceholder,
+            None,
+            &Probe::Present(dirty),
+            0,
+            TargetProof::Missing
+        ),
         RecoveryDecision::PreserveFirst
     );
     // Only proven absence of the target closes a delete; a path that merely
     // cannot be inspected stays pending.
     assert_eq!(
-        classify_recovered(K::DeletePlaceholder, None, &Probe::Missing, 0, TargetProof::Missing),
+        classify_recovered(
+            K::DeletePlaceholder,
+            None,
+            &Probe::Missing,
+            0,
+            TargetProof::Missing
+        ),
         RecoveryDecision::Done
     );
     assert_eq!(
-        classify_recovered(K::DeletePlaceholder, None, &Probe::Unreadable, 0, TargetProof::Missing),
+        classify_recovered(
+            K::DeletePlaceholder,
+            None,
+            &Probe::Unreadable,
+            0,
+            TargetProof::Missing
+        ),
         RecoveryDecision::Retry
     );
 }
@@ -294,7 +375,11 @@ fn provider_applied_changes_absorb_matching_observations_only() {
     };
     assert!(echo_matches(&action, item, Path::new("docs\\report.txt")));
     // Different item or path: not an echo, the change is real local work.
-    assert!(!echo_matches(&action, ItemId::new(), Path::new("docs\\report.txt")));
+    assert!(!echo_matches(
+        &action,
+        ItemId::new(),
+        Path::new("docs\\report.txt")
+    ));
     assert!(!echo_matches(&action, item, Path::new("docs\\other.txt")));
     // Requeued actions are not currently applied: their fallout is not an
     // echo either.
@@ -302,7 +387,11 @@ fn provider_applied_changes_absorb_matching_observations_only() {
         state: LocalActionState::Requeued,
         ..action.clone()
     };
-    assert!(!echo_matches(&requeued, item, Path::new("docs\\report.txt")));
+    assert!(!echo_matches(
+        &requeued,
+        item,
+        Path::new("docs\\report.txt")
+    ));
 }
 
 #[test]
@@ -372,9 +461,15 @@ fn deletions_require_a_completed_non_invalidated_scan() {
         })
     };
     assert!(!hfdrive_provider::sync::observe::deletion_evidence(&None));
-    assert!(!hfdrive_provider::sync::observe::deletion_evidence(&scan(true, true)));
-    assert!(!hfdrive_provider::sync::observe::deletion_evidence(&scan(false, false)));
-    assert!(hfdrive_provider::sync::observe::deletion_evidence(&scan(true, false)));
+    assert!(!hfdrive_provider::sync::observe::deletion_evidence(&scan(
+        true, true
+    )));
+    assert!(!hfdrive_provider::sync::observe::deletion_evidence(&scan(
+        false, false
+    )));
+    assert!(hfdrive_provider::sync::observe::deletion_evidence(&scan(
+        true, false
+    )));
 }
 
 #[test]
@@ -413,7 +508,10 @@ fn capture_evidence_binds_identity_and_never_wildcards_usn() {
     };
     let state = evidence.to_file_state();
     assert_eq!(state.size, 12);
-    assert_eq!(state.usn, None, "an unknown USN stays unknown, never a wildcard");
+    assert_eq!(
+        state.usn, None,
+        "an unknown USN stays unknown, never a wildcard"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -436,7 +534,9 @@ fn every_intent_shape_round_trips_through_durable_json() {
             name: "moved.txt".to_owned(),
             content: pending_content(),
         },
-        SyncIntent::Delete { item_id: uuid::Uuid::new_v4() },
+        SyncIntent::Delete {
+            item_id: uuid::Uuid::new_v4(),
+        },
     ] {
         let record = entry_for(OutboxState::Observed, intent.clone(), 3);
         assert_eq!(parse_intent(&record).unwrap(), intent);

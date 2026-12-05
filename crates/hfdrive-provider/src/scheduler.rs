@@ -198,8 +198,12 @@ impl PolicyState {
                 match self.network {
                     NetworkState::Online => Ok(()),
                     NetworkState::Offline => Err(ScheduleError::Offline),
-                    NetworkState::Metered { background_allowed: true } => Ok(()),
-                    NetworkState::Metered { background_allowed: false } => Err(ScheduleError::Metered),
+                    NetworkState::Metered {
+                        background_allowed: true,
+                    } => Ok(()),
+                    NetworkState::Metered {
+                        background_allowed: false,
+                    } => Err(ScheduleError::Metered),
                 }
             }
             ResourceKind::Read | ResourceKind::Metadata => {
@@ -209,9 +213,15 @@ impl PolicyState {
                 match self.network {
                     NetworkState::Online => Ok(()),
                     NetworkState::Offline => Err(ScheduleError::Offline),
-                    NetworkState::Metered { background_allowed: true } => Ok(()),
-                    NetworkState::Metered { background_allowed: false } if class.is_user_blocking() => Ok(()),
-                    NetworkState::Metered { background_allowed: false } => Err(ScheduleError::Metered),
+                    NetworkState::Metered {
+                        background_allowed: true,
+                    } => Ok(()),
+                    NetworkState::Metered {
+                        background_allowed: false,
+                    } if class.is_user_blocking() => Ok(()),
+                    NetworkState::Metered {
+                        background_allowed: false,
+                    } => Err(ScheduleError::Metered),
                 }
             }
         }
@@ -369,7 +379,11 @@ impl GateInner {
         }
         state.stamp += 1;
         let stamp = state.stamp;
-        match state.drive_stamps.iter_mut().find(|(known, _)| *known == drive) {
+        match state
+            .drive_stamps
+            .iter_mut()
+            .find(|(known, _)| *known == drive)
+        {
             Some(entry) => entry.1 = stamp,
             None => state.drive_stamps.push((drive, stamp)),
         }
@@ -389,7 +403,12 @@ impl GateInner {
     }
 
     fn drive_stamp(state: &GateState, drive: &Uuid) -> u64 {
-        state.drive_stamps.iter().find(|(known, _)| known == drive).map(|(_, stamp)| *stamp).unwrap_or(0)
+        state
+            .drive_stamps
+            .iter()
+            .find(|(known, _)| known == drive)
+            .map(|(_, stamp)| *stamp)
+            .unwrap_or(0)
     }
 }
 
@@ -422,19 +441,32 @@ fn pump(gate: &GateInner) {
         let mut best: Option<usize> = None;
         let mut best_key: Option<(u8, u64, u64)> = None;
         for (index, entry) in state.queue.iter().enumerate() {
-            if !entry.class.is_foreground_hydration() && state.active_background >= gate.background_limit {
+            if !entry.class.is_foreground_hydration()
+                && state.active_background >= gate.background_limit
+            {
                 continue;
             }
-            let key = (entry.class.priority(), GateInner::drive_stamp(&state, &entry.drive), entry.seq);
+            let key = (
+                entry.class.priority(),
+                GateInner::drive_stamp(&state, &entry.drive),
+                entry.seq,
+            );
             if best_key.is_none_or(|current| key < current) {
                 best = Some(index);
                 best_key = Some(key);
             }
         }
         let Some(index) = best else { return };
-        let entry = state.queue.remove(index).expect("index was selected from the queue");
+        let entry = state
+            .queue
+            .remove(index)
+            .expect("index was selected from the queue");
         state.queued[entry.class as usize] = state.queued[entry.class as usize].saturating_sub(1);
-        let policy = gate.policy.lock().unwrap_or_else(|e| e.into_inner()).admit(gate.resource, entry.class);
+        let policy = gate
+            .policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .admit(gate.resource, entry.class);
         match policy {
             Ok(()) => {
                 gate.try_grant(&mut state, entry.class, entry.drive);
@@ -471,11 +503,19 @@ impl Future for AcquireFuture {
             Some(entry) => entry.clone(),
             None => return Poll::Ready(Err(ScheduleError::Cancelled)),
         };
-        let outcome = entry.state.lock().unwrap_or_else(|e| e.into_inner()).outcome;
+        let outcome = entry
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .outcome;
         match outcome {
             Some(Ok(())) => {
                 this.entry = None;
-                Poll::Ready(Ok(Permit { gate, class: entry.class, drive: entry.drive }))
+                Poll::Ready(Ok(Permit {
+                    gate,
+                    class: entry.class,
+                    drive: entry.drive,
+                }))
             }
             Some(Err(error)) => {
                 this.entry = None;
@@ -503,9 +543,16 @@ impl Drop for AcquireFuture {
     }
 }
 
-fn acquire(gate: &Arc<GateInner>, class: WorkClass, drive: Uuid) -> Result<AcquireFuture, ScheduleError> {
+fn acquire(
+    gate: &Arc<GateInner>,
+    class: WorkClass,
+    drive: Uuid,
+) -> Result<AcquireFuture, ScheduleError> {
     // Policy is checked before queuing so disallowed work fails immediately.
-    gate.policy.lock().unwrap_or_else(|e| e.into_inner()).admit(gate.resource, class)?;
+    gate.policy
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .admit(gate.resource, class)?;
     let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
     if gate.try_grant(&mut state, class, drive) {
         drop(state);
@@ -514,9 +561,15 @@ fn acquire(gate: &Arc<GateInner>, class: WorkClass, drive: Uuid) -> Result<Acqui
             class,
             drive,
             waker: Mutex::new(None),
-            state: Mutex::new(EntryState { outcome: Some(Ok(())), dropped: false }),
+            state: Mutex::new(EntryState {
+                outcome: Some(Ok(())),
+                dropped: false,
+            }),
         });
-        return Ok(AcquireFuture { gate: gate.clone(), entry: Some(entry) });
+        return Ok(AcquireFuture {
+            gate: gate.clone(),
+            entry: Some(entry),
+        });
     }
     if state.queued[class as usize] >= gate.queue_depth_per_class {
         return Err(ScheduleError::Busy);
@@ -528,12 +581,18 @@ fn acquire(gate: &Arc<GateInner>, class: WorkClass, drive: Uuid) -> Result<Acqui
         class,
         drive,
         waker: Mutex::new(None),
-        state: Mutex::new(EntryState { outcome: None, dropped: false }),
+        state: Mutex::new(EntryState {
+            outcome: None,
+            dropped: false,
+        }),
     });
     state.queued[class as usize] += 1;
     state.queue.push_back(entry.clone());
     drop(state);
-    Ok(AcquireFuture { gate: gate.clone(), entry: Some(entry) })
+    Ok(AcquireFuture {
+        gate: gate.clone(),
+        entry: Some(entry),
+    })
 }
 
 struct LimitsState {
@@ -598,7 +657,9 @@ impl StagingAdmission {
 
 impl std::fmt::Debug for StagingAdmission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StagingAdmission").field("bytes", &self.bytes()).finish()
+        f.debug_struct("StagingAdmission")
+            .field("bytes", &self.bytes())
+            .finish()
     }
 }
 
@@ -693,7 +754,9 @@ impl Scheduler {
     /// Live transfer-rate change (`0` = unlimited). Applies to every metered
     /// transport boundary immediately, including current waiters.
     pub fn set_transfer_rates(&self, upload_bytes_per_second: u64, download_bytes_per_second: u64) {
-        self.inner.budget.set_rates(upload_bytes_per_second, download_bytes_per_second);
+        self.inner
+            .budget
+            .set_rates(upload_bytes_per_second, download_bytes_per_second);
     }
 
     /// Live memory-limit change. Byte budgets resize in place; held
@@ -706,10 +769,16 @@ impl Scheduler {
         staging_admission_bytes: u64,
         minimum_free_bytes: u64,
     ) {
-        self.inner.transfer_memory.set_capacity(transfer_memory_bytes);
+        self.inner
+            .transfer_memory
+            .set_capacity(transfer_memory_bytes);
         self.inner.range_cache.set_max_bytes(range_cache_bytes);
         self.inner.staging.set_capacity(staging_admission_bytes);
-        self.inner.limits.lock().unwrap_or_else(|e| e.into_inner()).minimum_free_bytes = minimum_free_bytes;
+        self.inner
+            .limits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .minimum_free_bytes = minimum_free_bytes;
     }
 
     /// Pause/resume mutation and background scheduling. Pausing never drops
@@ -718,7 +787,11 @@ impl Scheduler {
     /// admission-time only — the caller must revalidate account/resource
     /// capabilities before dispatching resumed work.
     pub fn set_paused(&self, paused: bool) {
-        self.inner.policy.lock().unwrap_or_else(|e| e.into_inner()).paused = paused;
+        self.inner
+            .policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .paused = paused;
         pump(&self.inner.reads);
         pump(&self.inner.uploads);
         pump(&self.inner.metadata);
@@ -727,7 +800,11 @@ impl Scheduler {
     /// Live network posture (online / metered with explicit consent flag /
     /// offline). See [`NetworkState`].
     pub fn set_network_state(&self, network: NetworkState) {
-        self.inner.policy.lock().unwrap_or_else(|e| e.into_inner()).network = network;
+        self.inner
+            .policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .network = network;
         pump(&self.inner.reads);
         pump(&self.inner.uploads);
         pump(&self.inner.metadata);
@@ -736,7 +813,11 @@ impl Scheduler {
     /// Free-space observation used by staging admission
     /// ([`Scheduler::staging_admission`]).
     pub fn set_free_space_probe(&self, probe: Option<Arc<dyn FreeSpaceProbe>>) {
-        self.inner.limits.lock().unwrap_or_else(|e| e.into_inner()).free_space_probe = probe;
+        self.inner
+            .limits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .free_space_probe = probe;
     }
 
     /// Acquire one global range-read slot (cancellation-aware, bounded queue).
@@ -791,7 +872,11 @@ impl Scheduler {
         cancel: &CancellationToken,
     ) -> Result<ByteReservation, ScheduleError> {
         let _ = class;
-        self.inner.transfer_memory.reserve(bytes, cancel).await.map_err(map_budget_error)
+        self.inner
+            .transfer_memory
+            .reserve(bytes, cancel)
+            .await
+            .map_err(map_budget_error)
     }
 
     /// Inner step of [`Scheduler::staging_admission`]: reserves the capture's
@@ -821,7 +906,10 @@ impl Scheduler {
         let _ = (class, drive);
         let (minimum_free, available) = {
             let limits = self.inner.limits.lock().unwrap_or_else(|e| e.into_inner());
-            let available = limits.free_space_probe.as_ref().and_then(|probe| probe.available_bytes(staging_path));
+            let available = limits
+                .free_space_probe
+                .as_ref()
+                .and_then(|probe| probe.available_bytes(staging_path));
             (limits.minimum_free_bytes, available)
         };
         if let Some(available) = available
@@ -835,7 +923,11 @@ impl Scheduler {
         if occupancy > self.inner.staging.capacity_bytes() {
             return Err(ScheduleError::ReservationTooLarge);
         }
-        self.inner.staging.reserve(occupancy, cancel).await.map_err(map_budget_error)
+        self.inner
+            .staging
+            .reserve(occupancy, cancel)
+            .await
+            .map_err(map_budget_error)
     }
 
     /// The serialized staging-admission critical section for one capture:
@@ -866,20 +958,45 @@ impl Scheduler {
     {
         // `lock_owned` yields a 'static guard: it outlives this call by
         // design (the caller holds it until its capture completes).
-        let section = self.inner.staging_admission_section.clone().lock_owned().await;
-        let retained_bytes = retained.await.map_err(StagingAdmissionError::RetainedOccupancy)?;
+        let section = self
+            .inner
+            .staging_admission_section
+            .clone()
+            .lock_owned()
+            .await;
+        let retained_bytes = retained
+            .await
+            .map_err(StagingAdmissionError::RetainedOccupancy)?;
         let reservation = self
             .reserve_staging(class, drive, staging_path, bytes, retained_bytes, cancel)
             .await?;
-        Ok(StagingAdmission { reservation, _section: section })
+        Ok(StagingAdmission {
+            reservation,
+            _section: section,
+        })
     }
 
     /// Occupancy snapshot for status/diagnostics.
     pub fn stats(&self) -> SchedulerStats {
         let (read_active, upload_active, metadata_active, queued_by_class) = {
-            let reads = self.inner.reads.state.lock().unwrap_or_else(|e| e.into_inner());
-            let uploads = self.inner.uploads.state.lock().unwrap_or_else(|e| e.into_inner());
-            let metadata = self.inner.metadata.state.lock().unwrap_or_else(|e| e.into_inner());
+            let reads = self
+                .inner
+                .reads
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let uploads = self
+                .inner
+                .uploads
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let metadata = self
+                .inner
+                .metadata
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let queued = std::array::from_fn(|index| {
                 reads.queued[index] + uploads.queued[index] + metadata.queued[index]
             });
@@ -933,23 +1050,42 @@ mod tests {
     #[tokio::test]
     async fn stats_aggregate_queued_work_across_all_resource_gates() {
         let scheduler = Scheduler::new(SchedulerConfig {
-            read_concurrency: 1, foreground_read_reservation: 0,
-            upload_concurrency: 1, metadata_concurrency: 1,
+            read_concurrency: 1,
+            foreground_read_reservation: 0,
+            upload_concurrency: 1,
+            metadata_concurrency: 1,
             ..SchedulerConfig::default()
         });
         let cancel = CancellationToken::new();
-        let read = scheduler.acquire_read(WorkClass::LocalEdit, drive(1), &cancel).await.unwrap();
-        let upload = scheduler.acquire_upload(WorkClass::LocalEdit, drive(1), &cancel).await.unwrap();
-        let metadata = scheduler.acquire_metadata(WorkClass::DirectoryMetadata, drive(1), &cancel).await.unwrap();
+        let read = scheduler
+            .acquire_read(WorkClass::LocalEdit, drive(1), &cancel)
+            .await
+            .unwrap();
+        let upload = scheduler
+            .acquire_upload(WorkClass::LocalEdit, drive(1), &cancel)
+            .await
+            .unwrap();
+        let metadata = scheduler
+            .acquire_metadata(WorkClass::DirectoryMetadata, drive(1), &cancel)
+            .await
+            .unwrap();
         let queued_read = scheduler.acquire_read(WorkClass::LocalEdit, drive(2), &cancel);
         let queued_upload = scheduler.acquire_upload(WorkClass::LocalEdit, drive(2), &cancel);
-        let queued_metadata = scheduler.acquire_metadata(WorkClass::DirectoryMetadata, drive(2), &cancel);
+        let queued_metadata =
+            scheduler.acquire_metadata(WorkClass::DirectoryMetadata, drive(2), &cancel);
         tokio::pin!(queued_read, queued_upload, queued_metadata);
         poll_pending(queued_read.as_mut());
         poll_pending(queued_upload.as_mut());
         poll_pending(queued_metadata.as_mut());
         let stats = scheduler.stats();
-        assert_eq!((stats.read_active, stats.upload_active, stats.metadata_active), (1, 1, 1));
+        assert_eq!(
+            (
+                stats.read_active,
+                stats.upload_active,
+                stats.metadata_active
+            ),
+            (1, 1, 1)
+        );
         let mut expected = [0; 5];
         expected[WorkClass::LocalEdit as usize] = 2;
         expected[WorkClass::DirectoryMetadata as usize] = 1;
@@ -961,18 +1097,44 @@ mod tests {
         assert_eq!(scheduler.stats().queued_by_class, [0; 5]);
         drop((read, upload, metadata));
         let stats = scheduler.stats();
-        assert_eq!((stats.read_active, stats.upload_active, stats.metadata_active), (0, 0, 0));
+        assert_eq!(
+            (
+                stats.read_active,
+                stats.upload_active,
+                stats.metadata_active
+            ),
+            (0, 0, 0)
+        );
     }
 
     #[tokio::test]
     async fn permits_are_raii_and_capacity_is_global() {
         let scheduler = scheduler(2, 1);
-        let first = scheduler.acquire_read(WorkClass::BlockingHydration, drive(1), &CancellationToken::new()).await.unwrap();
-        let second = scheduler.acquire_read(WorkClass::BlockingHydration, drive(1), &CancellationToken::new()).await.unwrap();
+        let first = scheduler
+            .acquire_read(
+                WorkClass::BlockingHydration,
+                drive(1),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let second = scheduler
+            .acquire_read(
+                WorkClass::BlockingHydration,
+                drive(1),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
         let cancel = CancellationToken::new();
         let queued = scheduler.acquire_read(WorkClass::BlockingHydration, drive(1), &cancel);
         tokio::pin!(queued);
-        assert!(tokio::time::timeout(Duration::from_millis(30), &mut queued).await.is_err(), "capacity 2 admits no third read");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut queued)
+                .await
+                .is_err(),
+            "capacity 2 admits no third read"
+        );
         drop(first);
         assert!(queued.await.is_ok());
         drop(second);
@@ -985,11 +1147,20 @@ mod tests {
         // Three background reads may run; the 4th slot stays reserved.
         let mut held = Vec::new();
         for index in 0..3 {
-            held.push(scheduler.acquire_read(WorkClass::OfflinePin, drive(index), &token).await.unwrap());
+            held.push(
+                scheduler
+                    .acquire_read(WorkClass::OfflinePin, drive(index), &token)
+                    .await
+                    .unwrap(),
+            );
         }
         let blocked = scheduler.acquire_read(WorkClass::BackgroundScan, drive(9), &token);
         tokio::pin!(blocked);
-        assert!(tokio::time::timeout(Duration::from_millis(30), &mut blocked).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut blocked)
+                .await
+                .is_err()
+        );
         // Foreground hydration takes the reserved slot immediately.
         let foreground = tokio::time::timeout(
             Duration::from_secs(5),
@@ -1011,7 +1182,10 @@ mod tests {
             ..SchedulerConfig::default()
         });
         let token = CancellationToken::new();
-        let held = scheduler.acquire_read(WorkClass::BackgroundScan, drive(1), &token).await.unwrap();
+        let held = scheduler
+            .acquire_read(WorkClass::BackgroundScan, drive(1), &token)
+            .await
+            .unwrap();
         let scan = scheduler.acquire_read(WorkClass::BackgroundScan, drive(1), &token);
         let pin = scheduler.acquire_read(WorkClass::OfflinePin, drive(1), &token);
         let hydration = scheduler.acquire_read(WorkClass::BlockingHydration, drive(1), &token);
@@ -1022,9 +1196,15 @@ mod tests {
         poll_pending(pin.as_mut());
         poll_pending(hydration.as_mut());
         drop(held);
-        let hydration_permit = hydration.await.expect("highest priority class is granted first");
+        let hydration_permit = hydration
+            .await
+            .expect("highest priority class is granted first");
         // Nothing else was granted: capacity 1 is held by the hydration permit.
-        assert!(tokio::time::timeout(Duration::from_millis(30), &mut pin).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut pin)
+                .await
+                .is_err()
+        );
         drop(hydration_permit);
     }
 
@@ -1032,14 +1212,24 @@ mod tests {
     async fn equal_class_grants_round_robin_across_drives() {
         let scheduler = scheduler(1, 0);
         let token = CancellationToken::new();
-        let held = scheduler.acquire_read(WorkClass::LocalEdit, drive(1), &token).await.unwrap();
+        let held = scheduler
+            .acquire_read(WorkClass::LocalEdit, drive(1), &token)
+            .await
+            .unwrap();
         let first = scheduler.acquire_read(WorkClass::LocalEdit, drive(1), &token);
         let second = scheduler.acquire_read(WorkClass::LocalEdit, drive(2), &token);
         tokio::pin!(first);
         tokio::pin!(second);
         drop(held);
-        let winner = tokio::time::timeout(Duration::from_secs(5), &mut second).await.unwrap().unwrap();
-        assert_eq!(winner.drive(), drive(2), "the less-recently-served drive wins the tie");
+        let winner = tokio::time::timeout(Duration::from_secs(5), &mut second)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            winner.drive(),
+            drive(2),
+            "the less-recently-served drive wins the tie"
+        );
         drop(winner);
         assert!(first.await.is_ok());
     }
@@ -1053,12 +1243,18 @@ mod tests {
             ..SchedulerConfig::default()
         });
         let token = CancellationToken::new();
-        let held = scheduler.acquire_read(WorkClass::LocalEdit, drive(1), &token).await.unwrap();
+        let held = scheduler
+            .acquire_read(WorkClass::LocalEdit, drive(1), &token)
+            .await
+            .unwrap();
         let queued = scheduler.acquire_read(WorkClass::LocalEdit, drive(1), &token);
         tokio::pin!(queued);
         poll_pending(queued.as_mut());
         assert_eq!(
-            scheduler.acquire_read(WorkClass::LocalEdit, drive(1), &token).await.unwrap_err(),
+            scheduler
+                .acquire_read(WorkClass::LocalEdit, drive(1), &token)
+                .await
+                .unwrap_err(),
             ScheduleError::Busy,
             "per-class queue bound rejects overflow"
         );
@@ -1068,21 +1264,31 @@ mod tests {
             foreground_read_reservation: 0,
             ..SchedulerConfig::default()
         });
-        let held_metadata = cancellation_scheduler.acquire_read(WorkClass::DirectoryMetadata, drive(4), &token).await.unwrap();
-        let doomed = cancellation_scheduler.acquire_read(WorkClass::DirectoryMetadata, drive(3), &cancelled);
+        let held_metadata = cancellation_scheduler
+            .acquire_read(WorkClass::DirectoryMetadata, drive(4), &token)
+            .await
+            .unwrap();
+        let doomed =
+            cancellation_scheduler.acquire_read(WorkClass::DirectoryMetadata, drive(3), &cancelled);
         tokio::pin!(doomed);
         cancelled.cancel();
         assert_eq!(doomed.await.unwrap_err(), ScheduleError::Cancelled);
         drop(held_metadata);
         drop(held);
-        assert!(queued.await.is_ok(), "cancelled and dropped waits never leak slots");
+        assert!(
+            queued.await.is_ok(),
+            "cancelled and dropped waits never leak slots"
+        );
     }
 
     #[tokio::test]
     async fn dropped_waiters_never_leak_slots() {
         let scheduler = scheduler(1, 0);
         let token = CancellationToken::new();
-        let held = scheduler.acquire_read(WorkClass::LocalEdit, drive(1), &token).await.unwrap();
+        let held = scheduler
+            .acquire_read(WorkClass::LocalEdit, drive(1), &token)
+            .await
+            .unwrap();
         // Dropped while queued: capacity stays accounted.
         for _ in 0..8 {
             let doomed = scheduler.acquire_read(WorkClass::LocalEdit, drive(1), &token);
@@ -1091,15 +1297,21 @@ mod tests {
         }
         drop(held);
         // The gate fully recovers: two sequential admissions succeed.
-        let first = tokio::time::timeout(Duration::from_secs(5), scheduler.acquire_read(WorkClass::LocalEdit, drive(1), &token))
-            .await
-            .expect("slots recover after dropped waits")
-            .unwrap();
+        let first = tokio::time::timeout(
+            Duration::from_secs(5),
+            scheduler.acquire_read(WorkClass::LocalEdit, drive(1), &token),
+        )
+        .await
+        .expect("slots recover after dropped waits")
+        .unwrap();
         drop(first);
-        let second = tokio::time::timeout(Duration::from_secs(5), scheduler.acquire_read(WorkClass::LocalEdit, drive(1), &token))
-            .await
-            .expect("the gate keeps granting")
-            .unwrap();
+        let second = tokio::time::timeout(
+            Duration::from_secs(5),
+            scheduler.acquire_read(WorkClass::LocalEdit, drive(1), &token),
+        )
+        .await
+        .expect("the gate keeps granting")
+        .unwrap();
         drop(second);
     }
 
@@ -1109,36 +1321,64 @@ mod tests {
         let token = CancellationToken::new();
         scheduler.set_paused(true);
         assert_eq!(
-            scheduler.acquire_upload(WorkClass::LocalEdit, drive(1), &token).await.unwrap_err(),
+            scheduler
+                .acquire_upload(WorkClass::LocalEdit, drive(1), &token)
+                .await
+                .unwrap_err(),
             ScheduleError::Paused
         );
         assert_eq!(
-            scheduler.acquire_read(WorkClass::OfflinePin, drive(1), &token).await.unwrap_err(),
+            scheduler
+                .acquire_read(WorkClass::OfflinePin, drive(1), &token)
+                .await
+                .unwrap_err(),
             ScheduleError::Paused
         );
         // User-blocking browsing survives pause.
-        let browsing = scheduler.acquire_read(WorkClass::BlockingHydration, drive(1), &token).await.unwrap();
+        let browsing = scheduler
+            .acquire_read(WorkClass::BlockingHydration, drive(1), &token)
+            .await
+            .unwrap();
         drop(browsing);
-        let metadata = scheduler.acquire_metadata(WorkClass::DirectoryMetadata, drive(1), &token).await.unwrap();
+        let metadata = scheduler
+            .acquire_metadata(WorkClass::DirectoryMetadata, drive(1), &token)
+            .await
+            .unwrap();
         drop(metadata);
 
         scheduler.set_paused(false);
-        scheduler.set_network_state(NetworkState::Metered { background_allowed: false });
+        scheduler.set_network_state(NetworkState::Metered {
+            background_allowed: false,
+        });
         assert_eq!(
-            scheduler.acquire_read(WorkClass::OfflinePin, drive(1), &token).await.unwrap_err(),
+            scheduler
+                .acquire_read(WorkClass::OfflinePin, drive(1), &token)
+                .await
+                .unwrap_err(),
             ScheduleError::Metered
         );
         assert_eq!(
-            scheduler.acquire_upload(WorkClass::LocalEdit, drive(1), &token).await.unwrap_err(),
+            scheduler
+                .acquire_upload(WorkClass::LocalEdit, drive(1), &token)
+                .await
+                .unwrap_err(),
             ScheduleError::Metered
         );
         // Explicit metered consent unlocks background work.
-        scheduler.set_network_state(NetworkState::Metered { background_allowed: true });
-        let pin = scheduler.acquire_read(WorkClass::OfflinePin, drive(1), &token).await.unwrap();
+        scheduler.set_network_state(NetworkState::Metered {
+            background_allowed: true,
+        });
+        let pin = scheduler
+            .acquire_read(WorkClass::OfflinePin, drive(1), &token)
+            .await
+            .unwrap();
         drop(pin);
         scheduler.set_network_state(NetworkState::Offline);
         assert_eq!(
-            scheduler.acquire_read(WorkClass::BlockingHydration, drive(1), &token).await.unwrap_err(),
+            scheduler
+                .acquire_read(WorkClass::BlockingHydration, drive(1), &token)
+                .await
+                .unwrap_err(),
             ScheduleError::Offline
         );
     }
@@ -1185,11 +1425,17 @@ mod tests {
             }
         }
         let staging = Path::new("C:\\staging");
-        let probe = Arc::new(Probe { available: Some(120), asked: Mutex::new(Vec::new()) });
+        let probe = Arc::new(Probe {
+            available: Some(120),
+            asked: Mutex::new(Vec::new()),
+        });
         scheduler.set_free_space_probe(Some(probe.clone()));
         let error = admit(&scheduler, staging, 80, 0, &token).await.unwrap_err();
         assert!(
-            matches!(error, StagingAdmissionError::Refused(ScheduleError::DiskFull)),
+            matches!(
+                error,
+                StagingAdmissionError::Refused(ScheduleError::DiskFull)
+            ),
             "free-space floor is enforced before the budget, got {error:?}"
         );
         // Free space is asked of the staging path — never a sync root.
@@ -1207,17 +1453,26 @@ mod tests {
         // snapshots are never reclaimed to make room for a new capture.
         let error = admit(&scheduler, staging, 6, 95, &token).await.unwrap_err();
         assert!(
-            matches!(error, StagingAdmissionError::Refused(ScheduleError::ReservationTooLarge)),
+            matches!(
+                error,
+                StagingAdmissionError::Refused(ScheduleError::ReservationTooLarge)
+            ),
             "got {error:?}"
         );
         // Unknown free space admits on budget alone.
-        scheduler.set_free_space_probe(Some(Arc::new(Probe { available: None, asked: Mutex::new(Vec::new()) })));
+        scheduler.set_free_space_probe(Some(Arc::new(Probe {
+            available: None,
+            asked: Mutex::new(Vec::new()),
+        })));
         assert!(admit(&scheduler, staging, 60, 0, &token).await.is_ok());
         // Live shrink blocks new admission beyond the new budget.
         scheduler.set_memory_limits(64 * 1024 * 1024, 64 * 1024 * 1024, 10, 50);
         let error = admit(&scheduler, staging, 60, 0, &token).await.unwrap_err();
         assert!(
-            matches!(error, StagingAdmissionError::Refused(ScheduleError::ReservationTooLarge)),
+            matches!(
+                error,
+                StagingAdmissionError::Refused(ScheduleError::ReservationTooLarge)
+            ),
             "got {error:?}"
         );
     }
@@ -1272,10 +1527,17 @@ mod tests {
         // reports the retained bytes: 6 + 6 = 12 > the 10-byte budget, so the
         // capture is refused without reclaiming anything.
         drop(first);
-        assert_eq!(scheduler.stats().staging_used_bytes, 0, "the guard returned its reservation with it");
+        assert_eq!(
+            scheduler.stats().staging_used_bytes,
+            0,
+            "the guard returned its reservation with it"
+        );
         let error = second.await.unwrap_err();
         assert!(
-            matches!(error, StagingAdmissionError::Refused(ScheduleError::ReservationTooLarge)),
+            matches!(
+                error,
+                StagingAdmissionError::Refused(ScheduleError::ReservationTooLarge)
+            ),
             "got {error:?}"
         );
         assert_eq!(
@@ -1289,9 +1551,16 @@ mod tests {
     async fn transfer_rates_update_the_shared_wire_budget_live() {
         let scheduler = scheduler(4, 1);
         scheduler.set_transfer_rates(2048, 4096);
-        assert_eq!(scheduler.wire_budget().burst_bytes(), 1024 * 1024, "burst stays the 1 MiB contract value");
+        assert_eq!(
+            scheduler.wire_budget().burst_bytes(),
+            1024 * 1024,
+            "burst stays the 1 MiB contract value"
+        );
         scheduler.set_transfer_rates(0, 0);
-        scheduler.wire_budget().gate(hfdrive_hf::wire_budget::Direction::Upload, 8).await;
+        scheduler
+            .wire_budget()
+            .gate(hfdrive_hf::wire_budget::Direction::Upload, 8)
+            .await;
         assert_eq!(scheduler.wire_budget().counters().wire_write_bytes, 8);
     }
 }

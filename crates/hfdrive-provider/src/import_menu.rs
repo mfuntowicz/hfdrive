@@ -35,12 +35,19 @@ fn cache_path(base: &Path) -> PathBuf {
     base.join("shell").join(CACHE_FILE)
 }
 
-fn write_target_cache(base: &Path, mut targets: Vec<wire::ImportTarget>) -> Result<(), ImportMenuError> {
+fn write_target_cache(
+    base: &Path,
+    mut targets: Vec<wire::ImportTarget>,
+) -> Result<(), ImportMenuError> {
     targets.sort_by(|left, right| {
         left.owner_namespace
             .to_lowercase()
             .cmp(&right.owner_namespace.to_lowercase())
-            .then_with(|| left.bucket_name.to_lowercase().cmp(&right.bucket_name.to_lowercase()))
+            .then_with(|| {
+                left.bucket_name
+                    .to_lowercase()
+                    .cmp(&right.bucket_name.to_lowercase())
+            })
             .then_with(|| left.bucket_id.cmp(&right.bucket_id))
     });
     targets.truncate(MAX_TARGETS);
@@ -63,7 +70,10 @@ fn write_target_cache(base: &Path, mut targets: Vec<wire::ImportTarget>) -> Resu
     Ok(())
 }
 
-async fn refresh_targets(control: &NativeControl<crate::tokens::DurableTokens>, cancel: &CancellationToken) -> Result<Vec<wire::ImportTarget>, ImportMenuError> {
+async fn refresh_targets(
+    control: &NativeControl<crate::tokens::DurableTokens>,
+    cancel: &CancellationToken,
+) -> Result<Vec<wire::ImportTarget>, ImportMenuError> {
     let lease = control.capture_lease()?;
     let owners = control.whoami_owners(&lease, cancel).await?;
     let mut targets = Vec::new();
@@ -78,7 +88,10 @@ async fn refresh_targets(control: &NativeControl<crate::tokens::DurableTokens>, 
         };
         let buckets = control.list_buckets(&lease, &owner_ref, cancel).await?;
         for bucket in buckets {
-            match control.check_native_write(&lease, &bucket.binding, cancel).await {
+            match control
+                .check_native_write(&lease, &bucket.binding, cancel)
+                .await
+            {
                 Ok(()) => {}
                 Err(NativeError::PermissionDenied) => continue,
                 Err(error) => return Err(error.into()),
@@ -92,7 +105,11 @@ async fn refresh_targets(control: &NativeControl<crate::tokens::DurableTokens>, 
                 owner_namespace: bucket.binding.owner_namespace.as_str().to_owned(),
                 bucket_id: bucket.binding.bucket_id.as_str().to_owned(),
                 bucket_name: bucket.binding.bucket_name.as_str().to_owned(),
-                visibility: if bucket.private { wire::Visibility::Private } else { wire::Visibility::Public },
+                visibility: if bucket.private {
+                    wire::Visibility::Private
+                } else {
+                    wire::Visibility::Public
+                },
             });
             if targets.len() == MAX_TARGETS {
                 return Ok(targets);
@@ -105,7 +122,11 @@ async fn refresh_targets(control: &NativeControl<crate::tokens::DurableTokens>, 
 impl Provider {
     pub async fn import_menu_loop(self: Arc<Self>) {
         loop {
-            if let Some(account_key) = self.auth.active_profile().map(|profile| profile.account_key) {
+            if let Some(account_key) = self
+                .auth
+                .active_profile()
+                .map(|profile| profile.account_key)
+            {
                 let control = self.native_control(account_key);
                 match refresh_targets(&control, &self.operations.cancellation).await {
                     Ok(targets) => {
@@ -113,7 +134,9 @@ impl Provider {
                             tracing::warn!(error = %error, "import target cache write failed; preserving the previous cache");
                         }
                     }
-                    Err(error) => tracing::warn!(error = %error, "import target cache refresh failed; preserving the previous cache"),
+                    Err(error) => {
+                        tracing::warn!(error = %error, "import target cache refresh failed; preserving the previous cache")
+                    }
                 }
             } else if let Err(error) = write_target_cache(self.paths.base(), Vec::new()) {
                 tracing::warn!(error = %error, "import target cache could not be cleared without an active account");
@@ -169,7 +192,13 @@ mod tests {
     fn target_cap_is_enforced() {
         let directory = tempfile::tempdir().unwrap();
         let targets = (0..MAX_TARGETS + 4)
-            .map(|index| target("alice", &format!("bucket-{index:04}"), &format!("id-{index:04}")))
+            .map(|index| {
+                target(
+                    "alice",
+                    &format!("bucket-{index:04}"),
+                    &format!("id-{index:04}"),
+                )
+            })
             .collect::<Vec<_>>();
         write_target_cache(directory.path(), targets).unwrap();
         let bytes = std::fs::read(cache_path(directory.path())).unwrap();

@@ -16,6 +16,9 @@
 //! * [`publish`] — the crash-safe publication and application loop;
 //! * [`apply`] — guarded CFAPI local application with journaled actions;
 //! * [`remote`] — the remote effect boundary (native Xet + conditional HEAD);
+//! * [`ordinary_remote`] — the ordinary bucket tree at that boundary
+//!   (paginated inventory, direct observations, streamed reads, guarded
+//!   writes and the bounded sync-record CAS);
 //! * [`activity`] — live in-flight hydration/population spans for the
 //!   read-only `list_activity` projection;
 //! * [`recovery`] — unique, metadata-bound, hash-verified preservation copies
@@ -33,6 +36,10 @@ pub mod cfapi_pump;
 pub mod controller;
 pub mod engine;
 pub mod observe;
+pub mod ordinary;
+pub mod ordinary_agreement;
+pub mod ordinary_remote;
+pub mod ordinary_work;
 pub mod outbox;
 pub mod plan;
 pub mod publish;

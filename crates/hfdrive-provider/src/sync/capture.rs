@@ -44,9 +44,9 @@ use std::path::{Path, PathBuf};
 use hfdrive_core::ids::{ItemId, OperationId, SnapshotId, WorkspaceId};
 use hfdrive_state::{AccountStore, RetryClass};
 use hfdrive_windows::cfapi::identity::PlaceholderIdentity;
-use hfdrive_windows::filesystem::volume::{FileState, query_file_state};
-use hfdrive_windows::filesystem::snapshot::{capture_snapshot_with, PlaceholderPolicy};
 use hfdrive_windows::filesystem::FsError;
+use hfdrive_windows::filesystem::snapshot::{PlaceholderPolicy, capture_snapshot_with};
+use hfdrive_windows::filesystem::volume::{FileState, query_file_state};
 use tokio_util::sync::CancellationToken;
 
 use crate::scheduler::{Scheduler, WorkClass};
@@ -142,9 +142,11 @@ pub(crate) fn retained_snapshot_bytes(snapshots: &[hfdrive_state::SnapshotRecord
         ) {
             continue;
         }
-        let size = snapshot
-            .size
-            .unwrap_or_else(|| std::fs::metadata(&snapshot.path).map(|meta| meta.len()).unwrap_or(0));
+        let size = snapshot.size.unwrap_or_else(|| {
+            std::fs::metadata(&snapshot.path)
+                .map(|meta| meta.len())
+                .unwrap_or(0)
+        });
         bytes = bytes.saturating_add(size);
     }
     bytes
@@ -153,7 +155,9 @@ pub(crate) fn retained_snapshot_bytes(snapshots: &[hfdrive_state::SnapshotRecord
 /// Account-wide durable staging occupancy: registered snapshots plus setup
 /// captures retained before registration. Both journals are sampled inside
 /// the scheduler's shared admission section, including after a restart.
-pub(crate) async fn retained_staging_bytes(state: &AccountStore) -> Result<u64, hfdrive_state::StateError> {
+pub(crate) async fn retained_staging_bytes(
+    state: &AccountStore,
+) -> Result<u64, hfdrive_state::StateError> {
     let mut snapshots = Vec::new();
     for connection in state.list_connections().await? {
         snapshots.extend(state.list_snapshots(connection.connection_id).await?);
@@ -184,8 +188,8 @@ pub fn materialize_first(path: &Path, state: &FileState) -> Result<(), CaptureFa
 
 /// Runs one coherent capture and journals its evidence. Durable ordering:
 /// `begin_snapshot` (Capturing) -> `bind_snapshot_operation` (capture bound
-/// to its operation) -> flushed staged file -> `complete_snapshot`
-/// (Ready) -> transfer journal with capture evidence. Nothing external is
+/// to its operation) -> flushed staged file -> capture evidence (for upload-
+/// owned captures) -> `complete_snapshot` (Ready). Nothing external is
 /// referenced before the staged file is flushed.
 pub async fn capture_local_change(
     state: &AccountStore,
@@ -194,9 +198,32 @@ pub async fn capture_local_change(
     request: &CaptureRequest,
     cancel: &CancellationToken,
 ) -> Result<CapturedPayload, CaptureFailure> {
+    capture_local_change_inner(state, scheduler, drive, request, cancel, false).await
+}
+
+/// Upload-owned capture: persist the exact source identity/USN before the
+/// snapshot becomes Ready, closing the crash window between Ready and the
+/// caller's transfer-journal write.
+pub async fn capture_local_change_journaled(
+    state: &AccountStore,
+    scheduler: &Scheduler,
+    drive: uuid::Uuid,
+    request: &CaptureRequest,
+    cancel: &CancellationToken,
+) -> Result<CapturedPayload, CaptureFailure> {
+    capture_local_change_inner(state, scheduler, drive, request, cancel, true).await
+}
+
+async fn capture_local_change_inner(
+    state: &AccountStore,
+    scheduler: &Scheduler,
+    drive: uuid::Uuid,
+    request: &CaptureRequest,
+    cancel: &CancellationToken,
+    journal_evidence: bool,
+) -> Result<CapturedPayload, CaptureFailure> {
     // 1. Observed state, ownership gate and materialization gate.
-    let live = query_file_state(&request.source)
-        .map_err(|error| classify_missing(error))?;
+    let live = query_file_state(&request.source).map_err(|error| classify_missing(error))?;
     if let Some(expected) = &request.expected {
         if expected.identity.file_id != live.identity.file_id
             || expected.identity.volume_serial_number != live.identity.volume_serial_number
@@ -267,22 +294,59 @@ pub async fn capture_local_change(
     // 3. Durable capture intent, then the coherent read. The snapshot row is
     //    bound to its operation immediately after creation so the activity
     //    projection can prove this capture is really in flight for this work.
-    state
-        .begin_snapshot(
-            request.connection_id,
-            request.snapshot_id,
-            request.staging_dir.join(format!("{}.snap", request.snapshot_id)),
-        )
+    let staged_path = request
+        .staging_dir
+        .join(format!("{}.snap", request.snapshot_id));
+    match state
+        .snapshot(request.connection_id, request.snapshot_id)
         .await
-        .map_err(|error| CaptureFailure::Blocked(leak_state_error(&error)))?;
-    state
-        .bind_snapshot_operation(
-            request.connection_id,
-            request.snapshot_id,
-            request.operation_id,
-        )
-        .await
-        .map_err(|error| CaptureFailure::Blocked(leak_state_error(&error)))?;
+        .map_err(|error| CaptureFailure::Blocked(leak_state_error(&error)))?
+    {
+        None => {
+            state
+                .begin_snapshot(request.connection_id, request.snapshot_id, staged_path)
+                .await
+                .map_err(|error| CaptureFailure::Blocked(leak_state_error(&error)))?;
+            state
+                .bind_snapshot_operation(
+                    request.connection_id,
+                    request.snapshot_id,
+                    request.operation_id,
+                )
+                .await
+                .map_err(|error| CaptureFailure::Blocked(leak_state_error(&error)))?;
+        }
+        Some(row)
+            if row.status == hfdrive_state::SnapshotStatus::Capturing
+                && row.path == staged_path
+                && row.size.is_none()
+                && row.sha256.is_none()
+                && row.operation_id.is_none_or(|operation| {
+                    operation == request.operation_id
+                }) =>
+        {
+            // A retryable failure before capture evidence is not a snapshot.
+            // Reuse its empty registration and let File::create truncate any
+            // partial sink, rather than accumulating another Capturing row on
+            // every writer/sharing failure. Evidence-bearing registrations
+            // never come here: recovery must verify their original digest.
+            if row.operation_id.is_none() {
+                state
+                    .bind_snapshot_operation(
+                        request.connection_id,
+                        request.snapshot_id,
+                        request.operation_id,
+                    )
+                    .await
+                    .map_err(|error| CaptureFailure::Blocked(leak_state_error(&error)))?;
+            }
+        }
+        Some(_) => {
+            return Err(CaptureFailure::Blocked(
+                "the capture registration is not reusable",
+            ));
+        }
+    }
 
     // 3b. Bind the capture to a **real** expected observation taken at this
     //     boundary after materialization — never to `expected: None`'s "accept
@@ -322,13 +386,7 @@ pub async fn capture_local_change(
     // point for an ordinary file), so a replacement — a substituted plain file
     // or a link at the path — fails before any payload byte is read or staged.
     let captured = tokio::task::spawn_blocking(move || {
-        capture_snapshot_with(
-            &source,
-            &staging_dir,
-            snapshot_id,
-            Some(&observed),
-            policy,
-        )
+        capture_snapshot_with(&source, &staging_dir, snapshot_id, Some(&observed), policy)
     })
     .await
     .map_err(|_| CaptureFailure::Cancelled)?;
@@ -366,6 +424,24 @@ pub async fn capture_local_change(
         last_write_time_100ns: captured.evidence.state_after.last_write_time_100ns,
         usn: captured.evidence.usn,
     };
+    if journal_evidence {
+        let mut journal =
+            crate::sync::publish::load_journal(state, request.connection_id, request.operation_id)
+                .await
+                .map_err(|_| CaptureFailure::Blocked("capture evidence could not be read"))?;
+        journal.capture = Some(evidence.clone());
+        crate::sync::publish::save_capture_journal(
+            state,
+            request.connection_id,
+            request.operation_id,
+            request.snapshot_id,
+            captured.sha256,
+            &journal,
+        )
+        .await
+        .map_err(|_| CaptureFailure::Blocked("capture evidence could not be persisted"))?;
+        seams::after_capture_evidence()?;
+    }
     state
         .complete_snapshot(
             request.connection_id,
@@ -415,17 +491,23 @@ fn gate_source(
     item_id: ItemId,
 ) -> Result<Option<PlaceholderIdentity>, CaptureFailure> {
     if live.identity.is_encrypted() {
-        return Err(CaptureFailure::Blocked("EFS-encrypted content is not synchronized"));
+        return Err(CaptureFailure::Blocked(
+            "EFS-encrypted content is not synchronized",
+        ));
     }
     if live.identity.has_multiple_links() {
-        return Err(CaptureFailure::Blocked("multiply linked files are not uploaded"));
+        return Err(CaptureFailure::Blocked(
+            "multiply linked files are not uploaded",
+        ));
     }
     if !live.identity.is_reparse_point() {
         return Ok(None);
     }
     let placeholder = lookup
         .map_err(|_| CaptureFailure::Blocked("placeholder identity could not be verified"))?
-        .ok_or(CaptureFailure::Blocked("foreign reparse points are never uploaded"))?;
+        .ok_or(CaptureFailure::Blocked(
+            "foreign reparse points are never uploaded",
+        ))?;
     if placeholder.workspace != workspace {
         // An HFDR record from another workspace is never re-bound to this
         // connection's work.
@@ -509,12 +591,30 @@ fn leak_state_error(error: &hfdrive_state::StateError) -> &'static str {
 /// calls the empty stubs and pays nothing.
 #[cfg(test)]
 pub(crate) mod seams {
+    use super::CaptureFailure;
     use std::cell::RefCell;
     use std::path::Path;
 
     thread_local! {
         static BEFORE_SNAPSHOT: RefCell<Option<Box<dyn FnMut(&Path)>>> = RefCell::new(None);
         static RETAINED_SAMPLES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+        static AFTER_EVIDENCE: RefCell<
+            Option<Box<dyn FnMut() -> Result<(), CaptureFailure>>>,
+        > = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn after_capture_evidence() -> Result<(), CaptureFailure> {
+        if let Some(mut hook) = AFTER_EVIDENCE.with(|slot| slot.borrow_mut().take()) {
+            hook()
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn install_after_capture_evidence(
+        hook: Box<dyn FnMut() -> Result<(), CaptureFailure>>,
+    ) {
+        AFTER_EVIDENCE.with(|slot| *slot.borrow_mut() = Some(hook));
     }
 
     /// Runs (and clears) the pre-capture hook: it observes the source after
@@ -549,6 +649,7 @@ pub(crate) mod seams {
 
 #[cfg(not(test))]
 mod seams {
+    use super::CaptureFailure;
     use std::path::Path;
 
     #[inline]
@@ -556,6 +657,11 @@ mod seams {
 
     #[inline]
     pub(super) fn after_retained_sample(_retained: u64) {}
+
+    #[inline]
+    pub(super) fn after_capture_evidence() -> Result<(), CaptureFailure> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -594,14 +700,37 @@ mod tests {
             }
         };
         let retained = retained_snapshot_bytes(&[
-            record(hfdrive_state::SnapshotStatus::Capturing, None, "staging\\no-size-yet.snap"),
-            record(hfdrive_state::SnapshotStatus::Ready, Some(6), "staging\\six.snap"),
-            record(hfdrive_state::SnapshotStatus::Capturing, Some(3), "staging\\three.snap"),
+            record(
+                hfdrive_state::SnapshotStatus::Capturing,
+                None,
+                "staging\\no-size-yet.snap",
+            ),
+            record(
+                hfdrive_state::SnapshotStatus::Ready,
+                Some(6),
+                "staging\\six.snap",
+            ),
+            record(
+                hfdrive_state::SnapshotStatus::Capturing,
+                Some(3),
+                "staging\\three.snap",
+            ),
             // Completed/retired snapshots never count.
-            record(hfdrive_state::SnapshotStatus::Consumed, Some(100), "staging\\retired.snap"),
-            record(hfdrive_state::SnapshotStatus::Released, Some(100), "staging\\retired.snap"),
+            record(
+                hfdrive_state::SnapshotStatus::Consumed,
+                Some(100),
+                "staging\\retired.snap",
+            ),
+            record(
+                hfdrive_state::SnapshotStatus::Released,
+                Some(100),
+                "staging\\retired.snap",
+            ),
         ]);
-        assert_eq!(retained, 9, "a row with no recorded size contributes nothing here");
+        assert_eq!(
+            retained, 9,
+            "a row with no recorded size contributes nothing here"
+        );
 
         // An unmeasured capture counts its staged file's current length.
         let staging = tempfile::tempdir().unwrap();
@@ -637,27 +766,48 @@ mod tests {
             .unwrap();
         fixture
             .account
-            .complete_snapshot(fixture.connection, retained_id, 6, hfdrive_core::storage::Sha256Digest::of(b"retain"))
+            .complete_snapshot(
+                fixture.connection,
+                retained_id,
+                6,
+                hfdrive_core::storage::Sha256Digest::of(b"retain"),
+            )
             .await
             .unwrap();
         // A retired capture: its bytes never block admission again.
         let retired_id = SnapshotId::new();
         fixture
             .account
-            .begin_snapshot(fixture.connection, retired_id, staging.join(format!("{retired_id}.snap")))
+            .begin_snapshot(
+                fixture.connection,
+                retired_id,
+                staging.join(format!("{retired_id}.snap")),
+            )
             .await
             .unwrap();
         fixture
             .account
-            .complete_snapshot(fixture.connection, retired_id, 100, hfdrive_core::storage::Sha256Digest::of(b"retired"))
+            .complete_snapshot(
+                fixture.connection,
+                retired_id,
+                100,
+                hfdrive_core::storage::Sha256Digest::of(b"retired"),
+            )
             .await
             .unwrap();
-        fixture.account.retire_snapshot_consumed(fixture.connection, retired_id).await.unwrap();
+        fixture
+            .account
+            .retire_snapshot_consumed(fixture.connection, retired_id)
+            .await
+            .unwrap();
 
         let source = fixture.root.join("six.bin");
         std::fs::write(&source, b"123456").unwrap();
         let cancel = CancellationToken::new();
-        let probe = std::sync::Arc::new(Probe { available: Some(200), asked: std::sync::Mutex::new(Vec::new()) });
+        let probe = std::sync::Arc::new(Probe {
+            available: Some(200),
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
         let blocking = |budget| {
             let scheduler = crate::scheduler::Scheduler::new(crate::scheduler::SchedulerConfig {
                 staging_admission_bytes: budget,
@@ -680,8 +830,14 @@ mod tests {
             expected: None,
             workspace: fixture.workspace,
         };
-        let error = match capture_local_change(&fixture.account, &blocking(10), *request.workspace.as_uuid(), &request, &cancel)
-            .await
+        let error = match capture_local_change(
+            &fixture.account,
+            &blocking(10),
+            *request.workspace.as_uuid(),
+            &request,
+            &cancel,
+        )
+        .await
         {
             Ok(_) => panic!("the retained 6-byte snapshot blocks a second 6-byte capture"),
             Err(error) => error,
@@ -704,12 +860,14 @@ mod tests {
         assert_eq!(row.size, Some(6));
         assert_eq!(std::fs::read(&retained_path).unwrap(), b"retain");
         // The refused capture journaled nothing and staged nothing.
-        assert!(fixture
-            .account
-            .snapshot(fixture.connection, request.snapshot_id)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            fixture
+                .account
+                .snapshot(fixture.connection, request.snapshot_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // After reopen: a fresh scheduler holds no transient reservation, so
         // only the durable state rows can be blocking — and they still do.
@@ -720,7 +878,10 @@ mod tests {
         .await
         .unwrap();
         let account = reopened
-            .open_account(hfdrive_core::ids::AccountKey::from_subject("https://huggingface.co", "sync-fixture"))
+            .open_account(hfdrive_core::ids::AccountKey::from_subject(
+                "https://huggingface.co",
+                "sync-fixture",
+            ))
             .await
             .unwrap();
         let retry = CaptureRequest {
@@ -728,8 +889,14 @@ mod tests {
             operation_id: OperationId::new(),
             ..request
         };
-        let error = match capture_local_change(&account, &blocking(10), *retry.workspace.as_uuid(), &retry, &cancel)
-            .await
+        let error = match capture_local_change(
+            &account,
+            &blocking(10),
+            *retry.workspace.as_uuid(),
+            &retry,
+            &cancel,
+        )
+        .await
         {
             Ok(_) => panic!("the durable occupancy still blocks after reopen"),
             Err(error) => error,
@@ -742,12 +909,24 @@ mod tests {
         // Retiring the retained capture frees exactly its occupancy: the same
         // 6-byte capture now fits the 10-byte budget (6 + 0 ≤ 10). Nothing was
         // reclaimed to make that happen — retirement is the consumer's proof.
-        account.retire_snapshot_consumed(fixture.connection, retained_id).await.unwrap();
-        let captured = capture_local_change(&account, &blocking(10), *retry.workspace.as_uuid(), &retry, &cancel)
+        account
+            .retire_snapshot_consumed(fixture.connection, retained_id)
             .await
-            .expect("the capture fits once the retired snapshot no longer counts");
+            .unwrap();
+        let captured = capture_local_change(
+            &account,
+            &blocking(10),
+            *retry.workspace.as_uuid(),
+            &retry,
+            &cancel,
+        )
+        .await
+        .expect("the capture fits once the retired snapshot no longer counts");
         assert_eq!(captured.staged.size, 6);
-        assert_eq!(std::fs::read(&captured.staged.staged_path).unwrap(), b"123456");
+        assert_eq!(
+            std::fs::read(&captured.staged.staged_path).unwrap(),
+            b"123456"
+        );
         reopened.close().await.unwrap();
     }
 
@@ -780,7 +959,7 @@ mod tests {
                         owner_kind: OwnerKind::Personal,
                         owner_namespace: Namespace::new("test-user".to_owned()).unwrap(),
                     },
-                    prefix: RemotePrefix::new(format!("hfdrive/{workspace}")).unwrap(),
+                    prefix: RemotePrefix::workspace(),
                 },
                 initialize: false,
             })
@@ -865,12 +1044,14 @@ mod tests {
             ),
         );
         let (winner, loser) = match (result_a, result_b) {
-            (Ok(captured), Err(error)) => {
-                ((request_a, fixture.connection, source_a, captured), (request_b, other, error))
-            }
-            (Err(error), Ok(captured)) => {
-                ((request_b, other, source_b, captured), (request_a, fixture.connection, error))
-            }
+            (Ok(captured), Err(error)) => (
+                (request_a, fixture.connection, source_a, captured),
+                (request_b, other, error),
+            ),
+            (Err(error), Ok(captured)) => (
+                (request_b, other, source_b, captured),
+                (request_a, fixture.connection, error),
+            ),
             (Ok(_), Ok(_)) => panic!("both 6-byte captures admitted against a 10-byte budget"),
             (Err(first), Err(second)) => {
                 panic!("neither capture completed: {first:?}; {second:?}")
@@ -881,12 +1062,18 @@ mod tests {
 
         // Exactly one capture became `Ready` with its own bytes staged.
         assert_eq!(captured.staged.size, 6);
-        assert_eq!(std::fs::read(&captured.staged.staged_path).unwrap(), std::fs::read(&win_source).unwrap());
+        assert_eq!(
+            std::fs::read(&captured.staged.staged_path).unwrap(),
+            std::fs::read(&win_source).unwrap()
+        );
 
         // The other capture is refused: 6 new bytes behind the retained 6 do
         // not fit the 10-byte budget. Its intent stays queued; nothing is
         // reclaimed to make room for it.
-        assert!(matches!(error, CaptureFailure::Admission { .. }), "got {error:?}");
+        assert!(
+            matches!(error, CaptureFailure::Admission { .. }),
+            "got {error:?}"
+        );
         assert_eq!(
             error.error_code(),
             "reservation_too_large",
@@ -905,12 +1092,14 @@ mod tests {
         );
 
         // The refused capture journaled nothing and staged nothing.
-        assert!(fixture
-            .account
-            .snapshot(lose_connection, lose_request.snapshot_id)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            fixture
+                .account
+                .snapshot(lose_connection, lose_request.snapshot_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // Pending snapshots are never reclaimed: the winner's `Ready` row and
         // staged bytes survive the refusal untouched.
@@ -975,11 +1164,8 @@ mod tests {
         let item = ItemId::new();
         let mut placeholder_state = plain_state();
         placeholder_state.identity.attributes |= 0x400;
-        let identity = PlaceholderIdentity::file(
-            workspace,
-            item,
-            hfdrive_core::ids::VersionId::new(),
-        );
+        let identity =
+            PlaceholderIdentity::file(workspace, item, hfdrive_core::ids::VersionId::new());
 
         // The bound item: approved for in-place recapture.
         let approved =
@@ -988,12 +1174,28 @@ mod tests {
 
         // A placeholder of a different item: stale intent, re-observe. Never
         // rebound to this work.
-        let result = gate_source(&placeholder_state, Ok(Some(identity)), workspace, ItemId::new());
-        assert!(matches!(result, Err(CaptureFailure::Retry(FsError::IdentityChanged))));
+        let result = gate_source(
+            &placeholder_state,
+            Ok(Some(identity)),
+            workspace,
+            ItemId::new(),
+        );
+        assert!(matches!(
+            result,
+            Err(CaptureFailure::Retry(FsError::IdentityChanged))
+        ));
 
         // A record from another workspace is never re-bound either.
-        let result = gate_source(&placeholder_state, Ok(Some(identity)), WorkspaceId::new(), item);
-        assert!(matches!(result, Err(CaptureFailure::Retry(FsError::IdentityChanged))));
+        let result = gate_source(
+            &placeholder_state,
+            Ok(Some(identity)),
+            WorkspaceId::new(),
+            item,
+        );
+        assert!(matches!(
+            result,
+            Err(CaptureFailure::Retry(FsError::IdentityChanged))
+        ));
     }
 
     #[test]
@@ -1019,11 +1221,8 @@ mod tests {
     fn the_capture_boundary_binds_to_the_gate_observation_and_identity() {
         let workspace = WorkspaceId::new();
         let item = ItemId::new();
-        let identity = PlaceholderIdentity::file(
-            workspace,
-            item,
-            hfdrive_core::ids::VersionId::new(),
-        );
+        let identity =
+            PlaceholderIdentity::file(workspace, item, hfdrive_core::ids::VersionId::new());
         let mut placeholder = plain_state();
         placeholder.identity.attributes |= 0x400; // FILE_ATTRIBUTE_REPARSE_POINT
 
@@ -1051,7 +1250,10 @@ mod tests {
             workspace,
             item,
         );
-        assert!(matches!(result, Err(CaptureFailure::Retry(FsError::IdentityChanged))));
+        assert!(matches!(
+            result,
+            Err(CaptureFailure::Retry(FsError::IdentityChanged))
+        ));
 
         // A placeholder of another item is drift as well — never rebound.
         let other = PlaceholderIdentity::file(
@@ -1067,24 +1269,36 @@ mod tests {
             workspace,
             item,
         );
-        assert!(matches!(result, Err(CaptureFailure::Retry(FsError::IdentityChanged))));
+        assert!(matches!(
+            result,
+            Err(CaptureFailure::Retry(FsError::IdentityChanged))
+        ));
 
         // A foreign link appearing at the boundary after a plain gate is
         // refused at the ownership gate itself, never followed.
         let mut foreign = plain_state();
         foreign.identity.attributes |= 0x400;
-        let result =
-            bind_capture_source(None, &plain_state(), &foreign, Ok(None), workspace, item);
+        let result = bind_capture_source(None, &plain_state(), &foreign, Ok(None), workspace, item);
         assert!(matches!(result, Err(CaptureFailure::Blocked(_))));
 
         // An ordinary file capture refuses every reparse point at the reopen
         // too: a link substituted after this boundary fails before payload use.
-        let policy = bind_capture_source(None, &plain_state(), &plain_state(), Ok(None), workspace, item)
-            .expect("plain binding");
+        let policy = bind_capture_source(
+            None,
+            &plain_state(),
+            &plain_state(),
+            Ok(None),
+            workspace,
+            item,
+        )
+        .expect("plain binding");
         // A source that merely **grew** at the boundary — same file, same
         // volume, different length — is drift too: the reservation covers the
         // gate's length, so the grown bytes are never captured.
-        let grown = FileState { size: 12, ..placeholder.clone() };
+        let grown = FileState {
+            size: 12,
+            ..placeholder.clone()
+        };
         let result = bind_capture_source(
             Some(identity),
             &placeholder,
@@ -1097,7 +1311,10 @@ mod tests {
             matches!(result, Err(CaptureFailure::Retry(FsError::IdentityChanged))),
             "a growth at the capture boundary is never bound to the gate's reservation"
         );
-        let shrunk = FileState { size: 4, ..placeholder.clone() };
+        let shrunk = FileState {
+            size: 4,
+            ..placeholder.clone()
+        };
         let result = bind_capture_source(
             Some(identity),
             &placeholder,
@@ -1178,7 +1395,9 @@ mod tests {
         // No snapshot bytes were accepted: nothing was staged, and the durable
         // capture row is still an incomplete `Capturing` entry, not `Ready`.
         assert!(
-            std::fs::read_dir(&staging).map(|mut entries| entries.next().is_none()).unwrap_or(true),
+            std::fs::read_dir(&staging)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(true),
             "no staged bytes exist for the grown source"
         );
         let record = fixture
@@ -1216,7 +1435,10 @@ mod tests {
         .await
         .expect("the grown file is capturable once it is the observed state");
         assert_eq!(captured.staged.size, 12);
-        assert_eq!(std::fs::read(&captured.staged.staged_path).unwrap(), b"AAAAAAAAAAAA");
+        assert_eq!(
+            std::fs::read(&captured.staged.staged_path).unwrap(),
+            b"AAAAAAAAAAAA"
+        );
         fixture.state.close().await.unwrap();
     }
 
@@ -1251,7 +1473,10 @@ mod tests {
 
         seams::install_before_coherent_capture(Box::new(move |path| {
             std::fs::rename(&replacement, path).expect("replace the path");
-            let file = std::fs::OpenOptions::new().write(true).open(path).expect("open replacement");
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("open replacement");
             file.set_times(std::fs::FileTimes::new().set_modified(modified))
                 .expect("restore the original timestamp");
         }));
@@ -1280,7 +1505,9 @@ mod tests {
         )
         .await
         {
-            Ok(_) => panic!("a plain replacement between observation and capture is never accepted"),
+            Ok(_) => {
+                panic!("a plain replacement between observation and capture is never accepted")
+            }
             Err(error) => error,
         };
         assert!(
@@ -1290,7 +1517,9 @@ mod tests {
         // No snapshot bytes were accepted: nothing was staged and the durable
         // capture row is still an incomplete Capturing entry, not a Ready one.
         assert!(
-            std::fs::read_dir(&staging).map(|mut entries| entries.next().is_none()).unwrap_or(true),
+            std::fs::read_dir(&staging)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(true),
             "no staged bytes exist for the refused replacement"
         );
         let record = fixture
@@ -1321,7 +1550,118 @@ mod tests {
         )
         .await
         .expect("the replacement itself is capturable once it is the observed state");
-        assert_eq!(std::fs::read(&captured.staged.staged_path).unwrap(), b"BBBBBBBB");
+        assert_eq!(
+            std::fs::read(&captured.staged.staged_path).unwrap(),
+            b"BBBBBBBB"
+        );
+        fixture.state.close().await.unwrap();
+    }
+
+    /// Retryable writer failures reuse their unproven registration instead of
+    /// accumulating ambiguous Capturing rows. Independent capture work stays
+    /// runnable while the writer is held, and the released writer's original
+    /// operation then completes on that same registration.
+    #[tokio::test]
+    async fn repeated_sharing_failures_reuse_one_unproven_capture_registration() {
+        let fixture = crate::sync::test_support::connection_fixture().await;
+        let source = fixture.root.join("busy.bin");
+        let bytes = b"busy bytes";
+        std::fs::write(&source, bytes).unwrap();
+        let staging = fixture.directory.path().join("staging");
+        let operation = OperationId::new();
+        let snapshot = SnapshotId::new();
+        let request = CaptureRequest {
+            connection_id: fixture.connection,
+            source,
+            staging_dir: staging.clone(),
+            item_id: ItemId::new(),
+            operation_id: operation,
+            snapshot_id: snapshot,
+            upload_id: hfdrive_core::ids::UploadId::new(),
+            expected: None,
+            workspace: fixture.workspace,
+        };
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let holder = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&request.source)
+            .unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                capture_local_change_journaled(
+                    &fixture.account,
+                    &scheduler,
+                    *fixture.workspace.as_uuid(),
+                    &request,
+                    &cancel,
+                )
+                .await,
+                Err(CaptureFailure::Retry(FsError::SharingViolation))
+            ));
+        }
+        let snapshots = fixture
+            .account
+            .list_snapshots(fixture.connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshots
+                .iter()
+                .filter(|row| row.operation_id == Some(operation))
+                .count(),
+            1,
+            "two failures retain one reusable registration, not two ambiguous rows"
+        );
+        assert_eq!(snapshots[0].status, hfdrive_state::SnapshotStatus::Capturing);
+
+        let unrelated = CaptureRequest {
+            connection_id: fixture.connection,
+            source: fixture.root.join("unrelated.bin"),
+            staging_dir: staging.clone(),
+            item_id: ItemId::new(),
+            operation_id: OperationId::new(),
+            snapshot_id: SnapshotId::new(),
+            upload_id: hfdrive_core::ids::UploadId::new(),
+            expected: None,
+            workspace: fixture.workspace,
+        };
+        std::fs::write(&unrelated.source, b"unrelated").unwrap();
+        let unrelated = capture_local_change(
+            &fixture.account,
+            &scheduler,
+            *fixture.workspace.as_uuid(),
+            &unrelated,
+            &cancel,
+        )
+        .await
+        .expect("an unrelated capture proceeds while the first source is busy");
+        assert_eq!(unrelated.staged.size, 9);
+
+        drop(holder);
+        let captured = capture_local_change_journaled(
+            &fixture.account,
+            &scheduler,
+            *fixture.workspace.as_uuid(),
+            &request,
+            &cancel,
+        )
+        .await
+        .expect("the original operation captures after the writer releases");
+        assert_eq!(captured.staged.snapshot_id, snapshot);
+        assert_eq!(captured.staged.sha256, hfdrive_core::storage::Sha256Digest::of(bytes));
+        assert_eq!(std::fs::read(captured.staged.staged_path).unwrap(), bytes);
+        let rows = fixture
+            .account
+            .list_snapshots(fixture.connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.operation_id == Some(operation))
+                .count(),
+            1
+        );
         fixture.state.close().await.unwrap();
     }
 
@@ -1345,7 +1685,10 @@ mod tests {
             .arg(&foreign)
             .output()
             .unwrap();
-        assert!(created.status.success(), "failed to create isolated junction");
+        assert!(
+            created.status.success(),
+            "failed to create isolated junction"
+        );
 
         let staging = fixture.directory.path().join("staging");
         let request = CaptureRequest {
@@ -1380,7 +1723,9 @@ mod tests {
             "the final link is refused at the ownership gate, got {error:?}"
         );
         assert!(
-            std::fs::read_dir(&staging).map(|mut entries| entries.next().is_none()).unwrap_or(true),
+            std::fs::read_dir(&staging)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(true),
             "no staged bytes exist for the refused link"
         );
         assert_eq!(
@@ -1420,7 +1765,10 @@ mod tests {
             .arg(&foreign)
             .output()
             .unwrap();
-        assert!(created.status.success(), "failed to create isolated junction");
+        assert!(
+            created.status.success(),
+            "failed to create isolated junction"
+        );
         // The final component is a plain file; only its ancestor is the link,
         // so the metadata pre-check sees ordinary content and the refused
         // handle's own final path is the only evidence of the redirection.
@@ -1453,7 +1801,9 @@ mod tests {
             "the redirected handle never supplies the foreign bytes as a snapshot"
         );
         assert!(
-            std::fs::read_dir(&staging).map(|mut entries| entries.next().is_none()).unwrap_or(true),
+            std::fs::read_dir(&staging)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(true),
             "no foreign bytes were staged"
         );
         // The capture intent is journaled but never completes with the

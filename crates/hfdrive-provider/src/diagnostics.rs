@@ -15,41 +15,69 @@ impl Provider {
         if !destination.is_absolute() {
             return Err(invalid("Diagnostics destination must be an absolute path"));
         }
-        let roots = self.state.reconcile_connections().await.map_err(crate::operations::state_error)?;
-        let parent = destination.parent().ok_or_else(|| invalid("Diagnostics destination has no parent directory"))?;
+        let roots = self
+            .state
+            .reconcile_connections()
+            .await
+            .map_err(crate::operations::state_error)?;
+        let parent = destination
+            .parent()
+            .ok_or_else(|| invalid("Diagnostics destination has no parent directory"))?;
         std::fs::create_dir_all(parent).map_err(|_| crate::operations::internal())?;
         let parent = std::fs::canonicalize(parent).map_err(|_| crate::operations::internal())?;
-        let destination = parent.join(destination.file_name().ok_or_else(|| invalid("Diagnostics destination has no file name"))?);
+        let destination = parent.join(
+            destination
+                .file_name()
+                .ok_or_else(|| invalid("Diagnostics destination has no file name"))?,
+        );
         for record in roots {
             if let Ok(root) = std::fs::canonicalize(&record.root_path) {
                 if path_within(&root, &destination) {
-                    return Err(invalid("Diagnostics archives cannot be written inside a sync root"));
+                    return Err(invalid(
+                        "Diagnostics archives cannot be written inside a sync root",
+                    ));
                 }
             }
         }
         let connections = self.connection_statuses().await?;
         let account = self.status.borrow().account.clone();
-        let pending = self.state.pending_external_operations().await.map_err(crate::operations::state_error)?;
-        let global = self.state.settings("global".to_owned()).await.map_err(crate::operations::state_error)?;
+        let pending = self
+            .state
+            .pending_external_operations()
+            .await
+            .map_err(crate::operations::state_error)?;
+        let global = self
+            .state
+            .settings("global".to_owned())
+            .await
+            .map_err(crate::operations::state_error)?;
         let account_json = serde_json::json!({
             "state": account.state,
             "namespace": account.profile.as_ref().map(|profile| profile.namespace.as_str()),
             "account_key": account.profile.as_ref().map(|profile| profile.account_key.to_string()),
             "last_error": account.last_error,
         });
-        let connections_json = connections.iter().map(|status| {
-            let mut status = status.clone();
-            status.root_path = path_alias(&status.root_path);
-            status
-        }).collect::<Vec<_>>();
-        let pending_json = pending.iter().map(|operation| serde_json::json!({
-            "operation_id": operation.operation_id,
-            "kind": operation.kind,
-            "state": operation.state,
-            "account_key": operation.account_key,
-            "connection_id": operation.connection_id,
-            "error_code": operation.error_code,
-        })).collect::<Vec<_>>();
+        let connections_json = connections
+            .iter()
+            .map(|status| {
+                let mut status = status.clone();
+                status.root_path = path_alias(&status.root_path);
+                status
+            })
+            .collect::<Vec<_>>();
+        let pending_json = pending
+            .iter()
+            .map(|operation| {
+                serde_json::json!({
+                    "operation_id": operation.operation_id,
+                    "kind": operation.kind,
+                    "state": operation.state,
+                    "account_key": operation.account_key,
+                    "connection_id": operation.connection_id,
+                    "error_code": operation.error_code,
+                })
+            })
+            .collect::<Vec<_>>();
         let report = serde_json::json!({
             "schema": 1,
             "provider_version": env!("CARGO_PKG_VERSION"),
@@ -68,11 +96,20 @@ impl Provider {
             .create_new(true)
             .write(true)
             .open(&destination)
-            .map_err(|_| error(wire::ProtocolErrorCode::Conflict, "Diagnostics destination already exists or cannot be created"))?;
-        std::io::Write::write_all(&mut file, &archive).map_err(|_| crate::operations::internal())?;
+            .map_err(|_| {
+                error(
+                    wire::ProtocolErrorCode::Conflict,
+                    "Diagnostics destination already exists or cannot be created",
+                )
+            })?;
+        std::io::Write::write_all(&mut file, &archive)
+            .map_err(|_| crate::operations::internal())?;
         std::io::Write::flush(&mut file).map_err(|_| crate::operations::internal())?;
         Ok(wire::ExportDiagnosticsResult {
-            archive_path: destination.to_str().ok_or_else(|| invalid("Diagnostics destination is not valid UTF-8"))?.to_owned(),
+            archive_path: destination
+                .to_str()
+                .ok_or_else(|| invalid("Diagnostics destination is not valid UTF-8"))?
+                .to_owned(),
             redacted: true,
         })
     }
@@ -96,24 +133,42 @@ fn path_within(root: &std::path::Path, candidate: &std::path::Path) -> bool {
 
 fn diagnostics_markdown(report: &serde_json::Value) -> String {
     let mut out = "# HF Drive diagnostics (redacted)\n\n".to_owned();
-    out.push_str(&format!("Provider version: {}\n\n", env!("CARGO_PKG_VERSION")));
+    out.push_str(&format!(
+        "Provider version: {}\n\n",
+        env!("CARGO_PKG_VERSION")
+    ));
     if let Some(account) = report.get("account") {
         out.push_str(&format!("Account: {:?}\n\n", account.get("state")));
     }
-    if let Some(connections) = report.get("connections").and_then(serde_json::Value::as_array) {
+    if let Some(connections) = report
+        .get("connections")
+        .and_then(serde_json::Value::as_array)
+    {
         out.push_str(&format!("Connections: {}\n\n", connections.len()));
         for connection in connections {
             out.push_str(&format!(
                 "- {}: state={:?}, capability={:?}, root={}\n",
-                connection.get("connection_id").and_then(serde_json::Value::as_str).unwrap_or(""),
+                connection
+                    .get("connection_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
                 connection.get("state"),
                 connection.get("capability"),
-                connection.get("root_path").and_then(serde_json::Value::as_str).unwrap_or("")
+                connection
+                    .get("root_path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
             ));
         }
     }
-    if let Some(pending) = report.get("pending_external_operations").and_then(serde_json::Value::as_array) {
-        out.push_str(&format!("\nPending external operations: {}\n", pending.len()));
+    if let Some(pending) = report
+        .get("pending_external_operations")
+        .and_then(serde_json::Value::as_array)
+    {
+        out.push_str(&format!(
+            "\nPending external operations: {}\n",
+            pending.len()
+        ));
     }
     out
 }

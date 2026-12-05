@@ -652,7 +652,6 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             reconcile_requested: AtomicBool::new(true),
         });
 
-
         // Worker loop.
         let worker = runtime.clone();
         let worker_cancel = cancel.clone();

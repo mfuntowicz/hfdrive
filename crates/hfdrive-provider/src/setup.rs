@@ -1253,7 +1253,6 @@ impl Provider {
             requires_review,
         })
     }
-
 }
 
 /// Journals ownership before creating the file and completion before releasing

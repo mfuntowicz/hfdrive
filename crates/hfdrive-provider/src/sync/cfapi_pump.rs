@@ -61,6 +61,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use hfdrive_core::ids::{ConnectionId, ItemId, VersionId, WorkspaceId};
 use hfdrive_core::storage::ByteRange;
+use hfdrive_windows::cfapi::CfConnection;
 use hfdrive_windows::cfapi::events::{
     CancelTarget, CompletionEvent, DeleteNotification, FetchFailure, FetchRequest,
     PlaceholdersRequest, RenameNotification, TransferStatus,
@@ -68,7 +69,6 @@ use hfdrive_windows::cfapi::events::{
 use hfdrive_windows::cfapi::identity::PlaceholderIdentity;
 use hfdrive_windows::cfapi::ops::{MetadataSpec, PlaceholderCreate, PlaceholderRequestOutcome};
 use hfdrive_windows::cfapi::transfers::{TransferChunk, TransferCompletion, plan_chunks};
-use hfdrive_windows::cfapi::CfConnection;
 use hfdrive_windows::filesystem::WatchAction;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -109,7 +109,10 @@ pub trait PumpHost<R: RemoteOps>: Send + Sync + 'static {
     /// Durably ingest local observations (classification + intent
     /// persistence). Returns only after the durable records exist; `Err(())`
     /// means persistence failed and the OS operation must not be acknowledged.
-    fn observe(&self, observations: Vec<RawObservation>) -> impl Future<Output = Result<(), ()>> + Send;
+    fn observe(
+        &self,
+        observations: Vec<RawObservation>,
+    ) -> impl Future<Output = Result<(), ()>> + Send;
     /// Preserve dirty bytes before a destructive local removal. `Ok(())`
     /// means the bytes are durable outside the sync root.
     fn preserve_dirty(
@@ -292,9 +295,7 @@ pub async fn run_pump<R: RemoteOps, H: PumpHost<R>>(
     let connection = match Arc::try_unwrap(connection) {
         Ok(connection) => connection,
         Err(connection) => {
-            tracing::error!(
-                "pump connection owner leaked; refusing best-effort disconnect"
-            );
+            tracing::error!("pump connection owner leaked; refusing best-effort disconnect");
             drop(connection);
             return PumpOutcome {
                 disconnect: Err(u32::MAX),
@@ -408,7 +409,9 @@ impl FetchGuard {
 
     /// Report genuine transfer progress to the OS.
     fn report_progress(&self, total: u64, completed: u64) {
-        if let Err(error) = self.connection.report_progress(self.ack.transfer_key, total, completed)
+        if let Err(error) = self
+            .connection
+            .report_progress(self.ack.transfer_key, total, completed)
         {
             tracing::warn!(%error, "fetch progress report failed");
         }
@@ -430,7 +433,10 @@ impl Drop for FetchGuard {
             // The request never reached a real terminal (panic unwind, early
             // return, worker cancellation): complete it truthfully exactly
             // once here.
-            if let Err(error) = self.connection.fail_fetch(self.ack, self.required, FetchFailure::Internal) {
+            if let Err(error) =
+                self.connection
+                    .fail_fetch(self.ack, self.required, FetchFailure::Internal)
+            {
                 tracing::warn!(%error, "fetch guard terminal completion failed");
             }
         }
@@ -488,13 +494,7 @@ async fn serve_fetch<R: RemoteOps, H: PumpHost<R>>(
     let failure = match plan {
         Ok(chunks) => {
             fetch_flow(
-                host,
-                &cancel,
-                &cancelled,
-                identity,
-                file_size,
-                chunks,
-                &mut guard,
+                host, &cancel, &cancelled, identity, file_size, chunks, &mut guard,
             )
             .await
         }
@@ -646,7 +646,8 @@ async fn stream_run<R: RemoteOps>(
             if cancel.is_cancelled() {
                 return Err(FetchFailure::ProviderStopping);
             }
-            if pending.is_none() || pending_offset >= pending.as_ref().map(|p| p.len()).unwrap_or(0) {
+            if pending.is_none() || pending_offset >= pending.as_ref().map(|p| p.len()).unwrap_or(0)
+            {
                 pending = match reader.next_chunk(cancel).await {
                     Ok(Some(piece)) => Some(piece),
                     Ok(None) => {
@@ -673,7 +674,10 @@ async fn stream_run<R: RemoteOps>(
     }
     // Exact-consumption check: any unread tail means the stream disagreed
     // with the planned span; fail truthfully rather than hide bytes.
-    if pending.as_ref().is_some_and(|piece| pending_offset < piece.len()) {
+    if pending
+        .as_ref()
+        .is_some_and(|piece| pending_offset < piece.len())
+    {
         return Err(FetchFailure::Internal);
     }
     Ok(())
@@ -709,9 +713,14 @@ fn chunk_runs(chunks: &[TransferChunk], file_size: u64) -> Vec<(Vec<TransferChun
 /// A remote/read error's terminal failure. A cancellation that is not the
 /// request's own CFAPI cancellation is pump shutdown and is reported as
 /// `ProviderStopping`, never as the request's `Cancelled`.
-fn flow_failure(error: &RemoteError, cancelled: &Arc<std::sync::atomic::AtomicBool>) -> FetchFailure {
+fn flow_failure(
+    error: &RemoteError,
+    cancelled: &Arc<std::sync::atomic::AtomicBool>,
+) -> FetchFailure {
     match fetch_failure(error) {
-        FetchFailure::Cancelled if !cancelled.load(Ordering::SeqCst) => FetchFailure::ProviderStopping,
+        FetchFailure::Cancelled if !cancelled.load(Ordering::SeqCst) => {
+            FetchFailure::ProviderStopping
+        }
         other => other,
     }
 }
@@ -724,7 +733,9 @@ fn schedule_failure(
 ) -> FetchFailure {
     use crate::scheduler::ScheduleError;
     match error {
-        ScheduleError::Cancelled if !cancelled.load(Ordering::SeqCst) => FetchFailure::ProviderStopping,
+        ScheduleError::Cancelled if !cancelled.load(Ordering::SeqCst) => {
+            FetchFailure::ProviderStopping
+        }
         ScheduleError::Cancelled => FetchFailure::Cancelled,
         ScheduleError::Busy => FetchFailure::ResourceExhausted,
         // Unreachable for `BlockingHydration` (user-blocking work is admitted
@@ -765,7 +776,11 @@ async fn serve_placeholders<R: RemoteOps, H: PumpHost<R>>(
     connection: &Arc<CfConnection>,
     request: PlaceholdersRequest,
 ) {
-    let PlaceholdersRequest { ack, normalized_path, pattern } = request;
+    let PlaceholdersRequest {
+        ack,
+        normalized_path,
+        pattern,
+    } = request;
     let components: Vec<String> = std::path::Path::new(&normalized_path)
         .components()
         .filter(|component| !component.as_os_str().is_empty())
@@ -938,15 +953,21 @@ async fn handle_delete<R: RemoteOps, H: PumpHost<R>>(
     connection: &Arc<CfConnection>,
     delete: DeleteNotification,
 ) {
-    let DeleteNotification { ack, normalized_path, is_undelete, .. } = delete;
+    let DeleteNotification {
+        ack,
+        normalized_path,
+        is_undelete,
+        ..
+    } = delete;
     if is_undelete {
         // The user restored the entry; the ordinary observation path handles
         // the reappearance.
-        let observed = host.observe(vec![RawObservation {
-            relative_path: std::path::PathBuf::from(&normalized_path),
-            action: WatchAction::Added,
-        }])
-        .await;
+        let observed = host
+            .observe(vec![RawObservation {
+                relative_path: std::path::PathBuf::from(&normalized_path),
+                action: WatchAction::Added,
+            }])
+            .await;
         let _ = connection.ack_delete(ack, observation_ack_status(observed));
         return;
     }
@@ -962,18 +983,22 @@ async fn handle_delete<R: RemoteOps, H: PumpHost<R>>(
         .collect();
     if let Some(item_id) = host.resolve(&components).await {
         if host.is_dirty(item_id).await
-            && host.preserve_dirty(std::path::Path::new(&normalized_path)).await.is_err()
+            && host
+                .preserve_dirty(std::path::Path::new(&normalized_path))
+                .await
+                .is_err()
         {
-            let _ = connection
-                .ack_delete(ack, TransferStatus::Failed(FetchFailure::ResourceExhausted));
+            let _ =
+                connection.ack_delete(ack, TransferStatus::Failed(FetchFailure::ResourceExhausted));
             return;
         }
     }
-    let observed = host.observe(vec![RawObservation {
-        relative_path: std::path::PathBuf::from(&normalized_path),
-        action: WatchAction::Removed,
-    }])
-    .await;
+    let observed = host
+        .observe(vec![RawObservation {
+            relative_path: std::path::PathBuf::from(&normalized_path),
+            action: WatchAction::Removed,
+        }])
+        .await;
     let _ = connection.ack_delete(ack, observation_ack_status(observed));
 }
 
@@ -1035,7 +1060,10 @@ mod tests {
                 "pattern {pattern:?} dropped the copy source from the population"
             );
             assert_eq!(entries.len(), 3, "pattern {pattern:?} narrowed the listing");
-            assert!(complete, "pattern {pattern:?} made a full listing look partial");
+            assert!(
+                complete,
+                "pattern {pattern:?} made a full listing look partial"
+            );
         }
     }
 
@@ -1077,11 +1105,17 @@ mod tests {
             ],
         );
         assert_eq!(
-            entries.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
+            entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
             vec!["good.txt", "dir"],
             "representable entries are still delivered in full"
         );
-        assert!(!complete, "a subset delivery must never claim to be complete");
+        assert!(
+            !complete,
+            "a subset delivery must never claim to be complete"
+        );
     }
 
     /// Every child reaches an entry: no 1000-entry truncation, and the

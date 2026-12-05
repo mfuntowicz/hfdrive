@@ -64,6 +64,8 @@ pub mod codes {
     pub const PUBLISH_PRECONDITION_FAILED: &str = "publish_precondition_failed";
     /// The conditional publication outcome is unknown; resolving by identity.
     pub const PUBLISH_AMBIGUOUS: &str = "publish_ambiguous";
+    /// A shared ordinary cleanup obligation is not durable yet; retry before HEAD.
+    pub const ORDINARY_CLEANUP_PENDING: &str = "ordinary_cleanup_pending";
     /// The pure reconciliation planner refused the round.
     pub const PLAN_FAILED: &str = "plan_failed";
     /// A guarded local apply refused or failed (see the detail).
@@ -160,21 +162,41 @@ fn fs_code(error: &hfdrive_windows::filesystem::FsError) -> &'static str {
 /// local paths). Classified codes are preserved exactly.
 pub fn publish_error_parts(error: &PublishError) -> (&'static str, String) {
     let code = match error {
+        PublishError::Plan(crate::sync::plan::PlanError::Remote(RemoteError::Cancelled)) => {
+            "cancelled"
+        }
         PublishError::Plan(_) => codes::PLAN_FAILED,
         PublishError::Remote(error) => remote_code(error),
         PublishError::State(error) => state_code(error),
         PublishError::Capture { code, .. } => code,
+        PublishError::Ordinary(error) => ordinary_error_code(error),
         PublishError::LocalApply(_) => codes::LOCAL_APPLY_FAILED,
         PublishError::UnsupportedFormat => codes::UNSUPPORTED_FORMAT,
         PublishError::Cancelled => "cancelled",
     };
     let detail = match error {
-        PublishError::Remote(RemoteError::Rejected { .. }) => {
-            "the remote request was rejected".to_owned()
-        }
+        PublishError::Remote(RemoteError::Rejected { .. })
+        | PublishError::Ordinary(crate::sync::ordinary_agreement::OrdinaryError::Remote(
+            RemoteError::Rejected { .. },
+        )) => "the remote request was rejected".to_owned(),
         _ => error.to_string(),
     };
     (code, detail)
+}
+
+/// The durable work class of one ordinary sync failure. Remote and state
+/// causes keep their exact classified codes; agreement/format causes are
+/// refusals the user can act on.
+fn ordinary_error_code(error: &crate::sync::ordinary_agreement::OrdinaryError) -> &'static str {
+    use crate::sync::ordinary_agreement::OrdinaryError;
+    match error {
+        OrdinaryError::Remote(error) => remote_code(error),
+        OrdinaryError::State(error) => state_code(error),
+        OrdinaryError::Agreement(_) | OrdinaryError::Format => codes::UNSUPPORTED_FORMAT,
+        OrdinaryError::Plan(_) | OrdinaryError::Rejected(_) => codes::PLAN_FAILED,
+        OrdinaryError::Stale => codes::PUBLISH_PRECONDITION_FAILED,
+        OrdinaryError::SourceChanged => codes::SOURCE_CHANGED,
+    }
 }
 
 /// True when the failure is ordinary cancellation (shutdown, pause or a
@@ -182,7 +204,12 @@ pub fn publish_error_parts(error: &PublishError) -> (&'static str, String) {
 pub fn publish_is_cancellation(error: &PublishError) -> bool {
     matches!(
         error,
-        PublishError::Cancelled | PublishError::Remote(RemoteError::Cancelled)
+        PublishError::Cancelled
+            | PublishError::Remote(RemoteError::Cancelled)
+            | PublishError::Plan(crate::sync::plan::PlanError::Remote(RemoteError::Cancelled))
+            | PublishError::Ordinary(crate::sync::ordinary_agreement::OrdinaryError::Remote(
+                RemoteError::Cancelled
+            ))
     )
 }
 
@@ -199,10 +226,20 @@ pub async fn record_error(
     detail: &str,
 ) {
     if let Err(error) = state
-        .record_work_error(connection_id, kind, work_id, code.to_owned(), detail.to_owned())
+        .record_work_error(
+            connection_id,
+            kind,
+            work_id,
+            code.to_owned(),
+            detail.to_owned(),
+        )
         .await
     {
-        tracing::warn!(code, "work error could not be recorded: {}", state_code(&error));
+        tracing::warn!(
+            code,
+            "work error could not be recorded: {}",
+            state_code(&error)
+        );
     }
 }
 
@@ -230,8 +267,15 @@ pub async fn record_outbox_error(
     code: &str,
     detail: &str,
 ) {
-    record_error(state, connection_id, WorkErrorKind::Outbox, *operation.as_uuid(), code, detail)
-        .await;
+    record_error(
+        state,
+        connection_id,
+        WorkErrorKind::Outbox,
+        *operation.as_uuid(),
+        code,
+        detail,
+    )
+    .await;
 }
 
 /// Records one publication-loop failure against an outbox operation.
@@ -241,8 +285,14 @@ pub async fn record_outbox_failure(
     operation: OperationId,
     error: &PublishError,
 ) {
-    record_publish_error(state, connection_id, WorkErrorKind::Outbox, *operation.as_uuid(), error)
-        .await;
+    record_publish_error(
+        state,
+        connection_id,
+        WorkErrorKind::Outbox,
+        *operation.as_uuid(),
+        error,
+    )
+    .await;
 }
 
 /// Records one publication-loop failure against a journaled local action.
@@ -252,7 +302,14 @@ pub async fn record_action_failure(
     action: ActionId,
     error: &PublishError,
 ) {
-    record_publish_error(state, connection_id, WorkErrorKind::Action, *action.as_uuid(), error).await;
+    record_publish_error(
+        state,
+        connection_id,
+        WorkErrorKind::Action,
+        *action.as_uuid(),
+        error,
+    )
+    .await;
 }
 
 /// Records one publication-loop failure against a transfer journal row.
@@ -279,8 +336,19 @@ mod tests {
     #[test]
     fn cancellation_is_not_a_permanent_failure() {
         assert!(publish_is_cancellation(&PublishError::Cancelled));
-        assert!(publish_is_cancellation(&PublishError::Remote(RemoteError::Cancelled)));
-        assert!(!publish_is_cancellation(&PublishError::Remote(RemoteError::Transport)));
+        assert!(publish_is_cancellation(&PublishError::Remote(
+            RemoteError::Cancelled
+        )));
+        let candidate_view_cancel =
+            PublishError::Plan(crate::sync::plan::PlanError::Remote(RemoteError::Cancelled));
+        assert!(publish_is_cancellation(&candidate_view_cancel));
+        assert_eq!(publish_error_parts(&candidate_view_cancel).0, "cancelled");
+        assert!(publish_is_cancellation(&PublishError::Ordinary(
+            crate::sync::ordinary_agreement::OrdinaryError::Remote(RemoteError::Cancelled)
+        )));
+        assert!(!publish_is_cancellation(&PublishError::Remote(
+            RemoteError::Transport
+        )));
         assert!(!publish_is_cancellation(&PublishError::UnsupportedFormat));
         // Shutdown-like capture cancellation is classified as cancellation too.
         assert_eq!(
@@ -288,6 +356,77 @@ mod tests {
             "cancelled",
             "normal cancellation must not be reported as a failure class"
         );
+    }
+
+    #[tokio::test]
+    async fn nested_ordinary_cancellation_records_no_work_error() {
+        let fixture = crate::sync::test_support::connection_fixture().await;
+        let operation = OperationId::new();
+        let failure = PublishError::Ordinary(
+            crate::sync::ordinary_agreement::OrdinaryError::Remote(RemoteError::Transport),
+        );
+        record_outbox_failure(&fixture.account, fixture.connection, operation, &failure).await;
+        assert!(
+            fixture
+                .account
+                .work_error(
+                    fixture.connection,
+                    WorkErrorKind::Outbox,
+                    *operation.as_uuid(),
+                )
+                .await
+                .unwrap()
+                .is_some(),
+            "the fixture proves a real failure would be persisted"
+        );
+        fixture
+            .account
+            .clear_work_error(
+                fixture.connection,
+                WorkErrorKind::Outbox,
+                *operation.as_uuid(),
+            )
+            .await
+            .unwrap();
+        let error = PublishError::Ordinary(crate::sync::ordinary_agreement::OrdinaryError::Remote(
+            RemoteError::Cancelled,
+        ));
+        record_outbox_failure(&fixture.account, fixture.connection, operation, &error).await;
+        assert!(
+            fixture
+                .account
+                .work_error(
+                    fixture.connection,
+                    WorkErrorKind::Outbox,
+                    *operation.as_uuid(),
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let candidate_view_cancel =
+            PublishError::Plan(crate::sync::plan::PlanError::Remote(RemoteError::Cancelled));
+        record_outbox_failure(
+            &fixture.account,
+            fixture.connection,
+            operation,
+            &candidate_view_cancel,
+        )
+        .await;
+        assert!(
+            fixture
+                .account
+                .work_error(
+                    fixture.connection,
+                    WorkErrorKind::Outbox,
+                    *operation.as_uuid(),
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "pausing a candidate version lookup records no durable failure"
+        );
+        fixture.state.close().await.unwrap();
     }
 
     #[test]
@@ -357,6 +496,9 @@ mod tests {
             detail: "file identity does not match the expected state".to_owned(),
         });
         assert_eq!(code, codes::SOURCE_CHANGED);
-        assert!(detail.contains("file identity"), "safe structured detail survives");
+        assert!(
+            detail.contains("file identity"),
+            "safe structured detail survives"
+        );
     }
 }

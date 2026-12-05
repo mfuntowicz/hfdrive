@@ -24,9 +24,7 @@ use hfdrive_core::storage::DriveBinding;
 use hfdrive_state::AccountStore;
 use hfdrive_windows::cfapi::registration::{self, RegistrationInfo, sync_root_id};
 use hfdrive_windows::cfapi::{CfConnection, ConnectConfig, QueueCapacity};
-use hfdrive_windows::filesystem::validate::{
-    RootContext, ValidatedRoot, validate_sync_root,
-};
+use hfdrive_windows::filesystem::validate::{RootContext, ValidatedRoot, validate_sync_root};
 use hfdrive_windows::filesystem::volume::VolumeIdentity;
 
 /// Why a candidate root or binding was refused.
@@ -63,7 +61,9 @@ pub fn admit_root(
     configured: &[(PathBuf, DriveBinding)],
     user_sid: &str,
 ) -> Result<AdmissionEvidence, AdmissionError> {
-    admit_root_internal(connection, root, binding, state_dir, configured, user_sid, None)
+    admit_root_internal(
+        connection, root, binding, state_dir, configured, user_sid, None,
+    )
 }
 
 fn admit_root_internal(
@@ -96,7 +96,10 @@ fn admit_root_internal(
         Some(id) => id,
         None => sync_root_id(user_sid, connection).map_err(|_| AdmissionError::Registration)?,
     };
-    Ok(AdmissionEvidence { validated, sync_root_id: id })
+    Ok(AdmissionEvidence {
+        validated,
+        sync_root_id: id,
+    })
 }
 
 /// Durable registration identity for one connection.
@@ -163,13 +166,19 @@ pub async fn register_connection(
 }
 
 /// Unregisters one connection's sync root. Idempotent.
-pub fn unregister_connection(user_sid: &str, connection: ConnectionId) -> Result<(), AdmissionError> {
+pub fn unregister_connection(
+    user_sid: &str,
+    connection: ConnectionId,
+) -> Result<(), AdmissionError> {
     registration::unregister_sync_root(user_sid, connection)
         .map_err(|_| AdmissionError::Registration)
 }
 
 /// Checks one registration by stable ID without resolving a deleted folder.
-pub fn registration_present(user_sid: &str, connection: ConnectionId) -> Result<bool, AdmissionError> {
+pub fn registration_present(
+    user_sid: &str,
+    connection: ConnectionId,
+) -> Result<bool, AdmissionError> {
     registration::sync_root_registered(user_sid, connection)
         .map_err(|_| AdmissionError::Registration)
 }
@@ -177,7 +186,10 @@ pub fn registration_present(user_sid: &str, connection: ConnectionId) -> Result<
 /// Verifies the volume recorded at registration still backs the root. A
 /// moved/missing volume pauses the binding; it never rebinds to whatever
 /// volume now answers at the same path.
-pub fn verify_volume(record: &RegistrationRecord, current: &VolumeIdentity) -> Result<(), AdmissionError> {
+pub fn verify_volume(
+    record: &RegistrationRecord,
+    current: &VolumeIdentity,
+) -> Result<(), AdmissionError> {
     if current.guid_path == record.volume_guid && current.serial_number == record.volume_serial {
         Ok(())
     } else {
@@ -201,8 +213,14 @@ pub fn connect_root(
         queues: QueueCapacity::default(),
     };
     let (connection, streams) =
-        CfConnection::connect(&validated.final_path, config).map_err(|_| AdmissionError::Registration)?;
-    Ok(ConnectedRoot { connection, streams })
+        CfConnection::connect(&validated.final_path, config).map_err(|failure| {
+            tracing::warn!(error = %failure, "CFAPI sync root connect failed");
+            AdmissionError::Registration
+        })?;
+    Ok(ConnectedRoot {
+        connection,
+        streams,
+    })
 }
 
 /// Shuts one connection down cleanly: stop scheduling first (caller), then
@@ -228,6 +246,12 @@ pub struct RestoredConnection {
 /// reports. Connections whose registration is missing are re-registered from
 /// their validated root (idempotent reconnect); foreign registrations are
 /// never touched.
+///
+/// A requested connection that is not among the returned entries was skipped
+/// because its root is missing: it is recoverable but not admitted. Callers
+/// acting on one specific connection must check the returned entries and must
+/// never treat a skipped connection — or a whole-account call's unrelated
+/// members — as proof that their target was restored.
 pub async fn restore_connections(
     state: &AccountStore,
     connections: &[hfdrive_state::ConnectionRecord],
@@ -242,12 +266,15 @@ pub async fn restore_connections(
             .get("root_item_id")
             .and_then(serde_json::Value::as_str)
             .and_then(|value| value.parse::<ItemId>().ok())
-            .ok_or_else(|| AdmissionError::LocalRoot("durable root item identity is missing".to_owned()))?;
+            .ok_or_else(|| {
+                AdmissionError::LocalRoot("durable root item identity is missing".to_owned())
+            })?;
         // A deleted folder or disconnected volume pauses the binding; it does
         // not invalidate every other connection or turn into a generic
         // identity conflict. Other admission failures remain fatal because
         // they could attach the wrong root or registration.
-        if matches!(std::fs::symlink_metadata(&record.root_path), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+        if matches!(std::fs::symlink_metadata(&record.root_path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
             continue;
         }
         let configured = all
@@ -258,7 +285,10 @@ pub async fn restore_connections(
         let registration = load_registration(state, record.connection_id).await?;
         let expected = sync_root_id(user_sid, record.connection_id)
             .map_err(|_| AdmissionError::Registration)?;
-        if registration.as_ref().is_some_and(|registration| registration.sync_root_id != expected) {
+        if registration
+            .as_ref()
+            .is_some_and(|registration| registration.sync_root_id != expected)
+        {
             return Err(AdmissionError::Registration);
         }
         let evidence = admit_root_internal(
@@ -297,7 +327,8 @@ pub async fn restore_all_account_connections(
     for record in connections {
         let account = state.open_account(record.account_key).await?;
         restored.extend(
-            restore_connections(&account, std::slice::from_ref(record), state_dir, user_sid).await?,
+            restore_connections(&account, std::slice::from_ref(record), state_dir, user_sid)
+                .await?,
         );
     }
     Ok(restored)
@@ -326,7 +357,12 @@ mod tests {
     #[tokio::test]
     async fn absent_root_is_skipped_without_a_generic_restore_conflict() {
         let fixture = crate::sync::test_support::connection_fixture().await;
-        let record = fixture.account.get_connection(fixture.connection).await.unwrap().unwrap();
+        let record = fixture
+            .account
+            .get_connection(fixture.connection)
+            .await
+            .unwrap()
+            .unwrap();
         std::fs::remove_dir(&fixture.root).unwrap();
         let restored = restore_connections(
             &fixture.account,
@@ -336,7 +372,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(restored.is_empty(), "an absent root stays recoverable but inactive");
+        assert!(
+            restored.is_empty(),
+            "an absent root stays recoverable but inactive"
+        );
         fixture.state.close().await.unwrap();
     }
 }

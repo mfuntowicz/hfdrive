@@ -80,7 +80,9 @@ use uuid::Uuid;
 
 use crate::sync::activity::{LiveWorkKind, LiveWorkView};
 use crate::sync::outbox::{SyncIntent, parse_intent};
-use crate::{Provider, operations::error, operations::internal, operations::state_error, storage::invalid};
+use crate::{
+    Provider, operations::error, operations::internal, operations::state_error, storage::invalid,
+};
 
 /// Merged-source ranks in the global `(ms, rank, uuid)` order.
 const RANK_OUTBOX: u8 = 0;
@@ -134,7 +136,10 @@ fn source_after(cursor: Option<&ActivityPosition>, rank: u8) -> Option<(u64, Uui
 
 /// The same position in the state layer's keyset shape.
 fn state_after(cursor: Option<&ActivityPosition>, rank: u8) -> Option<WorkPageCursor> {
-    source_after(cursor, rank).map(|(created_at_ms, work_id)| WorkPageCursor { created_at_ms, work_id })
+    source_after(cursor, rank).map(|(created_at_ms, work_id)| WorkPageCursor {
+        created_at_ms,
+        work_id,
+    })
 }
 
 fn encode_cursor(connection: ConnectionId, position: &ActivityPosition) -> String {
@@ -176,7 +181,11 @@ fn decode_cursor(
     if parts.next().is_some() {
         return Err(invalid("Invalid activity continuation cursor"));
     }
-    Ok(ActivityPosition { created_at_ms, rank, work_id })
+    Ok(ActivityPosition {
+        created_at_ms,
+        rank,
+        work_id,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -195,7 +204,9 @@ fn durable_activity_id(connection: ConnectionId, kind: &str, work_id: Uuid) -> U
 /// explicit error — never a fabricated epoch timestamp.
 fn activity_timestamp(milliseconds: u64) -> Result<String, wire::ProtocolError> {
     if milliseconds == 0 {
-        return Err(unavailable_evidence("activity record has no real start time evidence"));
+        return Err(unavailable_evidence(
+            "activity record has no real start time evidence",
+        ));
     }
     let seconds = i64::try_from(milliseconds / 1_000)
         .map_err(|_| unavailable_evidence("activity start time is out of range"))?;
@@ -230,7 +241,11 @@ fn work_error_object(row: &WorkErrorRow) -> wire::ErrorObject {
         detail.to_owned()
     };
     match wire::ProtocolErrorCode::from_wire(&row.error_code) {
-        Some(code) => wire::ErrorObject { code, message, retry_after_ms: None },
+        Some(code) => wire::ErrorObject {
+            code,
+            message,
+            retry_after_ms: None,
+        },
         None => wire::ErrorObject {
             code: wire::ProtocolErrorCode::Internal,
             message: if detail.is_empty() {
@@ -270,7 +285,9 @@ enum ChangeClass {
 
 fn change_class(intent: &SyncIntent) -> ChangeClass {
     match intent {
-        SyncIntent::Create { content: Some(_), .. }
+        SyncIntent::Create {
+            content: Some(_), ..
+        }
         | SyncIntent::Content { .. }
         | SyncIntent::MoveAndContent { .. } => ChangeClass::ContentUpload,
         SyncIntent::Create { content: None, .. } => ChangeClass::Create,
@@ -290,7 +307,11 @@ fn outbox_stage(
     use wire::ActivityDirection as Direction;
     use wire::ActivityPhase as Phase;
     let content = matches!(class, ChangeClass::ContentUpload | ChangeClass::Rebind);
-    let pre_apply = if content { Direction::Upload } else { Direction::Metadata };
+    let pre_apply = if content {
+        Direction::Upload
+    } else {
+        Direction::Metadata
+    };
     Ok(match state {
         OutboxState::Complete => {
             return Err(unavailable_evidence(
@@ -379,14 +400,21 @@ struct Evidence<'a> {
 
 impl<'a> Evidence<'a> {
     fn new(account: &'a AccountStore, connection: ConnectionId) -> Self {
-        Self { account, connection, paths: HashMap::new() }
+        Self {
+            account,
+            connection,
+            paths: HashMap::new(),
+        }
     }
 
     /// The registry relative path of one item (the root's is `""`), `None`
     /// when the registry cannot resolve it. Ancestors are memoized per page
     /// and the walk is depth-bounded; a cyclic/corrupt namespace is an
     /// explicit error.
-    async fn display_path(&mut self, item_id: ItemId) -> Result<Option<String>, wire::ProtocolError> {
+    async fn display_path(
+        &mut self,
+        item_id: ItemId,
+    ) -> Result<Option<String>, wire::ProtocolError> {
         if let Some(cached) = self.paths.get(&item_id) {
             return Ok(cached.clone());
         }
@@ -402,9 +430,15 @@ impl<'a> Evidence<'a> {
                 break;
             }
             if chain.len() >= MAX_PATH_DEPTH {
-                return Err(unavailable_evidence("persisted item ancestry is unresolvable"));
+                return Err(unavailable_evidence(
+                    "persisted item ancestry is unresolvable",
+                ));
             }
-            let Some(record) = self.account.item(self.connection, current).await.map_err(state_error)?
+            let Some(record) = self
+                .account
+                .item(self.connection, current)
+                .await
+                .map_err(state_error)?
             else {
                 base = None;
                 break;
@@ -445,10 +479,18 @@ impl<'a> Evidence<'a> {
     ) -> Result<(Option<ItemId>, String), wire::ProtocolError> {
         let item_id = entry.item_id.or_else(|| intent_item_id(intent));
         match intent {
-            SyncIntent::Create { parent_id, name, .. }
-            | SyncIntent::Move { parent_id, name, .. }
-            | SyncIntent::MoveAndContent { parent_id, name, .. }
-            | SyncIntent::Resolve { parent_id, name, .. } => {
+            SyncIntent::Create {
+                parent_id, name, ..
+            }
+            | SyncIntent::Move {
+                parent_id, name, ..
+            }
+            | SyncIntent::MoveAndContent {
+                parent_id, name, ..
+            }
+            | SyncIntent::Resolve {
+                parent_id, name, ..
+            } => {
                 if name.is_empty() {
                     return Err(unavailable_evidence("persisted intent has no item name"));
                 }
@@ -462,9 +504,7 @@ impl<'a> Evidence<'a> {
                 };
                 Ok((item_id, full))
             }
-            SyncIntent::Content { .. }
-            | SyncIntent::Delete { .. }
-            | SyncIntent::Restore { .. } => {
+            SyncIntent::Content { .. } | SyncIntent::Delete { .. } | SyncIntent::Restore { .. } => {
                 if let Some(item_id) = item_id {
                     if let Some(path) = self.display_path(item_id).await? {
                         return Ok((Some(item_id), path));
@@ -473,7 +513,9 @@ impl<'a> Evidence<'a> {
                 if let Some(base) = base_item_name(entry) {
                     return Ok((item_id, base));
                 }
-                Err(unavailable_evidence("a persisted outbox record lacks item name evidence"))
+                Err(unavailable_evidence(
+                    "a persisted outbox record lacks item name evidence",
+                ))
             }
         }
     }
@@ -491,7 +533,9 @@ impl<'a> Evidence<'a> {
                 return Ok(path);
             }
         }
-        Err(unavailable_evidence("a journaled local action lacks item name evidence"))
+        Err(unavailable_evidence(
+            "a journaled local action lacks item name evidence",
+        ))
     }
 
     /// The item id and display name of one transfer row: its operation's
@@ -525,7 +569,9 @@ impl<'a> Evidence<'a> {
                 }
             }
         }
-        Err(unavailable_evidence("a transfer journal row lacks item name evidence"))
+        Err(unavailable_evidence(
+            "a transfer journal row lacks item name evidence",
+        ))
     }
 
     /// The display name of one live request: its request path hint, else the
@@ -541,7 +587,9 @@ impl<'a> Evidence<'a> {
                 return Ok(path);
             }
         }
-        Err(unavailable_evidence("a live request lacks item name evidence"))
+        Err(unavailable_evidence(
+            "a live request lacks item name evidence",
+        ))
     }
 }
 
@@ -618,9 +666,8 @@ async fn project_outbox(
     row: &OutboxWorkRow,
 ) -> Result<wire::ActivityRecord, wire::ProtocolError> {
     let entry = &row.entry;
-    let intent = parse_intent(entry).map_err(|_| {
-        unavailable_evidence("a persisted outbox intent is not valid intent JSON")
-    })?;
+    let intent = parse_intent(entry)
+        .map_err(|_| unavailable_evidence("a persisted outbox intent is not valid intent JSON"))?;
     let class = change_class(&intent);
     let snapshot = match entry.snapshot_id {
         Some(snapshot_id) => evidence
@@ -639,7 +686,11 @@ async fn project_outbox(
     )?;
     let failure = evidence
         .account
-        .work_error(evidence.connection, WorkErrorKind::Outbox, *entry.operation_id.as_uuid())
+        .work_error(
+            evidence.connection,
+            WorkErrorKind::Outbox,
+            *entry.operation_id.as_uuid(),
+        )
         .await
         .map_err(state_error)?;
     let last_error = match failure {
@@ -651,7 +702,10 @@ async fn project_outbox(
             // A row parked on a real user/auth action must carry its failure
             // classification; without one the projection cannot describe why
             // the work is stuck and fails closed instead of inventing one.
-            if matches!(entry.retry_class, RetryClass::NeedsUser | RetryClass::NeedsAuth) {
+            if matches!(
+                entry.retry_class,
+                RetryClass::NeedsUser | RetryClass::NeedsAuth
+            ) {
                 return Err(unavailable_evidence(
                     "a parked outbox record has no recorded failure classification",
                 ));
@@ -688,7 +742,11 @@ async fn project_action(
     let mut stage = action_stage(action.kind);
     let failure = evidence
         .account
-        .work_error(evidence.connection, WorkErrorKind::Action, *action.action_id.as_uuid())
+        .work_error(
+            evidence.connection,
+            WorkErrorKind::Action,
+            *action.action_id.as_uuid(),
+        )
         .await
         .map_err(state_error)?;
     if matches!(action.state, LocalActionState::Failed) && failure.is_none() {
@@ -868,22 +926,38 @@ impl Provider {
         // rank-adjusted position; nothing is ever scanned from an offset.
         let mut pool: Vec<Keyed> = Vec::new();
         let rows = account
-            .list_outbox_rows(connection, state_after(position.as_ref(), RANK_OUTBOX), request.limit)
+            .list_outbox_rows(
+                connection,
+                state_after(position.as_ref(), RANK_OUTBOX),
+                request.limit,
+            )
             .await
             .map_err(state_error)?;
         for row in rows {
             pool.push(Keyed {
-                key: (row.created_at_ms, RANK_OUTBOX, *row.entry.operation_id.as_uuid()),
+                key: (
+                    row.created_at_ms,
+                    RANK_OUTBOX,
+                    *row.entry.operation_id.as_uuid(),
+                ),
                 work: Work::Outbox(row),
             });
         }
         let rows = account
-            .list_action_rows(connection, state_after(position.as_ref(), RANK_ACTION), request.limit)
+            .list_action_rows(
+                connection,
+                state_after(position.as_ref(), RANK_ACTION),
+                request.limit,
+            )
             .await
             .map_err(state_error)?;
         for row in rows {
             pool.push(Keyed {
-                key: (row.created_at_ms, RANK_ACTION, *row.action.action_id.as_uuid()),
+                key: (
+                    row.created_at_ms,
+                    RANK_ACTION,
+                    *row.action.action_id.as_uuid(),
+                ),
                 work: Work::Action(row),
             });
         }
@@ -897,7 +971,11 @@ impl Provider {
             .map_err(state_error)?;
         for row in rows {
             pool.push(Keyed {
-                key: (row.created_at_ms, RANK_TRANSFER, *row.transfer.transfer_id.as_uuid()),
+                key: (
+                    row.created_at_ms,
+                    RANK_TRANSFER,
+                    *row.transfer.transfer_id.as_uuid(),
+                ),
                 work: Work::Transfer(row),
             });
         }
@@ -950,7 +1028,11 @@ impl Provider {
         let next_cursor = match (more, last) {
             (true, Some((created_at_ms, rank, work_id))) => Some(encode_cursor(
                 connection,
-                &ActivityPosition { created_at_ms, rank, work_id },
+                &ActivityPosition {
+                    created_at_ms,
+                    rank,
+                    work_id,
+                },
             )),
             _ => None,
         };
@@ -965,18 +1047,14 @@ impl Provider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hfdrive_core::ids::{
-        ActionId, DeviceId, OperationId, TransferId, VersionId, WorkspaceId,
-    };
+    use hfdrive_core::ids::{ActionId, DeviceId, OperationId, TransferId, VersionId, WorkspaceId};
     use hfdrive_core::storage::{
         BucketBinding, BucketId, BucketName, DriveBinding, Namespace, OwnerId, OwnerKind,
         RemotePrefix,
     };
-    use hfdrive_state::{
-        AccountRecord, AccountStatus, ConnectionMode, CredentialRef, ItemRecord,
-    };
-    use std::sync::atomic::AtomicU64;
+    use hfdrive_state::{AccountRecord, AccountStatus, ConnectionMode, CredentialRef, ItemRecord};
     use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
 
     // ---- cursor contract ------------------------------------------
 
@@ -994,7 +1072,10 @@ mod tests {
         // Positions are pure ordered positions: the sentinel UUIDs survive a
         // round trip, and a cursor keeps working after its row is deleted.
         for work_id in [Uuid::nil(), MAX_UUID] {
-            let sentinel = ActivityPosition { work_id, ..position };
+            let sentinel = ActivityPosition {
+                work_id,
+                ..position
+            };
             let encoded = encode_cursor(connection, &sentinel);
             assert_eq!(decode_cursor(&encoded, connection).unwrap(), sentinel);
         }
@@ -1010,10 +1091,17 @@ mod tests {
             String::new(),
             "conflicts-v1:x:0".to_owned(),
             format!("{CURSOR_PREFIX}:{connection}"),
-            format!("{CURSOR_PREFIX}:{connection}:not-a-number:0:{}", position.work_id),
+            format!(
+                "{CURSOR_PREFIX}:{connection}:not-a-number:0:{}",
+                position.work_id
+            ),
             format!("{CURSOR_PREFIX}:{connection}:1:4:{}", position.work_id),
             format!("{CURSOR_PREFIX}:{connection}:1:{}:not-a-uuid", RANK_LIVE),
-            format!("{CURSOR_PREFIX}:{connection}:1:{}:{}", RANK_LIVE, simple.simple()),
+            format!(
+                "{CURSOR_PREFIX}:{connection}:1:{}:{}",
+                RANK_LIVE,
+                simple.simple()
+            ),
             format!(
                 "{CURSOR_PREFIX}:{connection}:1:{}:{}:extra",
                 RANK_LIVE, position.work_id
@@ -1038,17 +1126,32 @@ mod tests {
             work_id: Uuid::new_v4(),
         };
         // Same rank: strictly after the exact UUID.
-        assert_eq!(source_after(Some(&position), RANK_TRANSFER), Some((42, position.work_id)));
+        assert_eq!(
+            source_after(Some(&position), RANK_TRANSFER),
+            Some((42, position.work_id))
+        );
         // Lower rank: exclude the whole equal timestamp.
-        assert_eq!(source_after(Some(&position), RANK_OUTBOX), Some((42, MAX_UUID)));
-        assert_eq!(source_after(Some(&position), RANK_ACTION), Some((42, MAX_UUID)));
+        assert_eq!(
+            source_after(Some(&position), RANK_OUTBOX),
+            Some((42, MAX_UUID))
+        );
+        assert_eq!(
+            source_after(Some(&position), RANK_ACTION),
+            Some((42, MAX_UUID))
+        );
         // Higher rank: include every nonzero equal-time record.
-        assert_eq!(source_after(Some(&position), RANK_LIVE), Some((42, Uuid::nil())));
+        assert_eq!(
+            source_after(Some(&position), RANK_LIVE),
+            Some((42, Uuid::nil()))
+        );
         // No cursor: the beginning of the stream (the only idle proof).
         assert_eq!(source_after(None, RANK_OUTBOX), None);
         assert_eq!(
             state_after(Some(&position), RANK_OUTBOX),
-            Some(WorkPageCursor { created_at_ms: 42, work_id: MAX_UUID })
+            Some(WorkPageCursor {
+                created_at_ms: 42,
+                work_id: MAX_UUID
+            })
         );
     }
 
@@ -1058,18 +1161,33 @@ mod tests {
         let work = Uuid::new_v4();
         let outbox = durable_activity_id(connection, "outbox", work);
         let transfer = durable_activity_id(connection, "transfer", work);
-        assert_ne!(outbox, transfer, "an upload journal shares its work id with its operation");
-        assert_eq!(outbox, durable_activity_id(connection, "outbox", work), "stable across calls");
+        assert_ne!(
+            outbox, transfer,
+            "an upload journal shares its work id with its operation"
+        );
+        assert_eq!(
+            outbox,
+            durable_activity_id(connection, "outbox", work),
+            "stable across calls"
+        );
     }
 
     // ---- start-time provenance ------------------------------------
 
     #[test]
     fn started_at_requires_real_time_and_formats_canonically() {
-        assert!(activity_timestamp(0).is_err(), "0 is unavailable evidence, never an epoch placeholder");
+        assert!(
+            activity_timestamp(0).is_err(),
+            "0 is unavailable evidence, never an epoch placeholder"
+        );
         assert_eq!(activity_timestamp(1_000).unwrap(), "1970-01-01T00:00:01Z");
-        assert_eq!(activity_timestamp(86_400_000).unwrap(), "1970-01-02T00:00:00Z");
-        assert!(is_canonical_timestamp(&activity_timestamp(1_700_000_000_000).unwrap()));
+        assert_eq!(
+            activity_timestamp(86_400_000).unwrap(),
+            "1970-01-02T00:00:00Z"
+        );
+        assert!(is_canonical_timestamp(
+            &activity_timestamp(1_700_000_000_000).unwrap()
+        ));
     }
 
     // ---- error projection -----------------------------------------
@@ -1096,9 +1214,15 @@ mod tests {
         };
         let projected = work_error_object(&mechanical);
         assert_eq!(projected.code, wire::ProtocolErrorCode::Internal);
-        assert_eq!(projected.message, "capture_failed: the source could not be opened");
+        assert_eq!(
+            projected.message,
+            "capture_failed: the source could not be opened"
+        );
 
-        let empty = WorkErrorRow { error_detail: String::new(), ..mechanical };
+        let empty = WorkErrorRow {
+            error_detail: String::new(),
+            ..mechanical
+        };
         assert_eq!(work_error_object(&empty).message, "capture_failed");
     }
 
@@ -1116,18 +1240,34 @@ mod tests {
         );
         // Bound capturing snapshot -> snapshot.
         assert_eq!(
-            outbox_stage(content, OutboxState::Observed, Some(SnapshotStatus::Capturing), false)
-                .unwrap(),
+            outbox_stage(
+                content,
+                OutboxState::Observed,
+                Some(SnapshotStatus::Capturing),
+                false
+            )
+            .unwrap(),
             (Direction::Upload, Phase::Snapshot)
         );
         // Staged capture / payload round -> uploading.
         assert_eq!(
-            outbox_stage(content, OutboxState::Observed, Some(SnapshotStatus::Ready), false).unwrap(),
+            outbox_stage(
+                content,
+                OutboxState::Observed,
+                Some(SnapshotStatus::Ready),
+                false
+            )
+            .unwrap(),
             (Direction::Upload, Phase::Uploading)
         );
         assert_eq!(
-            outbox_stage(content, OutboxState::SnapshotReady, Some(SnapshotStatus::Ready), false)
-                .unwrap(),
+            outbox_stage(
+                content,
+                OutboxState::SnapshotReady,
+                Some(SnapshotStatus::Ready),
+                false
+            )
+            .unwrap(),
             (Direction::Upload, Phase::Uploading)
         );
         assert_eq!(
@@ -1136,8 +1276,13 @@ mod tests {
         );
         // Rebased payload binding: publication is what remains.
         assert_eq!(
-            outbox_stage(content, OutboxState::Observed, Some(SnapshotStatus::Released), true)
-                .unwrap(),
+            outbox_stage(
+                content,
+                OutboxState::Observed,
+                Some(SnapshotStatus::Released),
+                true
+            )
+            .unwrap(),
             (Direction::Upload, Phase::Publishing)
         );
         // Candidate persisted / uncertain write -> publishing.
@@ -1156,11 +1301,23 @@ mod tests {
             (Direction::Download, Phase::Downloading)
         );
         assert_eq!(
-            outbox_stage(ChangeClass::Create, OutboxState::LocalApplyPending, None, false).unwrap(),
+            outbox_stage(
+                ChangeClass::Create,
+                OutboxState::LocalApplyPending,
+                None,
+                false
+            )
+            .unwrap(),
             (Direction::Download, Phase::Downloading)
         );
         assert_eq!(
-            outbox_stage(ChangeClass::Move, OutboxState::LocalApplyPending, None, false).unwrap(),
+            outbox_stage(
+                ChangeClass::Move,
+                OutboxState::LocalApplyPending,
+                None,
+                false
+            )
+            .unwrap(),
             (Direction::Metadata, Phase::Downloading)
         );
         assert_eq!(
@@ -1184,22 +1341,34 @@ mod tests {
     fn action_transfer_and_live_stage_tables() {
         use wire::ActivityDirection as Direction;
         use wire::ActivityPhase as Phase;
-        assert_eq!(action_stage(LocalActionKind::Hydrate), (Direction::Download, Phase::Downloading));
+        assert_eq!(
+            action_stage(LocalActionKind::Hydrate),
+            (Direction::Download, Phase::Downloading)
+        );
         assert_eq!(
             action_stage(LocalActionKind::CreatePlaceholder),
             (Direction::Download, Phase::Downloading)
         );
-        assert_eq!(action_stage(LocalActionKind::Rename), (Direction::Metadata, Phase::Downloading));
+        assert_eq!(
+            action_stage(LocalActionKind::Rename),
+            (Direction::Metadata, Phase::Downloading)
+        );
         assert_eq!(
             action_stage(LocalActionKind::DeletePlaceholder),
             (Direction::Metadata, Phase::Downloading)
         );
-        assert_eq!(transfer_stage(TransferDirection::Upload), (Direction::Upload, Phase::Uploading));
+        assert_eq!(
+            transfer_stage(TransferDirection::Upload),
+            (Direction::Upload, Phase::Uploading)
+        );
         assert_eq!(
             transfer_stage(TransferDirection::Download),
             (Direction::Download, Phase::Downloading)
         );
-        assert_eq!(live_stage(LiveWorkKind::Fetch), (Direction::Download, Phase::Downloading));
+        assert_eq!(
+            live_stage(LiveWorkKind::Fetch),
+            (Direction::Download, Phase::Downloading)
+        );
         assert_eq!(
             live_stage(LiveWorkKind::DirectoryPopulation),
             (Direction::Metadata, Phase::Downloading)
@@ -1225,7 +1394,7 @@ mod tests {
                 owner_kind: OwnerKind::Personal,
                 owner_namespace: Namespace::new("fixture-person".to_owned()).unwrap(),
             },
-            prefix: RemotePrefix::new(format!("hfdrive/{}", WorkspaceId::new())).unwrap(),
+            prefix: RemotePrefix::workspace(),
             workspace_id: WorkspaceId::new(),
         }
     }
@@ -1310,7 +1479,8 @@ mod tests {
             .attach_setup_preview(
                 setup.setup_id,
                 serde_json::json!({"fixture": true}),
-                std::env::temp_dir().join(format!("hfdrive-activity-fixture-{}", setup.connection_id)),
+                std::env::temp_dir()
+                    .join(format!("hfdrive-activity-fixture-{}", setup.connection_id)),
                 ConnectionMode::ReadOnly,
             )
             .await
@@ -1371,7 +1541,10 @@ mod tests {
         let account = provider.state.open_account(account_key).await.unwrap();
         let root = ItemId::new();
         let docs = ItemId::new();
-        account.upsert_item(registry_item(connection, root, None, "")).await.unwrap();
+        account
+            .upsert_item(registry_item(connection, root, None, ""))
+            .await
+            .unwrap();
         account
             .upsert_item(registry_item(connection, docs, Some(root), "docs"))
             .await
@@ -1435,7 +1608,10 @@ mod tests {
             .await
             .unwrap();
 
-        let page = provider.list_activity(request(connection, None, 200)).await.unwrap();
+        let page = provider
+            .list_activity(request(connection, None, 200))
+            .await
+            .unwrap();
         assert!(page.next_cursor.is_none());
         assert_eq!(page.items.len(), 3, "no source may be silently skipped");
         let names = page
@@ -1443,9 +1619,18 @@ mod tests {
             .iter()
             .map(|record| record.item_name.as_str())
             .collect::<Vec<_>>();
-        assert!(names.contains(&"docs/hello.txt"), "real relative path, got {names:?}");
-        assert!(names.contains(&"docs/new.txt"), "real action path, got {names:?}");
-        assert!(names.contains(&"docs/data.bin"), "real version-bound name, got {names:?}");
+        assert!(
+            names.contains(&"docs/hello.txt"),
+            "real relative path, got {names:?}"
+        );
+        assert!(
+            names.contains(&"docs/new.txt"),
+            "real action path, got {names:?}"
+        );
+        assert!(
+            names.contains(&"docs/data.bin"),
+            "real version-bound name, got {names:?}"
+        );
         // The range transfer reports its exact span, not an invented total.
         let transfer = page
             .items
@@ -1459,7 +1644,11 @@ mod tests {
         assert!(!rendered.contains("objects/"));
         assert!(!rendered.contains("HFDRIVE-MARKER"));
         for record in &page.items {
-            assert!(is_canonical_timestamp(&record.started_at), "{}", record.started_at);
+            assert!(
+                is_canonical_timestamp(&record.started_at),
+                "{}",
+                record.started_at
+            );
             assert_ne!(
                 record.started_at, "1970-01-01T00:00:00Z",
                 "never an epoch placeholder"
@@ -1468,7 +1657,10 @@ mod tests {
 
         // A terminal empty first page (no cursor) is the proof of idle.
         let idle_connection = register_connection(&provider, account_key).await;
-        let idle = provider.list_activity(request(idle_connection, None, 200)).await.unwrap();
+        let idle = provider
+            .list_activity(request(idle_connection, None, 200))
+            .await
+            .unwrap();
         assert!(idle.items.is_empty());
         assert!(idle.next_cursor.is_none());
     }
@@ -1487,9 +1679,17 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, wire::ProtocolErrorCode::InvalidRequest);
-        assert!(error.message.contains("different connection"), "{}", error.message);
+        assert!(
+            error.message.contains("different connection"),
+            "{}",
+            error.message
+        );
         let error = provider
-            .list_activity(request(connection, Some("activity-v1:broken".to_owned()), 200))
+            .list_activity(request(
+                connection,
+                Some("activity-v1:broken".to_owned()),
+                200,
+            ))
             .await
             .unwrap_err();
         assert_eq!(error.code, wire::ProtocolErrorCode::InvalidRequest);
@@ -1502,11 +1702,16 @@ mod tests {
             assert_eq!(error.code, wire::ProtocolErrorCode::InvalidRequest);
         }
         // A connection owned by another account is not visible here.
-        let other_account =
-            hfdrive_core::ids::AccountKey::from_subject("https://huggingface.co", "activity-other-subject");
+        let other_account = hfdrive_core::ids::AccountKey::from_subject(
+            "https://huggingface.co",
+            "activity-other-subject",
+        );
         record_account(&provider, other_account, "activity-other-subject").await;
         let other = register_connection(&provider, other_account).await;
-        let error = provider.list_activity(request(other, None, 200)).await.unwrap_err();
+        let error = provider
+            .list_activity(request(other, None, 200))
+            .await
+            .unwrap_err();
         assert_eq!(error.code, wire::ProtocolErrorCode::NotFound);
     }
 
@@ -1515,7 +1720,10 @@ mod tests {
         let (provider, connection, account_key) = signed_in_provider().await;
         let account = provider.state.open_account(account_key).await.unwrap();
         let root = ItemId::new();
-        account.upsert_item(registry_item(connection, root, None, "")).await.unwrap();
+        account
+            .upsert_item(registry_item(connection, root, None, ""))
+            .await
+            .unwrap();
         let mut expected_names = Vec::new();
         for index in 0..5 {
             let name = format!("file-{index}.txt");
@@ -1558,15 +1766,24 @@ mod tests {
         assert!(pages >= 3, "limit 2 over 5 records needs several pages");
 
         // started_at is the persisted creation time of the row, not now.
-        let rows = account.list_outbox_rows(connection, None, 200).await.unwrap();
+        let rows = account
+            .list_outbox_rows(connection, None, 200)
+            .await
+            .unwrap();
         let mut timestamps: Vec<String> = rows
             .iter()
             .map(|row| activity_timestamp(row.created_at_ms).unwrap())
             .collect();
         timestamps.sort();
-        let page = provider.list_activity(request(connection, None, 200)).await.unwrap();
-        let mut projected: Vec<String> =
-            page.items.iter().map(|record| record.started_at.clone()).collect();
+        let page = provider
+            .list_activity(request(connection, None, 200))
+            .await
+            .unwrap();
+        let mut projected: Vec<String> = page
+            .items
+            .iter()
+            .map(|record| record.started_at.clone())
+            .collect();
         projected.sort();
         assert_eq!(projected, timestamps);
     }
@@ -1630,11 +1847,16 @@ mod tests {
             None,
             Some(String::from_utf8(base).unwrap()),
             1,
-            &SyncIntent::Delete { item_id: *named_item.as_uuid() },
+            &SyncIntent::Delete {
+                item_id: *named_item.as_uuid(),
+            },
         )
         .unwrap();
         account.record_outbox(entry).await.unwrap();
-        let page = provider.list_activity(request(connection, None, 200)).await.unwrap();
+        let page = provider
+            .list_activity(request(connection, None, 200))
+            .await
+            .unwrap();
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].item_name, "based.txt");
     }
@@ -1644,7 +1866,10 @@ mod tests {
         let (provider, connection, account_key) = signed_in_provider().await;
         let account = provider.state.open_account(account_key).await.unwrap();
         let root = ItemId::new();
-        account.upsert_item(registry_item(connection, root, None, "")).await.unwrap();
+        account
+            .upsert_item(registry_item(connection, root, None, ""))
+            .await
+            .unwrap();
         let operation = OperationId::new();
         let entry = crate::sync::outbox::intent_entry(
             connection,
@@ -1668,12 +1893,18 @@ mod tests {
             .await
             .unwrap();
 
-        let page = provider.list_activity(request(connection, None, 200)).await.unwrap();
+        let page = provider
+            .list_activity(request(connection, None, 200))
+            .await
+            .unwrap();
         assert_eq!(page.items.len(), 1);
         let record = &page.items[0];
         assert_eq!(record.phase, wire::ActivityPhase::Failed);
         assert_eq!(record.direction, wire::ActivityDirection::Upload);
-        let last_error = record.last_error.as_ref().expect("failed work carries its error");
+        let last_error = record
+            .last_error
+            .as_ref()
+            .expect("failed work carries its error");
         assert_eq!(last_error.code, wire::ProtocolErrorCode::PermissionDenied);
         assert_eq!(last_error.message, "the bucket rejected the write");
 
@@ -1690,7 +1921,10 @@ mod tests {
             .expect("outbox row");
         entry.retry_class = RetryClass::NeedsAuth;
         entry.next_attempt_at_ms = Some(1);
-        let evidence_row = OutboxWorkRow { entry: entry.clone(), created_at_ms: 1 };
+        let evidence_row = OutboxWorkRow {
+            entry: entry.clone(),
+            created_at_ms: 1,
+        };
         let mut evidence = Evidence::new(&account, connection);
         assert!(project_outbox(&mut evidence, &evidence_row).await.is_err());
     }
@@ -1700,7 +1934,10 @@ mod tests {
         let (provider, connection, account_key) = signed_in_provider().await;
         let account = provider.state.open_account(account_key).await.unwrap();
         let root = ItemId::new();
-        account.upsert_item(registry_item(connection, root, None, "")).await.unwrap();
+        account
+            .upsert_item(registry_item(connection, root, None, ""))
+            .await
+            .unwrap();
         let mut names = Vec::new();
         for index in 0..3 {
             // Each name alone fits a frame; two of them do not.
@@ -1727,7 +1964,11 @@ mod tests {
                 .list_activity(request(connection, cursor.clone(), 200))
                 .await
                 .unwrap();
-            assert_eq!(page.items.len(), 1, "one oversized record per bounded frame");
+            assert_eq!(
+                page.items.len(),
+                1,
+                "one oversized record per bounded frame"
+            );
             seen.push(page.items[0].item_name.clone());
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
@@ -1744,7 +1985,10 @@ mod tests {
         let (provider, connection, account_key) = signed_in_provider().await;
         let account = provider.state.open_account(account_key).await.unwrap();
         let root = ItemId::new();
-        account.upsert_item(registry_item(connection, root, None, "")).await.unwrap();
+        account
+            .upsert_item(registry_item(connection, root, None, ""))
+            .await
+            .unwrap();
         // A record that cannot fit even alone must be an explicit error, not
         // an endless empty-page cursor loop.
         let huge = format!("huge-{}", "y".repeat(2_000_000));
@@ -1771,7 +2015,10 @@ mod tests {
         let (provider, connection, account_key) = signed_in_provider().await;
         let account = provider.state.open_account(account_key).await.unwrap();
         let root = ItemId::new();
-        account.upsert_item(registry_item(connection, root, None, "")).await.unwrap();
+        account
+            .upsert_item(registry_item(connection, root, None, ""))
+            .await
+            .unwrap();
         let engine = Arc::new(crate::sync::SyncEngine::new(
             crate::sync::EngineConfig {
                 state_dir: provider.paths.base().to_path_buf(),
@@ -1786,28 +2033,48 @@ mod tests {
         let mut provider = provider;
         provider.engine = Some(engine.clone());
         let completed = Arc::new(AtomicU64::new(128));
-        let handle = engine.activity_registry().begin(crate::sync::activity::LiveWork {
-            connection_id: connection,
-            activity_id: Uuid::new_v4(),
-            kind: LiveWorkKind::Fetch,
-            item_id: Some(root),
-            path_hint: None,
-            started_unix_ms: 1_000,
-            total_bytes: Some(4_096),
-            completed_bytes: completed.clone(),
-        });
+        let handle = engine
+            .activity_registry()
+            .begin(crate::sync::activity::LiveWork {
+                connection_id: connection,
+                activity_id: Uuid::new_v4(),
+                kind: LiveWorkKind::Fetch,
+                item_id: Some(root),
+                path_hint: None,
+                started_unix_ms: 1_000,
+                total_bytes: Some(4_096),
+                completed_bytes: completed.clone(),
+            });
 
-        let page = provider.list_activity(request(connection, None, 200)).await.unwrap();
+        let page = provider
+            .list_activity(request(connection, None, 200))
+            .await
+            .unwrap();
         assert_eq!(page.items.len(), 1);
         let record = &page.items[0];
         assert_eq!(record.direction, wire::ActivityDirection::Download);
         assert_eq!(record.phase, wire::ActivityPhase::Downloading);
-        assert_eq!(record.bytes_completed, 128, "only real delivered bytes are counted");
+        assert_eq!(
+            record.bytes_completed, 128,
+            "only real delivered bytes are counted"
+        );
         assert_eq!(record.bytes_total, Some(4_096));
-        assert_eq!(record.started_at, "1970-01-01T00:00:01Z", "real dispatch time, not now");
-        assert_eq!(record.item_name, "", "the placeholder item resolves through the registry");
+        assert_eq!(
+            record.started_at, "1970-01-01T00:00:01Z",
+            "real dispatch time, not now"
+        );
+        assert_eq!(
+            record.item_name, "",
+            "the placeholder item resolves through the registry"
+        );
         drop(handle);
-        let page = provider.list_activity(request(connection, None, 200)).await.unwrap();
-        assert!(page.items.is_empty(), "finished spans are not in-flight activity");
+        let page = provider
+            .list_activity(request(connection, None, 200))
+            .await
+            .unwrap();
+        assert!(
+            page.items.is_empty(),
+            "finished spans are not in-flight activity"
+        );
     }
 }

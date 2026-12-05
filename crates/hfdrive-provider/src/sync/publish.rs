@@ -4833,7 +4833,6 @@ pub async fn execute_pending_actions<R: RemoteOps>(
     Ok(outcome)
 }
 
-
 /// Recheck after this round closes its entries: a replacement may have just
 /// published or converged. An unfinished replacement blocks the seal unless
 /// its exact item is explicitly retained at the previous base; unrelated
@@ -6644,7 +6643,6 @@ async fn item_path<R: RemoteOps>(
     }
     Some(path)
 }
-
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()

@@ -1,9 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use hfdrive_protocol::{ClientRole, Envelope, HelloRequest, Request, read_envelope, write_envelope};
+use hfdrive_protocol::{
+    ClientRole, Envelope, HelloRequest, Request, read_envelope, write_envelope,
+};
 use hfdrive_provider::{MAX_CLIENTS, Provider, serve};
 use hfdrive_state::StatePaths;
-use hfdrive_windows::{ipc::{IpcClient, IpcPolicy, IpcServer}, ownership::{ProviderLease, default_state_root}};
+use hfdrive_windows::{
+    ipc::{IpcClient, IpcPolicy, IpcServer},
+    ownership::{ProviderLease, default_state_root},
+};
 use std::{process::ExitCode, sync::Arc};
 use tokio::{sync::Semaphore, task::JoinSet};
 
@@ -31,9 +36,14 @@ fn policy() -> Result<IpcPolicy, HostError> {
     let policy = IpcPolicy::for_current_process()?;
     #[cfg(debug_assertions)]
     {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
         let output = root.join("target/x86_64-pc-windows-msvc/debug");
-        let mut policy = policy.with_dev_allow_path(output.join("hfdrive.exe"))
+        let mut policy = policy
+            .with_dev_allow_path(output.join("hfdrive.exe"))
             .with_dev_allow_path(output.join("hfdrive-provider.exe"));
         if let Some(path) = option_env!("HFDRIVE_DEV_DESKTOP_PATH") {
             policy = policy.with_dev_allow_path(std::path::PathBuf::from(path));
@@ -67,9 +77,11 @@ async fn async_main() -> ExitCode {
 }
 
 async fn run() -> Result<(), HostError> {
-    tracing_subscriber::fmt().json()
+    tracing_subscriber::fmt()
+        .json()
         .with_env_filter("off,hfdrive_provider=info,hfdrive_windows=warn,hfdrive_publication=warn")
-        .try_init().map_err(|_| HostError::Logging)?;
+        .try_init()
+        .map_err(|_| HostError::Logging)?;
     let state_root = default_state_root()?;
     let policy = policy()?;
     let _lease = match ProviderLease::acquire(&state_root) {
@@ -78,20 +90,35 @@ async fn run() -> Result<(), HostError> {
             let mut stream = IpcClient::connect(&policy).await?;
             let id = uuid::Uuid::new_v4();
             let request = Request::Hello(HelloRequest {
-                protocol_major: 1, protocol_minor: 0, role: ClientRole::Cli,
+                protocol_major: 1,
+                protocol_minor: 0,
+                role: ClientRole::Cli,
                 build_version: env!("CARGO_PKG_VERSION").to_owned(),
             });
             write_envelope(&mut stream, &Envelope::request(id, request)).await?;
-            let reply = tokio::time::timeout(std::time::Duration::from_secs(10), read_envelope(&mut stream))
-                .await.map_err(|_| HostError::Handshake)??.ok_or(HostError::Handshake)?;
-            if reply.request_id != id || !matches!(reply.body, hfdrive_protocol::Body::Response { outcome: Ok(hfdrive_protocol::ResponseResult::Hello(_)) }) {
+            let reply = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                read_envelope(&mut stream),
+            )
+            .await
+            .map_err(|_| HostError::Handshake)??
+            .ok_or(HostError::Handshake)?;
+            if reply.request_id != id
+                || !matches!(
+                    reply.body,
+                    hfdrive_protocol::Body::Response {
+                        outcome: Ok(hfdrive_protocol::ResponseResult::Hello(_))
+                    }
+                )
+            {
                 return Err(HostError::Handshake);
             }
             return Ok(());
         }
         Err(error) => return Err(error.into()),
     };
-    let provider = Provider::open(StatePaths::new(state_root), _lease.user_sid().to_owned()).await?;
+    let provider =
+        Provider::open(StatePaths::new(state_root), _lease.user_sid().to_owned()).await?;
     let server = IpcServer::bind(policy)?;
     tokio::spawn(provider.clone().observe_accounts());
     tokio::spawn(provider.clone().import_menu_loop());

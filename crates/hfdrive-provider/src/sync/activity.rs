@@ -124,7 +124,11 @@ impl ActivityRegistry {
             }
             Entry::Occupied(_) => false,
         };
-        LiveWorkHandle { registry: self, activity_id, owns_registration }
+        LiveWorkHandle {
+            registry: self,
+            activity_id,
+            owns_registration,
+        }
     }
 
     /// The live spans of one connection, for the activity projection, in a
@@ -175,7 +179,9 @@ impl ActivityRegistry {
             .into_sorted_vec()
             .into_iter()
             .map(|(_, activity_id)| {
-                let work = spans.get(&activity_id).expect("selected span is still registered");
+                let work = spans
+                    .get(&activity_id)
+                    .expect("selected span is still registered");
                 LiveWorkView {
                     activity_id: work.activity_id,
                     kind: work.kind,
@@ -271,11 +277,18 @@ mod tests {
         second.started_unix_ms = 1; // same timestamp: ordering must not alias
         let id_first = first.activity_id;
         let id_second = second.activity_id;
-        assert_ne!(id_first, id_second, "activity identities are unique per span");
+        assert_ne!(
+            id_first, id_second,
+            "activity identities are unique per span"
+        );
         let progress_second = second.completed_bytes.clone(); // producer Arc
         let handle_first = registry.begin(first);
         let handle_second = registry.begin(second);
-        assert_eq!(registry.snapshot(connection, None, 200).len(), 2, "both spans are visible");
+        assert_eq!(
+            registry.snapshot(connection, None, 200).len(),
+            2,
+            "both spans are visible"
+        );
 
         // The later-registered span finishes first (out-of-order drop).
         progress_second.store(64, Ordering::Relaxed);
@@ -283,7 +296,10 @@ mod tests {
         let remaining = registry.snapshot(connection, None, 200);
         assert_eq!(remaining.len(), 1, "only the finished span disappeared");
         assert_eq!(remaining[0].activity_id, id_first);
-        assert_eq!(remaining[0].completed_bytes, 0, "the survivor's progress is untouched");
+        assert_eq!(
+            remaining[0].completed_bytes, 0,
+            "the survivor's progress is untouched"
+        );
 
         // A late drop of the finished span's guard is impossible (the guard
         // was consumed), and the surviving span still ends cleanly.
@@ -310,9 +326,20 @@ mod tests {
         let handle_first = registry.begin(first);
         let handle_clash = registry.begin(clash);
         let views = registry.snapshot(connection, None, 200);
-        assert_eq!(views.len(), 1, "the live span is not replaced by a colliding id");
-        assert_eq!(views[0].kind, LiveWorkKind::Fetch, "the original span survives registration");
-        assert_eq!(views[0].completed_bytes, 7, "the original counter is untouched");
+        assert_eq!(
+            views.len(),
+            1,
+            "the live span is not replaced by a colliding id"
+        );
+        assert_eq!(
+            views[0].kind,
+            LiveWorkKind::Fetch,
+            "the original span survives registration"
+        );
+        assert_eq!(
+            views[0].completed_bytes, 7,
+            "the original counter is untouched"
+        );
 
         // The rejected duplicate owns no registration and its own counter is
         // a different Arc: mutating it while the original is alive changes
@@ -320,7 +347,11 @@ mod tests {
         progress_clash.store(999, Ordering::Relaxed);
         drop(handle_clash);
         let views = registry.snapshot(connection, None, 200);
-        assert_eq!(views.len(), 1, "the original span survives the duplicate's drop");
+        assert_eq!(
+            views.len(),
+            1,
+            "the original span survives the duplicate's drop"
+        );
         assert_eq!(views[0].activity_id, id, "the original record is intact");
         assert_eq!(
             views[0].completed_bytes, 7,
@@ -329,7 +360,10 @@ mod tests {
 
         // Only the original's own guard removes it.
         progress_first.store(8, Ordering::Relaxed);
-        assert_eq!(registry.snapshot(connection, None, 200)[0].completed_bytes, 8);
+        assert_eq!(
+            registry.snapshot(connection, None, 200)[0].completed_bytes,
+            8
+        );
         drop(handle_first);
         assert!(registry.snapshot(connection, None, 200).is_empty());
     }
@@ -348,8 +382,14 @@ mod tests {
         let handle = registry.begin(unknown);
         progress.fetch_add(4096, Ordering::Relaxed);
         let views = registry.snapshot(connection, None, 200);
-        assert_eq!(views[0].total_bytes, None, "unknown totals are never invented");
-        assert_eq!(views[0].completed_bytes, 4096, "only delivered bytes are counted");
+        assert_eq!(
+            views[0].total_bytes, None,
+            "unknown totals are never invented"
+        );
+        assert_eq!(
+            views[0].completed_bytes, 4096,
+            "only delivered bytes are counted"
+        );
         drop(handle);
 
         let mut population = work(connection, LiveWorkKind::DirectoryPopulation);
@@ -397,7 +437,10 @@ mod tests {
         let mut walked: Vec<(u64, Uuid)> = Vec::new();
         loop {
             let page = registry.snapshot(connection, cursor, 1);
-            assert!(page.len() <= 2, "a limit-1 page never exceeds limit + 1 rows");
+            assert!(
+                page.len() <= 2,
+                "a limit-1 page never exceeds limit + 1 rows"
+            );
             if page.is_empty() {
                 break;
             }

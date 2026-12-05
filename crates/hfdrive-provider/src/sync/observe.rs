@@ -1063,7 +1063,6 @@ fn is_supported_new_entry(state: &FileState, components: &[String]) -> bool {
         && !state.identity.has_multiple_links()
 }
 
-
 /// Classifies one USN catch-up result against the scan evidence rules.
 pub fn usn_catchup_outcome(catch_up: &hfdrive_windows::filesystem::CatchUp) -> ScanOutcome {
     match catch_up {

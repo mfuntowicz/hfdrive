@@ -24,7 +24,7 @@
 //!    DPAPI context/entropy production storage uses
 //!    (`hfdrive_provider::{setup, storage}`).
 //! 4. Publish a valid managed workspace under a fresh owned
-//!    `hfdrive-probe/<uuid>/` prefix with one small text file: real native Xet
+//!    `.hfdrive/probes/<uuid>/` prefix with one small text file: real native Xet
 //!    payload upload, `initialize`, `CatalogWriter`, `CommitV1`, `HeadV1`,
 //!    `VersionV1`, `PublicationCandidate`, guarded `initialize_if_absent`.
 //!    Payload bytes never travel over S3.
@@ -46,7 +46,7 @@
 //! `SupplementalCredentialRecord::decode`. There is no fake auth, bucket, or
 //! remote response in this file. Cleanup deletes exactly the keys recorded
 //! before this run's first external effect, all under this run's unique
-//! `hfdrive-probe/<run-id>/` prefix — never user data.
+//! `.hfdrive/probes/<run-id>/` prefix — never user data.
 //!
 //! # Why a probe store sits under `PublicationCoordinator`
 //!
@@ -55,7 +55,7 @@
 //! exact workspace/prefix agreement, so `S3Transport` cannot act as the
 //! coordinator's `PublicationStore` for a fresh probe workspace. The public
 //! `PublicationStore` seam is implemented below over `S3Transport::probe()`
-//! (`hfdrive-probe/<run-id>/…`, exactly the namespace `CapabilityProbe` uses),
+//! (`.hfdrive/probes/<run-id>/…`, exactly the namespace `CapabilityProbe` uses),
 //! keeping both required guarantees: the production DPAPI-bound
 //! `S3Transport::bind` and a new unique probe prefix per run. S3 is used only
 //! for the conditional HEAD create; every read-back assertion is native.
@@ -75,8 +75,8 @@ use hfdrive_core::ids::{
     VersionId, WorkspaceId,
 };
 use hfdrive_core::storage::{
-    BucketBinding, BucketId, BucketName, ByteRange, DriveBinding, ImmutableKey, Namespace, ObjectRef,
-    OwnerId, OwnerKind, RemotePrefix, Sha256Digest, StableSnapshot,
+    BucketBinding, BucketId, BucketName, ByteRange, DriveBinding, ImmutableKey, Namespace,
+    ObjectRef, OwnerId, OwnerKind, RemotePrefix, Sha256Digest, StableSnapshot,
 };
 use hfdrive_hf::wire_budget::WireBudget;
 use hfdrive_hf::{
@@ -86,15 +86,15 @@ use hfdrive_hf::{
 use hfdrive_provider::scheduler::Scheduler;
 use hfdrive_provider::sync::remote::LiveRemote;
 use hfdrive_provider::sync::{
-    registry, ConnectionConfig, ConnectionServices, EngineConfig, SyncEngine,
+    ConnectionConfig, ConnectionServices, EngineConfig, SyncEngine, registry,
 };
 use hfdrive_publication::coordinator::{
     HeadVersion, InitOutcome, PublicationCandidate, PublicationCoordinator, PublicationStore,
 };
 use hfdrive_publication::transport::{MetadataRecord, ProbeNamespace};
 use hfdrive_publication::{
-    AccountIdentity, BoundedRecord, OpaqueEtag, ProbeKey, ProbeRecord,
-    PublicationBinding, PublicationError, PublishOutcome, S3Transport, SupplementalCredentialRecord,
+    AccountIdentity, BoundedRecord, OpaqueEtag, ProbeKey, ProbeRecord, PublicationBinding,
+    PublicationError, PublishOutcome, S3Transport, SupplementalCredentialRecord,
 };
 use hfdrive_state::{ConnectionMode, StatePaths, StateStore};
 use hfdrive_windows::credentials::{CredentialStore, RecordName};
@@ -116,7 +116,7 @@ const FILE_MODIFIED_AT: &str = "2026-11-14T00:00:00Z";
 const PLACEHOLDER_WAIT: Duration = Duration::from_secs(120);
 
 type LiveResult<T> = Result<T, String>;
-type ProbeRemote = LiveRemote<AuthManager, ProbeStore>;
+type ProbeRemote = LiveRemote<AuthManager, S3Transport>;
 
 fn err(context: &str, detail: impl std::fmt::Display) -> String {
     format!("{context}: {detail}")
@@ -140,7 +140,9 @@ fn ensure(condition: bool, message: &str) -> LiveResult<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_xet_file_hydrates_through_cfapi() {
     if std::env::var_os("HFDRIVE_LIVE_ACCEPTANCE").is_none() {
-        eprintln!("skipped: set HFDRIVE_LIVE_ACCEPTANCE=1 to authorize live network and CFAPI effects");
+        eprintln!(
+            "skipped: set HFDRIVE_LIVE_ACCEPTANCE=1 to authorize live network and CFAPI effects"
+        );
         return;
     }
     let run_id = uuid::Uuid::new_v4();
@@ -172,8 +174,7 @@ struct Cleanup {
 impl Cleanup {
     fn new(run_id: uuid::Uuid) -> Self {
         Self {
-            probe_prefix: RemotePrefix::new(format!("hfdrive-probe/{run_id}"))
-                .expect("run-scoped probe prefix is valid"),
+            probe_prefix: RemotePrefix::probe(run_id).expect("run-scoped probe prefix is valid"),
             engine: None,
             connection: None,
             user_sid: String::new(),
@@ -224,7 +225,9 @@ impl Cleanup {
     /// to live under this run's unique probe prefix first; anything else is
     /// kept untouched.
     async fn delete_created_keys(&mut self) {
-        let Some(native) = self.native.take() else { return };
+        let Some(native) = self.native.take() else {
+            return;
+        };
         let owned_prefix = format!("{}/", self.probe_prefix.as_str());
         let ops: Vec<_> = self
             .created
@@ -253,10 +256,10 @@ impl Cleanup {
 // Probe-scoped publication store over the real S3 transport
 // ---------------------------------------------------------------------------
 
-/// `PublicationStore` for one run's `hfdrive-probe/<run-id>/` namespace, served
+/// `PublicationStore` for one run's `.hfdrive/probes/<run-id>/` namespace, served
 /// by the production-bound `S3Transport` exactly like `CapabilityProbe`'s
 /// probe namespace. The managed HEAD therefore lives at
-/// `hfdrive-probe/<run-id>/HEAD`, and every immutable record at the standard
+/// `.hfdrive/probes/<run-id>/HEAD`, and every immutable record at the standard
 /// `objects|versions|catalog|commits/…` names beneath it.
 pub struct ProbeStore {
     transport: Arc<S3Transport>,
@@ -304,10 +307,15 @@ impl PublicationStore for ProbeStore {
         let key = self.key("HEAD");
         async move {
             let key = key?;
-            let record = namespace.read(lease, &key, format::MAX_HEAD_BYTES, cancel).await?;
+            let record = namespace
+                .read(lease, &key, format::MAX_HEAD_BYTES, cancel)
+                .await?;
             let head = format::from_head_bytes(record.body())
                 .map_err(|_| PublicationError::UnsupportedFormat)?;
-            Ok(HeadVersion { head, etag: record.etag().clone() })
+            Ok(HeadVersion {
+                head,
+                etag: record.etag().clone(),
+            })
         }
     }
 
@@ -388,11 +396,7 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
             "no selected account in the provider control state; complete the setup wizard first"
                 .to_owned()
         })?;
-    let auth = AuthManager::new(
-        AuthConfig::production(),
-        state_root.clone(),
-        Some(account),
-    );
+    let auth = AuthManager::new(AuthConfig::production(), state_root.clone(), Some(account));
     let profile = auth
         .active_profile()
         .ok_or_else(|| "the restored account has no live profile; sign in first".to_owned())?;
@@ -405,7 +409,8 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
 
     let budget = WireBudget::new(Default::default());
     let xet_cache = std::env::temp_dir().join(format!("hfdrive-live-xet-{run_id}"));
-    std::fs::create_dir_all(&xet_cache).map_err(|failure| err("temp Xet cache creation failed", failure))?;
+    std::fs::create_dir_all(&xet_cache)
+        .map_err(|failure| err("temp Xet cache creation failed", failure))?;
     cleanup.temp_dirs.push(xet_cache.clone());
 
     let native_config = NativeConfig {
@@ -452,7 +457,13 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
         "verified owner does not match the fixture identities",
     )?;
     let summary = control
-        .resolve_bucket(&lease, &owner.owner_ref(), &bucket_name, Some(&bucket_id), &cancel)
+        .resolve_bucket(
+            &lease,
+            &owner.owner_ref(),
+            &bucket_name,
+            Some(&bucket_id),
+            &cancel,
+        )
         .await
         .map_err(|failure| err("native bucket resolution failed", failure))?
         .ok_or_else(|| "the dev fixture bucket does not exist for this account".to_owned())?;
@@ -504,12 +515,11 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
     let entropy = protection_context
         .entropy(*setup.connection_id.as_uuid())
         .map_err(|failure| err("protection entropy derivation failed", failure))?;
-    let credential_name =
-        RecordName::new(&credential_ref.0).map_err(|failure| err("credential name invalid", failure))?;
-    let credential_store = CredentialStore::open(
-        StatePaths::new(state_root).account(account).credentials(),
-    )
-    .map_err(|failure| err("credential store unavailable", failure))?;
+    let credential_name = RecordName::new(&credential_ref.0)
+        .map_err(|failure| err("credential name invalid", failure))?;
+    let credential_store =
+        CredentialStore::open(StatePaths::new(state_root).account(account).credentials())
+            .map_err(|failure| err("credential store unavailable", failure))?;
     let plaintext = credential_store
         .load_record(&credential_name, Some(&entropy))
         .map_err(|_| {
@@ -521,7 +531,9 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
         .map_err(|_| "the decrypted supplemental record is malformed".to_owned())?;
     supplemental
         .validate_context(&protection_context)
-        .map_err(|_| "the supplemental record context does not match the production binding".to_owned())?;
+        .map_err(|_| {
+            "the supplemental record context does not match the production binding".to_owned()
+        })?;
     drop(plaintext);
 
     // ---- probe workspace: fresh owned prefix, one small text file ----
@@ -545,8 +557,9 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
         .map_err(|failure| err("native bucket store open failed", failure))?;
     cleanup.native = Some(native.clone());
 
-    let publication_binding = PublicationBinding::new(&binding, &identity)
-        .map_err(|_| "the probe workspace binding does not match the signed-in identity".to_owned())?;
+    let publication_binding = PublicationBinding::new(&binding, &identity).map_err(|_| {
+        "the probe workspace binding does not match the signed-in identity".to_owned()
+    })?;
     let store = ProbeStore {
         transport,
         run_id,
@@ -558,7 +571,8 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
     // ---- 4. publish the workspace through real native Xet + guarded HEAD ----
 
     let staging = std::env::temp_dir().join(format!("hfdrive-live-stage-{run_id}"));
-    std::fs::create_dir_all(&staging).map_err(|failure| err("staging directory creation failed", failure))?;
+    std::fs::create_dir_all(&staging)
+        .map_err(|failure| err("staging directory creation failed", failure))?;
     cleanup.temp_dirs.push(staging.clone());
     let capture = staging.join(FILE_NAME);
     tokio::fs::write(&capture, FILE_BYTES)
@@ -676,16 +690,22 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
         root_item_id: root_item,
         commit_id,
         generation,
-        required_features: Vec::new(),
+        required_features: format::required_features(),
     };
     let head_bytes = format::to_head_bytes(&head)
         .map_err(|failure| err("HEAD record encoding failed", failure))?;
 
     // Record every key this run will create before the first record effect, so
     // cleanup deletes exactly what this run created.
-    let payload_key = binding.prefix.immutable_key(placement.object.key.immutable_key());
-    let version_key = binding.prefix.immutable_key(ImmutableKey::Version(version_id));
-    let commit_key = binding.prefix.immutable_key(ImmutableKey::Commit(commit_id));
+    let payload_key = binding
+        .prefix
+        .immutable_key(placement.object.key.immutable_key());
+    let version_key = binding
+        .prefix
+        .immutable_key(ImmutableKey::Version(version_id));
+    let commit_key = binding
+        .prefix
+        .immutable_key(ImmutableKey::Commit(commit_id));
     let head_key = binding.prefix.head_key();
     cleanup.created.push(payload_key.clone());
     cleanup.created.push(version_key.clone());
@@ -740,10 +760,16 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
         head_back.bytes == head_bytes,
         "the native HEAD record bytes differ from the published HEAD record",
     )?;
-    let HeadFormat::V1 { workspace_id: head_workspace } = head_back.format else {
+    let HeadFormat::V1 {
+        workspace_id: head_workspace,
+    } = head_back.format
+    else {
         return Err("the native HEAD record carries an unsupported format".to_owned());
     };
-    ensure(head_workspace == workspace, "the native HEAD workspace differs")?;
+    ensure(
+        head_workspace == workspace,
+        "the native HEAD workspace differs",
+    )?;
     let head_record = format::from_head_bytes(&head_back.bytes)
         .map_err(|failure| err("native HEAD record does not decode", failure))?;
     ensure(
@@ -755,8 +781,14 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
     )?;
 
     // Native commit record.
-    let commit_bytes =
-        read_native_record(&native, &lease, &commit_key, format::MAX_COMMIT_BYTES, &cancel).await?;
+    let commit_bytes = read_native_record(
+        &native,
+        &lease,
+        &commit_key,
+        format::MAX_COMMIT_BYTES,
+        &cancel,
+    )
+    .await?;
     let commit_back = format::from_commit_bytes(&commit_bytes)
         .map_err(|failure| err("native commit record does not decode", failure))?;
     ensure(
@@ -768,27 +800,38 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
         "the native commit record differs from the published commit",
     )?;
     ensure(
-        commit_back.operation_ids.contains(&init_op) && commit_back.operation_ids.contains(&file_op),
+        commit_back.operation_ids.contains(&init_op)
+            && commit_back.operation_ids.contains(&file_op),
         "the native commit record lost the published operations",
     )?;
 
     // Native catalog page: hash-addressed root page and the exact file item.
-    let catalog_key = binding.prefix.immutable_key(ImmutableKey::Catalog(catalog_root));
-    let page_bytes =
-        read_native_record(&native, &lease, &catalog_key, format::MAX_PAGE_BYTES, &cancel).await?;
+    let catalog_key = binding
+        .prefix
+        .immutable_key(ImmutableKey::Catalog(catalog_root));
+    let page_bytes = read_native_record(
+        &native,
+        &lease,
+        &catalog_key,
+        format::MAX_PAGE_BYTES,
+        &cancel,
+    )
+    .await?;
     let root_page = format::from_page_bytes(&page_bytes)
         .map_err(|failure| err("native catalog page does not decode", failure))?;
     let (page_hash, _) = hfdrive_core::catalog::encode_and_hash(&root_page)
         .map_err(|failure| err("native catalog page re-hash failed", failure))?;
-    ensure(page_hash == catalog_root, "the native catalog page hash mismatch")?;
+    ensure(
+        page_hash == catalog_root,
+        "the native catalog page hash mismatch",
+    )?;
     let item = match &root_page {
-        format::CatalogPage::Leaf(leaf) => leaf
-            .entries
-            .iter()
-            .find_map(|entry| match &entry.value {
+        format::CatalogPage::Leaf(leaf) => {
+            leaf.entries.iter().find_map(|entry| match &entry.value {
                 IndexValue::Item(item) if item.item_id == file_item => Some(item.clone()),
                 _ => None,
-            }),
+            })
+        }
         format::CatalogPage::Branch(_) => None,
     }
     .ok_or_else(|| "the file item is missing from the native catalog page".to_owned())?;
@@ -806,8 +849,14 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
     )?;
 
     // Native version record metadata.
-    let version_bytes =
-        read_native_record(&native, &lease, &version_key, format::MAX_VERSION_BYTES, &cancel).await?;
+    let version_bytes = read_native_record(
+        &native,
+        &lease,
+        &version_key,
+        format::MAX_VERSION_BYTES,
+        &cancel,
+    )
+    .await?;
     let version_back = format::from_version_bytes(&version_bytes)
         .map_err(|failure| err("native version record does not decode", failure))?;
     ensure(
@@ -830,7 +879,10 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
         &cancel,
     )
     .await?;
-    ensure(full == FILE_BYTES, "the full native range read differs from the source bytes")?;
+    ensure(
+        full == FILE_BYTES,
+        "the full native range read differs from the source bytes",
+    )?;
     let (slice_start, slice_end) = (6u64, size.min(20));
     let slice = read_native_range(
         &native,
@@ -883,7 +935,8 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
     // ---- 6. read-only SyncEngine/LiveRemote runtime + real CFAPI hydration ----
 
     let root = PathBuf::from(LIVE_ROOT);
-    std::fs::create_dir_all(&root).map_err(|failure| err("acceptance root creation failed", failure))?;
+    std::fs::create_dir_all(&root)
+        .map_err(|failure| err("acceptance root creation failed", failure))?;
     let root_empty = std::fs::read_dir(&root)
         .map_err(|failure| err("acceptance root inspection failed", failure))?
         .next()
@@ -966,6 +1019,7 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
             },
             &admission.validated,
             account_store,
+            || Ok(()),
         )
         .await
         .map_err(|failure| err("engine connect (CFAPI registration) failed", failure))?;
@@ -1016,7 +1070,9 @@ async fn read_native_head(
         .map_err(|failure| err("native HEAD record read failed", failure))?
     {
         HeadRead::Record(record) => Ok(record),
-        HeadRead::TooLarge { .. } => Err("the native HEAD record exceeds the format bound".to_owned()),
+        HeadRead::TooLarge { .. } => {
+            Err("the native HEAD record exceeds the format bound".to_owned())
+        }
         HeadRead::Missing => Err("the native HEAD record is absent after publication".to_owned()),
     }
 }

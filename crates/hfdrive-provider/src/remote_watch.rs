@@ -28,7 +28,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hfdrive_auth::TokenSource;
-use hfdrive_hf::{EventCursor, EventResume, NativeBucketStore, NativeError, NativeEvent, NativeEventStream, NativeLease};
+use hfdrive_hf::{
+    EventCursor, EventResume, NativeBucketStore, NativeError, NativeEvent, NativeEventStream,
+    NativeLease,
+};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -62,13 +65,19 @@ pub enum WatchNotice {
     /// source supplied one) must be acknowledged via
     /// [`WatchControl::acknowledge`] only **after** the invalidation is
     /// durably applied.
-    HeadInvalidated { source: NoticeSource, cursor: Option<EventCursor> },
+    HeadInvalidated {
+        source: NoticeSource,
+        cursor: Option<EventCursor>,
+    },
     /// The server reset the feed (replay expired): the resume cursor has been
     /// discarded and the authoritative HEAD must be re-read. Never a deletion.
     Reset,
     /// The event stream is unavailable right now; `retry_in` is the backoff
     /// the watch will wait before retrying. Polling continues meanwhile.
-    StreamUnavailable { issue: WatchIssue, retry_in: Duration },
+    StreamUnavailable {
+        issue: WatchIssue,
+        retry_in: Duration,
+    },
 }
 
 /// Terminal reason [`RemoteWatch::run`] returned.
@@ -168,7 +177,9 @@ impl<T: TokenSource + 'static> RemoteEvents for StoreEvents<T> {
         let store = self.store.clone();
         let lease = self.lease.clone();
         Box::pin(async move {
-            let stream = store.events(&lease, resume.map(EventResume::Cursor), &cancel).await?;
+            let stream = store
+                .events(&lease, resume.map(EventResume::Cursor), &cancel)
+                .await?;
             Ok(Box::new(stream) as Box<dyn EventFeed>)
         })
     }
@@ -196,15 +207,26 @@ impl WatchControl {
     /// acknowledged cursor only.
     pub fn acknowledge(&self, applied: Option<EventCursor>) {
         if let Some(cursor) = applied {
-            *self.shared.acknowledged.lock().unwrap_or_else(|e| e.into_inner()) = Some(cursor);
+            *self
+                .shared
+                .acknowledged
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(cursor);
         }
-        let _ = self.shared.acks.send_modify(|value| *value = value.wrapping_add(1));
+        let _ = self
+            .shared
+            .acks
+            .send_modify(|value| *value = value.wrapping_add(1));
     }
 
     /// The resume position proven by durable application (`None` until the
     /// first cursor is acknowledged).
     pub fn acknowledged_cursor(&self) -> Option<EventCursor> {
-        self.shared.acknowledged.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.shared
+            .acknowledged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -273,7 +295,10 @@ impl RemoteWatch {
             acks: watch::channel(0).0,
         });
         (
-            Self { config, control: shared.clone() },
+            Self {
+                config,
+                control: shared.clone(),
+            },
             WatchControl { shared },
         )
     }
@@ -347,18 +372,34 @@ impl RemoteWatch {
                     }
                     let retry_in = match &error {
                         NativeError::Cancelled => return WatchExit::Cancelled,
-                        NativeError::RateLimited { retry_after_seconds } => retry_after_seconds
+                        NativeError::RateLimited {
+                            retry_after_seconds,
+                        } => retry_after_seconds
                             .map(|seconds| Duration::from_secs(seconds))
                             .filter(|duration| *duration > Duration::ZERO)
                             .unwrap_or_else(|| {
-                                jitter.full_jitter(attempt, self.config.backoff_base, self.config.backoff_ceiling)
+                                jitter.full_jitter(
+                                    attempt,
+                                    self.config.backoff_base,
+                                    self.config.backoff_ceiling,
+                                )
                             }),
                         _ => {
                             attempt = attempt.saturating_add(1);
-                            jitter.full_jitter(attempt, self.config.backoff_base, self.config.backoff_ceiling)
+                            jitter.full_jitter(
+                                attempt,
+                                self.config.backoff_base,
+                                self.config.backoff_ceiling,
+                            )
                         }
                     };
-                    merge_notice(&mut merged, WatchNotice::StreamUnavailable { issue: issue_of(&error), retry_in });
+                    merge_notice(
+                        &mut merged,
+                        WatchNotice::StreamUnavailable {
+                            issue: issue_of(&error),
+                            retry_in,
+                        },
+                    );
                     if !deliver(&notices, &mut merged, &mut outstanding, &cancel).await {
                         return WatchExit::NoticesClosed;
                     }
@@ -453,7 +494,13 @@ impl RemoteWatch {
                         // any other; polling survives a dead stream's next
                         // iteration only when the stream loop continues, so
                         // polls are also the "missing notification" fallback.
-                        merge_notice(&mut merged, WatchNotice::HeadInvalidated { source: NoticeSource::Poll, cursor: None });
+                        merge_notice(
+                            &mut merged,
+                            WatchNotice::HeadInvalidated {
+                                source: NoticeSource::Poll,
+                                cursor: None,
+                            },
+                        );
                     }
                     Some(Ok(NativeEvent::Ready { cursor: _ })) => {
                         // Established; the ready cursor is resume metadata, not
@@ -461,13 +508,23 @@ impl RemoteWatch {
                     }
                     Some(Ok(NativeEvent::Changes { cursor, changes })) => {
                         if !changes.is_empty() || cursor.is_some() {
-                            merge_notice(&mut merged, WatchNotice::HeadInvalidated { source: NoticeSource::Event, cursor });
+                            merge_notice(
+                                &mut merged,
+                                WatchNotice::HeadInvalidated {
+                                    source: NoticeSource::Event,
+                                    cursor,
+                                },
+                            );
                         }
                     }
                     Some(Ok(NativeEvent::Reset { reason: _ })) => {
                         // Replay expired: discard the resume cursor (fresh
                         // authoritative reads only) and re-read the HEAD.
-                        *self.control.acknowledged.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *self
+                            .control
+                            .acknowledged
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
                         resume = None;
                         merge_notice(&mut merged, WatchNotice::Reset);
                         if !deliver(&notices, &mut merged, &mut outstanding, &cancel).await {
@@ -496,7 +553,10 @@ impl RemoteWatch {
 fn merge_notice(merged: &mut Option<WatchNotice>, notice: WatchNotice) {
     let replace = match (merged.as_ref(), &notice) {
         (None, _) => true,
-        (Some(WatchNotice::Reset), WatchNotice::HeadInvalidated { .. } | WatchNotice::StreamUnavailable { .. }) => false,
+        (
+            Some(WatchNotice::Reset),
+            WatchNotice::HeadInvalidated { .. } | WatchNotice::StreamUnavailable { .. },
+        ) => false,
         (Some(WatchNotice::HeadInvalidated { .. }), WatchNotice::StreamUnavailable { .. }) => false,
         _ => true,
     };
@@ -555,7 +615,8 @@ mod tests {
         fn next_event(
             &mut self,
             _cancel: &CancellationToken,
-        ) -> Pin<Box<dyn Future<Output = Result<Option<NativeEvent>, NativeError>> + Send>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Option<NativeEvent>, NativeError>> + Send>>
+        {
             let next = self.events.pop_front();
             Box::pin(async move { next.unwrap_or(Ok(None)) })
         }
@@ -580,10 +641,17 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(resume.map(|cursor| cursor.as_str().to_owned()));
-            let script = self.shared.feeds.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+            let script = self
+                .shared
+                .feeds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front();
             Box::pin(async move {
                 match script {
-                    Some(events) => Ok(Box::new(FakeFeed { events: events.into() }) as Box<dyn EventFeed>),
+                    Some(events) => Ok(Box::new(FakeFeed {
+                        events: events.into(),
+                    }) as Box<dyn EventFeed>),
                     None => Err(NativeError::Transport),
                 }
             })
@@ -632,20 +700,43 @@ mod tests {
             Ok(None),
         ]);
         let (tx, mut rx) = mpsc::channel(8);
-        let run = tokio::spawn(watch.run(FakeSource { shared: shared.clone() }, None, tx, CancellationToken::new()));
-        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        let run = tokio::spawn(watch.run(
+            FakeSource {
+                shared: shared.clone(),
+            },
+            None,
+            tx,
+            CancellationToken::new(),
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
         match first {
-            WatchNotice::HeadInvalidated { source: NoticeSource::Event, cursor: Some(cursor) } => {
+            WatchNotice::HeadInvalidated {
+                source: NoticeSource::Event,
+                cursor: Some(cursor),
+            } => {
                 assert_eq!(cursor.as_str(), "c1");
             }
             other => panic!("unexpected notice: {other:?}"),
         }
         // No further notice before acknowledgment.
-        assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv()).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), rx.recv())
+                .await
+                .is_err()
+        );
         control.acknowledge(None);
-        let merged = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        let merged = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
         match merged {
-            WatchNotice::HeadInvalidated { cursor: Some(cursor), .. } => assert_eq!(cursor.as_str(), "c3"),
+            WatchNotice::HeadInvalidated {
+                cursor: Some(cursor),
+                ..
+            } => assert_eq!(cursor.as_str(), "c3"),
             other => panic!("unexpected notice: {other:?}"),
         }
         control.acknowledge(Some(EventCursor::new("c3".to_owned()).unwrap()));
@@ -660,22 +751,44 @@ mod tests {
     async fn resume_position_advances_only_on_acknowledgment() {
         let (watch, control) = watch(11, Duration::from_secs(3600));
         let shared = Arc::new(FakeShared::default());
-        shared.feeds.lock().unwrap().push_back(vec![Ok(Some(change("c1"))), Ok(None)]);
+        shared
+            .feeds
+            .lock()
+            .unwrap()
+            .push_back(vec![Ok(Some(change("c1"))), Ok(None)]);
         shared.feeds.lock().unwrap().push_back(vec![Ok(None)]);
         shared.feeds.lock().unwrap().push_back(vec![Ok(None)]);
         let (tx, mut rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();
         let run_cancel = cancel.clone();
-        let run = tokio::spawn(watch.run(FakeSource { shared: shared.clone() }, Some(EventCursor::new("c0".into()).unwrap()), tx, run_cancel));
-        let _ = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        let run = tokio::spawn(watch.run(
+            FakeSource {
+                shared: shared.clone(),
+            },
+            Some(EventCursor::new("c0".into()).unwrap()),
+            tx,
+            run_cancel,
+        ));
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
         // Reconnect happens without acknowledgment -> replays from "c0".
         tokio::time::sleep(Duration::from_millis(50)).await;
         control.acknowledge(Some(EventCursor::new("c1".into()).unwrap()));
         tokio::time::sleep(Duration::from_millis(50)).await;
         let resumes = shared.resumes.lock().unwrap().clone();
         assert_eq!(resumes[0].as_deref(), Some("c0"));
-        assert_eq!(resumes[1].as_deref(), Some("c0"), "unacknowledged cursors never advance the resume position");
-        assert_eq!(resumes.last().unwrap().as_deref(), Some("c1"), "acknowledged cursors do");
+        assert_eq!(
+            resumes[1].as_deref(),
+            Some("c0"),
+            "unacknowledged cursors never advance the resume position"
+        );
+        assert_eq!(
+            resumes.last().unwrap().as_deref(),
+            Some("c1"),
+            "acknowledged cursors do"
+        );
         cancel.cancel();
         drop(rx);
         run.await.unwrap();
@@ -689,22 +802,40 @@ mod tests {
         let shared = Arc::new(FakeShared::default());
         shared.feeds.lock().unwrap().push_back(vec![
             Ok(Some(change("c1"))),
-            Ok(Some(NativeEvent::Reset { reason: "replay expired".to_owned() })),
+            Ok(Some(NativeEvent::Reset {
+                reason: "replay expired".to_owned(),
+            })),
         ]);
         shared.feeds.lock().unwrap().push_back(vec![Ok(None)]);
         let (tx, mut rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();
         let run_cancel = cancel.clone();
-        let run = tokio::spawn(watch.run(FakeSource { shared: shared.clone() }, None, tx, run_cancel));
-        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        let run = tokio::spawn(watch.run(
+            FakeSource {
+                shared: shared.clone(),
+            },
+            None,
+            tx,
+            run_cancel,
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(matches!(first, WatchNotice::HeadInvalidated { .. }));
         // Unlock only: a cursor acknowledgment must not resurrect the cursor
         // the reset discarded (a late pre-reset ack is self-healing: the server
         // resets the expired cursor again and the authoritative re-read runs).
         control.acknowledge(None);
-        let second = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(matches!(second, WatchNotice::Reset));
-        assert!(control.acknowledged_cursor().is_none(), "reset discards the resume cursor");
+        assert!(
+            control.acknowledged_cursor().is_none(),
+            "reset discards the resume cursor"
+        );
         cancel.cancel();
         drop(rx);
         run.await.unwrap();
@@ -721,16 +852,33 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();
         let run_cancel = cancel.clone();
-        let run = tokio::spawn(watch.run(FakeSource { shared: shared.clone() }, None, tx, run_cancel));
+        let run = tokio::spawn(watch.run(
+            FakeSource {
+                shared: shared.clone(),
+            },
+            None,
+            tx,
+            run_cancel,
+        ));
         let mut polls = 0;
         let mut unavailable = 0;
         for _ in 0..12 {
-            match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap() {
-                WatchNotice::HeadInvalidated { source: NoticeSource::Poll, .. } => {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                WatchNotice::HeadInvalidated {
+                    source: NoticeSource::Poll,
+                    ..
+                } => {
                     polls += 1;
                     control.acknowledge(None);
                 }
-                WatchNotice::StreamUnavailable { issue: WatchIssue::Transport, .. } => {
+                WatchNotice::StreamUnavailable {
+                    issue: WatchIssue::Transport,
+                    ..
+                } => {
                     unavailable += 1;
                     control.acknowledge(None);
                 }
@@ -757,7 +905,13 @@ mod tests {
         let run_cancel = cancel.clone();
         let run = tokio::spawn(watch.run(FakeSource { shared }, None, tx, run_cancel));
         cancel.cancel();
-        assert_eq!(tokio::time::timeout(Duration::from_secs(5), run).await.unwrap().unwrap(), WatchExit::Cancelled);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), run)
+                .await
+                .unwrap()
+                .unwrap(),
+            WatchExit::Cancelled
+        );
     }
 
     #[test]
@@ -769,7 +923,8 @@ mod tests {
         }
         let mut jitter = Jitter::new(Some(7));
         for attempt in 0..12 {
-            let delay = jitter.full_jitter(attempt, Duration::from_millis(500), Duration::from_secs(2));
+            let delay =
+                jitter.full_jitter(attempt, Duration::from_millis(500), Duration::from_secs(2));
             assert!(delay <= Duration::from_secs(2));
         }
         let low = Duration::from_secs(60);

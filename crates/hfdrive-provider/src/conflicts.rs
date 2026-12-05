@@ -23,8 +23,13 @@ impl Provider {
             .map_err(|_| invalid("A nonzero conflict identifier is required"))?;
         let operation = OperationId::from_uuid(request.operation_id)
             .map_err(|_| invalid("A nonzero resolution operation identifier is required"))?;
-        let engine = self.engine.as_ref().ok_or_else(crate::operations::internal)?;
-        let record = engine.resolve_conflict(connection, conflict, resolution, operation).await
+        let engine = self
+            .engine
+            .as_ref()
+            .ok_or_else(crate::operations::internal)?;
+        let record = engine
+            .resolve_conflict(connection, conflict, resolution, operation)
+            .await
             .map_err(crate::storage::engine_failure)?;
         let projected = project_conflict(&record)?;
         Ok(wire::ResolveConflictResult {
@@ -43,16 +48,40 @@ impl Provider {
         let profile = self.current_account()?;
         let connection = ConnectionId::from_uuid(request.connection_id)
             .map_err(|_| invalid("A nonzero connection identifier is required"))?;
-        self.state.reconcile_connections().await.map_err(crate::operations::state_error)?
+        self.state
+            .reconcile_connections()
+            .await
+            .map_err(crate::operations::state_error)?
             .into_iter()
-            .find(|record| record.connection_id == connection && record.account_key == profile.account_key)
-            .ok_or_else(|| error(wire::ProtocolErrorCode::NotFound, "The connection does not exist for this account"))?;
-        let account = self.state.open_account(profile.account_key).await.map_err(crate::operations::state_error)?;
-        let records = account.list_conflicts(connection).await.map_err(crate::operations::state_error)?;
+            .find(|record| {
+                record.connection_id == connection && record.account_key == profile.account_key
+            })
+            .ok_or_else(|| {
+                error(
+                    wire::ProtocolErrorCode::NotFound,
+                    "The connection does not exist for this account",
+                )
+            })?;
+        let account = self
+            .state
+            .open_account(profile.account_key)
+            .await
+            .map_err(crate::operations::state_error)?;
+        let records = account
+            .list_conflicts(connection)
+            .await
+            .map_err(crate::operations::state_error)?;
         let start = conflict_cursor(&request.cursor, connection, records.len())?;
-        let end = start.saturating_add(request.limit as usize).min(records.len());
-        let page = records.get(start..end).ok_or_else(|| invalid("Invalid conflict continuation cursor"))?;
-        let items = page.iter().map(project_conflict).collect::<Result<Vec<_>, _>>()?;
+        let end = start
+            .saturating_add(request.limit as usize)
+            .min(records.len());
+        let page = records
+            .get(start..end)
+            .ok_or_else(|| invalid("Invalid conflict continuation cursor"))?;
+        let items = page
+            .iter()
+            .map(project_conflict)
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(wire::ListConflictsResult {
             items,
             next_cursor: (end < records.len()).then(|| format!("conflicts-v1:{connection}:{end}")),
@@ -63,7 +92,10 @@ impl Provider {
 fn project_conflict(
     record: &hfdrive_state::ConflictRecord,
 ) -> Result<wire::ConflictRecord, wire::ProtocolError> {
-    let kind = record.revisions_json.get("kind").and_then(serde_json::Value::as_str)
+    let kind = record
+        .revisions_json
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
         .ok_or_else(|| unsupported_conflict())?;
     let kind = match kind {
         "content_divergence" | "content_and_location" => wire::ConflictKind::Content,
@@ -73,18 +105,29 @@ fn project_conflict(
         "cycle_move" => wire::ConflictKind::MoveCycle,
         _ => return Err(unsupported_conflict()),
     };
-    let sides = record.revisions_json.get("sides").and_then(serde_json::Value::as_array)
+    let sides = record
+        .revisions_json
+        .get("sides")
+        .and_then(serde_json::Value::as_array)
         .ok_or_else(|| unsupported_conflict())?;
-    let revisions = sides.iter().map(|side| {
-        side.get("operation_id").and_then(serde_json::Value::as_str)
-            .and_then(|value| value.parse::<OperationId>().ok())
-            .map(|id| *id.as_uuid())
-            .ok_or_else(|| unsupported_conflict())
-    }).collect::<Result<Vec<_>, _>>()?;
+    let revisions = sides
+        .iter()
+        .map(|side| {
+            side.get("operation_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|value| value.parse::<OperationId>().ok())
+                .map(|id| *id.as_uuid())
+                .ok_or_else(|| unsupported_conflict())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     if revisions.len() != 2 {
         return Err(unsupported_conflict());
     }
-    let mut competing_operation_ids = record.competing_ops.iter().map(|id| *id.as_uuid()).collect::<Vec<_>>();
+    let mut competing_operation_ids = record
+        .competing_ops
+        .iter()
+        .map(|id| *id.as_uuid())
+        .collect::<Vec<_>>();
     competing_operation_ids.sort();
     let resolution_state = match record.resolution_state {
         hfdrive_state::ConflictResolution::Unresolved => wire::ConflictResolution::Unresolved,
@@ -100,7 +143,11 @@ fn project_conflict(
         competing_operation_ids,
         revisions,
         original_names: record.original_names.clone(),
-        detected_at: conflict_timestamp(record.detected_at_ms.ok_or_else(|| unsupported_conflict())?)?,
+        detected_at: conflict_timestamp(
+            record
+                .detected_at_ms
+                .ok_or_else(|| unsupported_conflict())?,
+        )?,
         resolution_state,
     })
 }
@@ -116,7 +163,10 @@ fn conflict_timestamp(milliseconds: u64) -> Result<String, wire::ProtocolError> 
 }
 
 fn unsupported_conflict() -> wire::ProtocolError {
-    error(wire::ProtocolErrorCode::UnsupportedFormat, "A persisted conflict lacks required kind or revision evidence")
+    error(
+        wire::ProtocolErrorCode::UnsupportedFormat,
+        "A persisted conflict lacks required kind or revision evidence",
+    )
 }
 
 fn conflict_cursor(
@@ -124,18 +174,24 @@ fn conflict_cursor(
     connection: ConnectionId,
     total: usize,
 ) -> Result<usize, wire::ProtocolError> {
-    let Some(cursor) = cursor else { return Ok(0); };
+    let Some(cursor) = cursor else {
+        return Ok(0);
+    };
     let mut parts = cursor.split(':');
-    if parts.next() != Some("conflicts-v1")
-        || parts.next() != Some(connection.to_string().as_str())
+    if parts.next() != Some("conflicts-v1") || parts.next() != Some(connection.to_string().as_str())
     {
         return Err(invalid("Conflict cursor belongs to a different connection"));
     }
-    let offset = parts.next().and_then(|value| value.parse::<usize>().ok())
+    let offset = parts
+        .next()
+        .and_then(|value| value.parse::<usize>().ok())
         .filter(|_| parts.next().is_none())
         .ok_or_else(|| invalid("Invalid conflict continuation cursor"))?;
     if offset > total {
-        return Err(error(wire::ProtocolErrorCode::Conflict, "Conflict listing changed; reload the first page"));
+        return Err(error(
+            wire::ProtocolErrorCode::Conflict,
+            "Conflict listing changed; reload the first page",
+        ));
     }
     Ok(offset)
 }
@@ -149,9 +205,14 @@ mod tests {
         let connection = ConnectionId::new();
         let other = ConnectionId::new();
         assert_eq!(conflict_cursor(&None, connection, 2).unwrap(), 0);
-        assert_eq!(conflict_cursor(&Some(format!("conflicts-v1:{connection}:1")), connection, 2).unwrap(), 1);
+        assert_eq!(
+            conflict_cursor(&Some(format!("conflicts-v1:{connection}:1")), connection, 2).unwrap(),
+            1
+        );
         assert!(conflict_cursor(&Some(format!("conflicts-v1:{other}:1")), connection, 2).is_err());
-        assert!(conflict_cursor(&Some(format!("conflicts-v1:{connection}:3")), connection, 2).is_err());
+        assert!(
+            conflict_cursor(&Some(format!("conflicts-v1:{connection}:3")), connection, 2).is_err()
+        );
     }
 
     #[test]
@@ -177,7 +238,10 @@ mod tests {
         let projected = project_conflict(&record).unwrap();
         assert_eq!(projected.kind, wire::ConflictKind::Content);
         assert_eq!(projected.revisions, vec![*left.as_uuid(), *right.as_uuid()]);
-        assert_eq!(projected.resolution_state, wire::ConflictResolution::Unresolved);
+        assert_eq!(
+            projected.resolution_state,
+            wire::ConflictResolution::Unresolved
+        );
         assert_eq!(projected.detected_at, "1970-01-01T00:00:00Z");
         assert!(projected.competing_operation_ids.is_sorted());
     }

@@ -1,15 +1,24 @@
-use crate::{OutgoingEnvelope, Provider, stream_status, requests::{AdmissionError, MAX_CLIENT_REQUESTS, Requests}};
+use crate::{
+    OutgoingEnvelope, Provider,
+    requests::{AdmissionError, MAX_CLIENT_REQUESTS, Requests},
+    stream_status,
+};
 use hfdrive_protocol::{
-    Body, CancelRequestResult, Envelope, ProtocolError, ProtocolErrorCode, Request,
-    ResponseResult, SubscribeStatusResult,
-    read_envelope, read_frame, write_envelope,
+    Body, CancelRequestResult, Envelope, ProtocolError, ProtocolErrorCode, Request, ResponseResult,
+    SubscribeStatusResult, read_envelope, read_frame, write_envelope,
 };
 use std::{sync::Arc, time::Duration};
-use tokio::{io::{AsyncRead, AsyncWrite}, sync::{Mutex, mpsc}, task::JoinSet};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::{Mutex, mpsc},
+    task::JoinSet,
+};
 
 /// The caller must authenticate the Windows peer before entering this function.
 pub async fn serve<S>(mut stream: S, provider: Arc<Provider>)
-where S: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let hello = tokio::select! {
         _ = provider.shutdown.cancelled() => return,
         result = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut stream)) => {
@@ -19,11 +28,21 @@ where S: AsyncRead + AsyncWrite + Unpin + Send + 'static {
             }
         }
     };
-    let Ok(hello) = hello else { return; };
-    let Body::Request(Request::Hello(request)) = hello.body else { return; };
+    let Ok(hello) = hello else {
+        return;
+    };
+    let Body::Request(Request::Hello(request)) = hello.body else {
+        return;
+    };
     let compatible = hello.protocol_major == 1 && hello.protocol_minor == 0;
     let reply = Envelope::response(hello.request_id, "hello", Ok(provider.hello(request)));
-    if !matches!(tokio::time::timeout(Duration::from_secs(10), write_envelope(&mut stream, &reply)).await, Ok(Ok(()))) || !compatible { return; }
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(10), write_envelope(&mut stream, &reply)).await,
+        Ok(Ok(()))
+    ) || !compatible
+    {
+        return;
+    }
 
     let session = provider.shutdown.child_token();
     let requests = Arc::new(Mutex::new(Requests::new(session.clone())));
@@ -40,7 +59,9 @@ where S: AsyncRead + AsyncWrite + Unpin + Send + 'static {
             };
             match frame {
                 Ok(Some(envelope)) => {
-                    if incoming_tx.send(envelope).await.is_err() { break; }
+                    if incoming_tx.send(envelope).await.is_err() {
+                        break;
+                    }
                 }
                 _ => break,
             }
@@ -54,7 +75,9 @@ where S: AsyncRead + AsyncWrite + Unpin + Send + 'static {
                 _ = writer_cancel.cancelled() => break,
                 envelope = outgoing_rx.recv() => envelope,
             };
-            let Some(outgoing) = envelope else { break; };
+            let Some(outgoing) = envelope else {
+                break;
+            };
             let OutgoingEnvelope { envelope, after } = outgoing;
             let sent = tokio::select! {
                 _ = writer_cancel.cancelled() => break,
@@ -64,7 +87,9 @@ where S: AsyncRead + AsyncWrite + Unpin + Send + 'static {
             // attempt. On disconnect, dropping `after` still lets the accepted
             // provider shutdown proceed without a connected waiter.
             drop(after);
-            if sent.is_err() { break; }
+            if sent.is_err() {
+                break;
+            }
         }
         writer_cancel.cancel();
     });
@@ -74,29 +99,63 @@ where S: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         let envelope = tokio::select! {
             _ = session.cancelled() => break,
             result = work.join_next(), if !work.is_empty() => {
-                if result.is_some_and(|result| result.is_err()) { session.cancel(); }
+                if let Some(Err(error)) = result {
+                    tracing::error!(%error, "client request worker failed");
+                    session.cancel();
+                }
                 continue;
             }
             envelope = incoming_rx.recv() => envelope,
         };
-        let Some(envelope) = envelope else { break; };
-        let Body::Request(request) = envelope.body else { break; };
+        let Some(envelope) = envelope else {
+            break;
+        };
+        let Body::Request(request) = envelope.body else {
+            break;
+        };
         let id = envelope.request_id;
         let method = request.method();
-        if matches!(request, Request::Hello(_)) { break; }
-        if requests.lock().await.is_active(id) { break; }
+        if matches!(request, Request::Hello(_)) {
+            break;
+        }
+        if requests.lock().await.is_active(id) {
+            break;
+        }
         let request = match request {
             Request::CancelRequest(request) => {
                 let accepted = requests.lock().await.cancel(request.target_request_id);
                 let result = ResponseResult::CancelRequest(CancelRequestResult { accepted });
-                if outgoing_tx.send(OutgoingEnvelope::new(Envelope::response(id, method, Ok(result)))).await.is_err() { break; }
+                if outgoing_tx
+                    .send(OutgoingEnvelope::new(Envelope::response(
+                        id,
+                        method,
+                        Ok(result),
+                    )))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
                 continue;
             }
             Request::SubscribeStatus(_) => {
                 let cancellation = requests.lock().await.replace_subscription();
                 let (snapshot, receiver) = provider.subscribe();
-                let result = ResponseResult::SubscribeStatus(SubscribeStatusResult { subscribed: true, snapshot });
-                if outgoing_tx.send(OutgoingEnvelope::new(Envelope::response(id, method, Ok(result)))).await.is_err() { break; }
+                let result = ResponseResult::SubscribeStatus(SubscribeStatusResult {
+                    subscribed: true,
+                    snapshot,
+                });
+                if outgoing_tx
+                    .send(OutgoingEnvelope::new(Envelope::response(
+                        id,
+                        method,
+                        Ok(result),
+                    )))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
                 work.spawn(stream_status(receiver, cancellation, outgoing_tx.clone()));
                 continue;
             }
@@ -106,11 +165,25 @@ where S: AsyncRead + AsyncWrite + Unpin + Send + 'static {
             Ok(cancellation) => cancellation,
             Err(error) => {
                 let error = ProtocolError {
-                    code: if error == AdmissionError::Busy { ProtocolErrorCode::Busy } else { ProtocolErrorCode::InvalidRequest },
+                    code: if error == AdmissionError::Busy {
+                        ProtocolErrorCode::Busy
+                    } else {
+                        ProtocolErrorCode::InvalidRequest
+                    },
                     message: error.to_string(),
                     retry_after_ms: Some(200),
                 };
-                if outgoing_tx.send(OutgoingEnvelope::new(Envelope::response(id, method, Err(error)))).await.is_err() { break; }
+                if outgoing_tx
+                    .send(OutgoingEnvelope::new(Envelope::response(
+                        id,
+                        method,
+                        Err(error),
+                    )))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
                 continue;
             }
         };
@@ -122,10 +195,12 @@ where S: AsyncRead + AsyncWrite + Unpin + Send + 'static {
             requests.lock().await.complete(id);
             // The writer owns the post-reply action until its actual send
             // attempt; a disconnected waiter drops it and cannot strand exit.
-            let _ = outgoing.send(OutgoingEnvelope {
-                envelope: Envelope::response(id, method, reply.result),
-                after: reply.after,
-            }).await;
+            let _ = outgoing
+                .send(OutgoingEnvelope {
+                    envelope: Envelope::response(id, method, reply.result),
+                    after: reply.after,
+                })
+                .await;
         });
     }
     session.cancel();

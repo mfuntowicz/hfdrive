@@ -28,9 +28,7 @@ use hfdrive_core::format::{ItemKind, is_canonical_timestamp};
 use hfdrive_core::ids::{
     ActionId, CommitId, ItemId, OperationId, SnapshotId, TransferId, UploadId, VersionId,
 };
-use hfdrive_core::reconcile::{
-    LocalChange, LocalIntent, LocalOrigin, NewContent,
-};
+use hfdrive_core::reconcile::{LocalChange, LocalIntent, LocalOrigin, NewContent};
 use hfdrive_core::storage::{ObjectRef, StableSnapshot};
 use hfdrive_hf::{CasCommitCheckpoint, IngestionCheckpoint};
 use hfdrive_state::{
@@ -154,8 +152,10 @@ impl SyncIntent {
     pub fn has_content(&self) -> bool {
         matches!(
             self,
-            SyncIntent::Create { content: Some(_), .. }
-                | SyncIntent::Content { .. }
+            SyncIntent::Create {
+                content: Some(_),
+                ..
+            } | SyncIntent::Content { .. }
                 | SyncIntent::MoveAndContent { .. }
         )
     }
@@ -163,7 +163,10 @@ impl SyncIntent {
     /// A restore reuses an already-bound payload reference: no capture and no
     /// upload, only a new version record and item revision.
     pub fn is_restore(&self) -> bool {
-        matches!(self, SyncIntent::Restore { .. } | SyncIntent::Resolve { .. })
+        matches!(
+            self,
+            SyncIntent::Restore { .. } | SyncIntent::Resolve { .. }
+        )
     }
 
     pub fn pending_content(&self) -> Option<&PendingContent> {
@@ -214,13 +217,13 @@ impl SyncIntent {
                 kind: (*kind).into(),
                 content: pending.as_ref().and_then(|pending| content(pending, name)),
             },
-            SyncIntent::Content { content: pending, .. } => LocalChange::Content {
+            SyncIntent::Content {
+                content: pending, ..
+            } => LocalChange::Content {
                 content: content(pending, current_name)?,
             },
             SyncIntent::Move {
-                parent_id,
-                name,
-                ..
+                parent_id, name, ..
             } => LocalChange::Move {
                 parent_id: ItemId::from_uuid(*parent_id).ok()?,
                 name: name.clone(),
@@ -349,6 +352,40 @@ pub fn intent_entry(
     })
 }
 
+/// Command-origin metadata is outside the semantic intent fields.
+const COMMAND_ORIGIN: &str = "command_origin";
+const DIRECTORY_CONFLICT_RESOLUTION: &str = "directory_conflict_resolution";
+
+/// Marks a directory move produced by a conflict-resolution command. Unlike
+/// an Explorer rename notification, this intent proves only the requested
+/// destination; candidate recovery must still journal the guarded local move.
+pub fn mark_directory_conflict_resolution(entry: &mut OutboxEntry) {
+    entry
+        .intent_json
+        .as_object_mut()
+        .expect("an intent entry serializes as an object")
+        .insert(
+            COMMAND_ORIGIN.to_owned(),
+            serde_json::Value::String(DIRECTORY_CONFLICT_RESOLUTION.to_owned()),
+        );
+}
+
+/// True only for the command-originated directory move above. The metadata
+/// lives beside (rather than inside) the intent's semantic fields so existing
+/// activity and observation code retains one move representation.
+pub fn is_directory_conflict_resolution(entry: &OutboxEntry) -> bool {
+    entry
+        .intent_json
+        .get("intent")
+        .and_then(serde_json::Value::as_str)
+        == Some("move")
+        && entry
+            .intent_json
+            .get(COMMAND_ORIGIN)
+            .and_then(serde_json::Value::as_str)
+            == Some(DIRECTORY_CONFLICT_RESOLUTION)
+}
+
 /// Parses an entry's intent body, including the pre-`intent` discriminator
 /// used by the first durable schema. Legacy create records had two `kind`
 /// fields; JSON object deserialization retained the item kind (`file` or
@@ -356,14 +393,26 @@ pub fn intent_entry(
 pub fn parse_intent(entry: &OutboxEntry) -> Result<SyncIntent, serde_json::Error> {
     let mut value = entry.intent_json.clone();
     if let Some(object) = value.as_object_mut() {
+        if object
+            .get(COMMAND_ORIGIN)
+            .and_then(serde_json::Value::as_str)
+            == Some(DIRECTORY_CONFLICT_RESOLUTION)
+        {
+            object.remove(COMMAND_ORIGIN);
+        }
         if !object.contains_key("intent") {
             let legacy_create = object.contains_key("item_id")
                 && object.contains_key("parent_id")
                 && object.contains_key("name")
-                && object.get("kind").and_then(serde_json::Value::as_str)
+                && object
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
                     .is_some_and(|kind| matches!(kind, "file" | "directory"));
             if legacy_create {
-                object.insert("intent".to_owned(), serde_json::Value::String("create".to_owned()));
+                object.insert(
+                    "intent".to_owned(),
+                    serde_json::Value::String("create".to_owned()),
+                );
             } else if let Some(tag) = object.remove("kind") {
                 object.insert("intent".to_owned(), tag);
             }
@@ -671,7 +720,10 @@ mod tests {
     fn content_intents_capture_before_upload_and_metadata_only_intents_plan() {
         let content = entry(
             OutboxState::Observed,
-            SyncIntent::Content { item_id: Uuid::new_v4(), content: pending() },
+            SyncIntent::Content {
+                item_id: Uuid::new_v4(),
+                content: pending(),
+            },
             1,
         );
         assert_eq!(next_step(&content, 0), PhaseStep::Capture);
@@ -688,10 +740,34 @@ mod tests {
     }
 
     #[test]
+    fn directory_resolution_origin_survives_intent_parsing() {
+        let mut resolved = entry(
+            OutboxState::Observed,
+            SyncIntent::Move {
+                item_id: Uuid::new_v4(),
+                parent_id: Uuid::new_v4(),
+                name: "chosen-directory".to_owned(),
+            },
+            1,
+        );
+        assert!(!is_directory_conflict_resolution(&resolved));
+        mark_directory_conflict_resolution(&mut resolved);
+        assert!(is_directory_conflict_resolution(&resolved));
+        assert!(matches!(
+            parse_intent(&resolved).unwrap(),
+            SyncIntent::Move { name, .. } if name == "chosen-directory"
+        ));
+        assert_eq!(next_step(&resolved, 0), PhaseStep::Plan);
+    }
+
+    #[test]
     fn rebased_entries_with_bound_payload_never_reupload() {
         let mut content = entry(
             OutboxState::Observed,
-            SyncIntent::Content { item_id: Uuid::new_v4(), content: pending() },
+            SyncIntent::Content {
+                item_id: Uuid::new_v4(),
+                content: pending(),
+            },
             1,
         );
         content.object_ref = Some(ObjectRef {
@@ -710,7 +786,10 @@ mod tests {
     fn pending_retries_wait_until_their_time_and_never_dispatch() {
         let mut content = entry(
             OutboxState::SnapshotReady,
-            SyncIntent::Content { item_id: Uuid::new_v4(), content: pending() },
+            SyncIntent::Content {
+                item_id: Uuid::new_v4(),
+                content: pending(),
+            },
             1,
         );
         content.retry_class = RetryClass::Backoff;
@@ -719,43 +798,66 @@ mod tests {
         assert!(!allows_remote_dispatch(&content, true, 400));
         assert_eq!(next_step(&content, 500), PhaseStep::Upload);
         assert!(allows_remote_dispatch(&content, true, 500));
-        assert!(!allows_remote_dispatch(&content, false, 500), "read-only never dispatches");
+        assert!(
+            !allows_remote_dispatch(&content, false, 500),
+            "read-only never dispatches"
+        );
     }
 
     #[test]
     fn interrupted_publications_resolve_uncertainty_and_interrupted_applies_classify() {
         let uncertain = entry(
             OutboxState::PublishUnknown,
-            SyncIntent::Content { item_id: Uuid::new_v4(), content: pending() },
+            SyncIntent::Content {
+                item_id: Uuid::new_v4(),
+                content: pending(),
+            },
             1,
         );
         assert_eq!(recover_entry(&uncertain, &[]), Recovery::ResolveUncertain);
 
         let applying = entry(
             OutboxState::LocalApplyPending,
-            SyncIntent::Content { item_id: Uuid::new_v4(), content: pending() },
+            SyncIntent::Content {
+                item_id: Uuid::new_v4(),
+                content: pending(),
+            },
             1,
         );
         let action = ActionId::new();
-        assert_eq!(recover_entry(&applying, &[action]), Recovery::ClassifyLocalAction(action));
+        assert_eq!(
+            recover_entry(&applying, &[action]),
+            Recovery::ClassifyLocalAction(action)
+        );
 
         let published = entry(
             OutboxState::Published,
-            SyncIntent::Delete { item_id: Uuid::new_v4() },
+            SyncIntent::Delete {
+                item_id: Uuid::new_v4(),
+            },
             1,
         );
-        assert_eq!(recover_entry(&published, &[]), Recovery::Resume(PhaseStep::Apply));
+        assert_eq!(
+            recover_entry(&published, &[]),
+            Recovery::Resume(PhaseStep::Apply)
+        );
     }
 
     #[test]
     fn interrupted_capture_recaptures_but_durable_snapshots_resume_upload() {
-        let content = SyncIntent::Content { item_id: Uuid::new_v4(), content: pending() };
+        let content = SyncIntent::Content {
+            item_id: Uuid::new_v4(),
+            content: pending(),
+        };
         let never_captured = entry(OutboxState::Observed, content.clone(), 1);
         assert_eq!(recover_entry(&never_captured, &[]), Recovery::Recapture);
 
         let mut captured = entry(OutboxState::Observed, content, 1);
         captured.snapshot_id = Some(SnapshotId::new());
-        assert_eq!(recover_entry(&captured, &[]), Recovery::Resume(PhaseStep::Upload));
+        assert_eq!(
+            recover_entry(&captured, &[]),
+            Recovery::Resume(PhaseStep::Upload)
+        );
     }
 
     #[test]
@@ -785,17 +887,24 @@ mod tests {
                     sha256: hfdrive_core::storage::Sha256Digest::of(b"chosen"),
                     size: 6,
                     xet_file_id: hfdrive_core::storage::XetFileId::new(
-                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
-                    ).unwrap(),
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                            .to_owned(),
+                    )
+                    .unwrap(),
                 },
                 modified_at: "2026-01-01T00:00:00Z".to_owned(),
             },
-            SyncIntent::Delete { item_id: Uuid::new_v4() },
+            SyncIntent::Delete {
+                item_id: Uuid::new_v4(),
+            },
         ] {
             let entry = entry(OutboxState::Observed, intent.clone(), 3);
             assert_eq!(parse_intent(&entry).unwrap(), intent);
             let round_trip = serde_json::to_value(&intent).unwrap();
-            assert_eq!(serde_json::from_value::<SyncIntent>(round_trip).unwrap(), intent);
+            assert_eq!(
+                serde_json::from_value::<SyncIntent>(round_trip).unwrap(),
+                intent
+            );
         }
     }
 
@@ -818,7 +927,8 @@ mod tests {
             None,
             1,
             &create,
-        ).unwrap();
+        )
+        .unwrap();
         entry.intent_json = serde_json::json!({
             "item_id": item,
             "parent_id": parent,

@@ -228,7 +228,6 @@ impl PlanCache {
     }
 }
 
-
 /// Page source backed by bounded remote metadata reads with a per-cycle
 /// content-hash cache. A page whose bytes do not hash to their address is
 /// storage corruption and is never returned as valid.

@@ -45,9 +45,11 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use hfdrive_windows::filesystem::snapshot::{classify_reparse, copy_hashed_coherent, read_hashed_coherent, CopyError, SourceKind};
-use hfdrive_windows::filesystem::volume::query_file_state;
 use hfdrive_windows::filesystem::FsError;
+use hfdrive_windows::filesystem::snapshot::{
+    CopyError, SourceKind, classify_reparse, copy_hashed_coherent, read_hashed_coherent,
+};
+use hfdrive_windows::filesystem::volume::query_file_state;
 use sha2::{Digest, Sha256};
 
 /// Why a preservation copy could not be produced or verified.
@@ -124,7 +126,7 @@ pub fn preserve_item_bytes(
 
 /// Copies `source` to the recovery area with the full metadata and digest
 /// proof described at the module root. The source is read through one
-/// coherent handle (write and delete sharing denied) and its current content
+/// coherent handle (write sharing denied and delete sharing allowed) and its current content
 /// digest is part of the proof: metadata equality never vouches for content.
 pub fn preserve_dirty_copy(
     source: &Path,
@@ -174,11 +176,22 @@ pub fn preserve_dirty_copy(
             }
             Err(ReserveError::WriteFailed) => return Err(RecoveryError::WriteFailed),
         };
-        match write_verified(source, payload, sidecar_file, &target, &sidecar, &before, &record) {
+        match write_verified(
+            source,
+            payload,
+            sidecar_file,
+            &target,
+            &sidecar,
+            &before,
+            &record,
+        ) {
             Ok(source_record) => {
                 return Ok(RecoveryCopy {
                     path: target,
-                    source: RecoverySource { sha256: source_record, ..record },
+                    source: RecoverySource {
+                        sha256: source_record,
+                        ..record
+                    },
                 });
             }
             Err(error) => {
@@ -206,7 +219,10 @@ fn reserve_pair(
     sidecar: &Path,
 ) -> Result<(std::fs::File, std::fs::File), ReserveError> {
     let reserve = |path: &Path| {
-        std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
     };
     let payload = reserve(target).map_err(|error| {
         if error.kind() == std::io::ErrorKind::AlreadyExists {
@@ -298,7 +314,7 @@ mod seams {
 }
 
 fn capture(path: &Path) -> Result<Captured, RecoveryError> {
-    // One coherent read (write and delete sharing denied) yields both the
+    // One coherent read (write sharing denied and delete sharing allowed) yields both the
     // identity/size/mtime facts and the SHA-256 of the exact bytes a copy
     // would hold. Metadata alone cannot tell a file from a same-size,
     // same-timestamp replacement, so the content digest is part of every
@@ -325,7 +341,11 @@ fn guard_source(source: &Path) -> Result<(), RecoveryError> {
     }
     let identity = hfdrive_windows::cfapi::ops::read_placeholder_identity(source, None)
         .map_err(|_| RecoveryError::Unreadable)?;
-    match classify_reparse(state.identity.attributes, state.identity.reparse_tag, identity) {
+    match classify_reparse(
+        state.identity.attributes,
+        state.identity.reparse_tag,
+        identity,
+    ) {
         SourceKind::Plain | SourceKind::OwnedPlaceholder(_) => Ok(()),
         SourceKind::ForeignLink => Err(RecoveryError::Unreadable),
     }
@@ -452,7 +472,7 @@ fn metadata_of(record: &RecoverySource) -> (&str, u64, [u8; 16], u64, i64) {
 }
 
 /// Streams `source` into the reserved payload handle through one coherent
-/// read (write and delete sharing denied), re-verifies the source's metadata
+/// read (write sharing denied and delete sharing allowed), re-verifies the source's metadata
 /// **and content digest**, then writes the reserved sidecar handle. The
 /// durability order is **payload -> sidecar -> success**: the payload is
 /// flushed to stable storage (`File::sync_all`, the same `FlushFileBuffers`
@@ -496,9 +516,14 @@ fn write_verified(
     payload.sync_all().map_err(|_| RecoveryError::WriteFailed)?;
     drop(payload);
     seams::after_payload_flush(target, sidecar_path);
-    let sidecar_record = RecoverySource { sha256: digest, ..record.clone() };
+    let sidecar_record = RecoverySource {
+        sha256: digest,
+        ..record.clone()
+    };
     let encoded = serde_json::to_vec(&sidecar_record).map_err(|_| RecoveryError::WriteFailed)?;
-    sidecar.write_all(&encoded).map_err(|_| RecoveryError::WriteFailed)?;
+    sidecar
+        .write_all(&encoded)
+        .map_err(|_| RecoveryError::WriteFailed)?;
     // The sidecar is durable before the copy is reported as preserved.
     sidecar.sync_all().map_err(|_| RecoveryError::WriteFailed)?;
     Ok(digest)
@@ -541,9 +566,20 @@ mod tests {
         std::fs::write(&occupied, b"someone else's copy").unwrap();
 
         let copy = preserve_dirty_copy(&source, &recovery, "item-a", "docs\\src.txt").unwrap();
-        assert_ne!(copy.path, occupied, "the colliding occupant is skipped, never reused");
-        assert_eq!(std::fs::read(&occupied).unwrap(), b"someone else's copy", "the occupant is untouched");
-        assert_eq!(std::fs::read(&copy.path).unwrap(), bytes, "the new copy holds the source bytes");
+        assert_ne!(
+            copy.path, occupied,
+            "the colliding occupant is skipped, never reused"
+        );
+        assert_eq!(
+            std::fs::read(&occupied).unwrap(),
+            b"someone else's copy",
+            "the occupant is untouched"
+        );
+        assert_eq!(
+            std::fs::read(&copy.path).unwrap(),
+            bytes,
+            "the new copy holds the source bytes"
+        );
     }
 
     #[test]
@@ -555,12 +591,22 @@ mod tests {
 
         let first = preserve_dirty_copy(&source, &recovery, "item-a", "src.txt").unwrap();
         let again = preserve_dirty_copy(&source, &recovery, "item-a", "src.txt").unwrap();
-        assert_eq!(again.path, first.path, "an unchanged source reuses its verified copy");
+        assert_eq!(
+            again.path, first.path,
+            "an unchanged source reuses its verified copy"
+        );
 
         std::fs::write(&source, b"second version, longer").unwrap();
         let second = preserve_dirty_copy(&source, &recovery, "item-a", "src.txt").unwrap();
-        assert_ne!(second.path, first.path, "a changed source is preserved separately");
-        assert_eq!(std::fs::read(&first.path).unwrap(), b"first version", "the old copy is retained");
+        assert_ne!(
+            second.path, first.path,
+            "a changed source is preserved separately"
+        );
+        assert_eq!(
+            std::fs::read(&first.path).unwrap(),
+            b"first version",
+            "the old copy is retained"
+        );
         assert_eq!(
             std::fs::read(&second.path).unwrap(),
             b"second version, longer",
@@ -581,9 +627,20 @@ mod tests {
         std::fs::write(&first.path, b"tampered").unwrap();
 
         let second = preserve_dirty_copy(&source, &recovery, "item-a", "src.txt").unwrap();
-        assert_ne!(second.path, first.path, "an unverifiable copy is never reused");
-        assert_eq!(std::fs::read(&first.path).unwrap(), b"tampered", "the tampered file is untouched");
-        assert_eq!(std::fs::read(&second.path).unwrap(), bytes, "a fresh verified copy is written");
+        assert_ne!(
+            second.path, first.path,
+            "an unverifiable copy is never reused"
+        );
+        assert_eq!(
+            std::fs::read(&first.path).unwrap(),
+            b"tampered",
+            "the tampered file is untouched"
+        );
+        assert_eq!(
+            std::fs::read(&second.path).unwrap(),
+            bytes,
+            "a fresh verified copy is written"
+        );
     }
 
     #[test]
@@ -601,7 +658,10 @@ mod tests {
             Err(RecoveryError::SourceChanged)
         ));
         assert_eq!(std::fs::read(&first.path).unwrap(), b"first version");
-        assert_eq!(std::fs::read(&source).unwrap(), b"changed after candidate verification");
+        assert_eq!(
+            std::fs::read(&source).unwrap(),
+            b"changed after candidate verification"
+        );
     }
 
     #[test]
@@ -634,12 +694,23 @@ mod tests {
             Err(RecoveryError::SourceGone)
         ));
         // The skip shortcut covers only sources with nothing to lose.
-        assert!(preserve_item_bytes(&source, &recovery, "item-a", "src.txt").unwrap().is_none());
+        assert!(
+            preserve_item_bytes(&source, &recovery, "item-a", "src.txt")
+                .unwrap()
+                .is_none()
+        );
         std::fs::write(&source, b"").unwrap();
-        assert!(preserve_item_bytes(&source, &recovery, "item-a", "src.txt").unwrap().is_none());
+        assert!(
+            preserve_item_bytes(&source, &recovery, "item-a", "src.txt")
+                .unwrap()
+                .is_none()
+        );
         std::fs::write(&source, b"bytes").unwrap();
         let copy = preserve_item_bytes(&source, &recovery, "item-a", "src.txt").unwrap();
-        assert!(copy.is_some(), "resident dirty bytes always produce a verified copy");
+        assert!(
+            copy.is_some(),
+            "resident dirty bytes always produce a verified copy"
+        );
     }
 
     #[test]
@@ -648,8 +719,7 @@ mod tests {
         let recovery = root.path().join("recovery");
         let source = root.path().join("src.txt");
         std::fs::write(&source, b"AAAAAAAA").unwrap();
-        let original =
-            hfdrive_windows::filesystem::volume::query_file_state(&source).unwrap();
+        let original = hfdrive_windows::filesystem::volume::query_file_state(&source).unwrap();
         let modified = std::fs::metadata(&source).unwrap().modified().unwrap();
         let first = preserve_dirty_copy(&source, &recovery, "item-a", "src.txt").unwrap();
         assert_eq!(std::fs::read(&first.path).unwrap(), b"AAAAAAAA");
@@ -658,25 +728,39 @@ mod tests {
         // Metadata equality alone cannot tell the two apart; only the content
         // binding can, and it must refuse to bind the stale copy.
         std::fs::write(&source, b"BBBBBBBB").unwrap();
-        let file = std::fs::OpenOptions::new().write(true).open(&source).unwrap();
-        file.set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&source)
+            .unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
         drop(file);
-        let replaced =
-            hfdrive_windows::filesystem::volume::query_file_state(&source).unwrap();
+        let replaced = hfdrive_windows::filesystem::volume::query_file_state(&source).unwrap();
         assert_eq!(replaced.size, original.size, "same length");
         assert_eq!(
             replaced.last_write_time_100ns, original.last_write_time_100ns,
             "the replacement carries the original timestamp"
         );
-        assert_eq!(replaced.identity.file_id, original.identity.file_id, "same identity");
+        assert_eq!(
+            replaced.identity.file_id, original.identity.file_id,
+            "same identity"
+        );
 
         let second = preserve_dirty_copy(&source, &recovery, "item-a", "src.txt").unwrap();
         assert_ne!(
             second.path, first.path,
             "a same-size/same-timestamp replacement never reuses the stale copy"
         );
-        assert_eq!(std::fs::read(&first.path).unwrap(), b"AAAAAAAA", "the old copy is retained");
-        assert_eq!(std::fs::read(&second.path).unwrap(), b"BBBBBBBB", "the new copy holds the new bytes");
+        assert_eq!(
+            std::fs::read(&first.path).unwrap(),
+            b"AAAAAAAA",
+            "the old copy is retained"
+        );
+        assert_eq!(
+            std::fs::read(&second.path).unwrap(),
+            b"BBBBBBBB",
+            "the new copy holds the new bytes"
+        );
         assert_ne!(
             first.source.sha256, second.source.sha256,
             "the sidecars bind different content digests"
@@ -692,7 +776,10 @@ mod tests {
         // Hold the file with write access: every preservation read denies
         // write sharing, so a concurrent writer must fail the preservation
         // instead of yielding a torn or stale copy.
-        let holder = std::fs::OpenOptions::new().write(true).open(&source).unwrap();
+        let holder = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&source)
+            .unwrap();
         let result = preserve_dirty_copy(&source, &recovery, "item-a", "src.txt");
         drop(holder);
         assert!(
@@ -706,6 +793,10 @@ mod tests {
             claimed.is_empty(),
             "no copy slot holds bytes for a refused preservation: {claimed:?}"
         );
-        assert_eq!(std::fs::read(&source).unwrap(), b"live bytes", "the source is untouched");
+        assert_eq!(
+            std::fs::read(&source).unwrap(),
+            b"live bytes",
+            "the source is untouched"
+        );
     }
 }
