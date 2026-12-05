@@ -91,7 +91,10 @@ impl std::fmt::Debug for CredentialEnvelope {
             .field("lifetime_secs", &self.lifetime_secs)
             .field("expires_at", &self.expires_at)
             .field("access_token", &"[REDACTED]")
-            .field("refresh_token", &self.refresh_token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -157,9 +160,8 @@ impl AccountCredentialStore {
             return Err(AuthError::Internal);
         }
         let name = Self::record_name();
-        let plaintext = Zeroizing::new(
-            serde_json::to_vec(envelope).map_err(|_| AuthError::Persistence)?,
-        );
+        let plaintext =
+            Zeroizing::new(serde_json::to_vec(envelope).map_err(|_| AuthError::Persistence)?);
         let binding = self.entropy();
         let entropy = Some(binding.as_slice());
         self.store
@@ -181,8 +183,8 @@ impl AccountCredentialStore {
             Err(hfdrive_windows::CredentialError::NotFound) => return Err(AuthError::NeedsSignIn),
             Err(_) => return Err(AuthError::CredentialRecordUnreadable),
         };
-        let envelope: CredentialEnvelope =
-            serde_json::from_slice(plaintext.expose()).map_err(|_| AuthError::CredentialRecordUnreadable)?;
+        let envelope: CredentialEnvelope = serde_json::from_slice(plaintext.expose())
+            .map_err(|_| AuthError::CredentialRecordUnreadable)?;
         if envelope.schema != ENVELOPE_SCHEMA {
             return Err(AuthError::CredentialRecordUnreadable);
         }
@@ -192,7 +194,9 @@ impl AccountCredentialStore {
     /// Delete the record; `Ok(false)` when it was already absent.
     pub fn delete(&self) -> Result<bool, AuthError> {
         let name = Self::record_name();
-        self.store.delete_record(&name).map_err(|_| AuthError::Persistence)
+        self.store
+            .delete_record(&name)
+            .map_err(|_| AuthError::Persistence)
     }
 
     /// DPAPI entropy binding this record to the account key.

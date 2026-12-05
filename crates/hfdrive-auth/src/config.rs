@@ -252,7 +252,16 @@ mod tests {
         assert_eq!(OAUTH_CLIENT_ID, "fb5faab4-e580-4b13-84d6-1b9217966b8e");
         assert_eq!(CALLBACK_PORT, 53_643);
         assert_eq!(OidcSettings::huggingface().callback_port, CALLBACK_PORT);
-        assert_eq!(OidcSettings::fixture("http://fixture", "http://fixture/discovery", "127.0.0.1", 300).callback_port, 0);
+        assert_eq!(
+            OidcSettings::fixture(
+                "http://fixture",
+                "http://fixture/discovery",
+                "127.0.0.1",
+                300
+            )
+            .callback_port,
+            0
+        );
         assert!(AuthConfig::default().require_client_id().is_err());
     }
 
@@ -300,7 +309,11 @@ mod tests {
             "https://huggingface.co:443.evil.example.com/x",
             "https://xn--huggingface-9xa.co/oauth/token",
         ] {
-            assert_eq!(settings.validate_endpoint(url), Err(AuthError::ProviderMetadata), "{url}");
+            assert_eq!(
+                settings.validate_endpoint(url),
+                Err(AuthError::ProviderMetadata),
+                "{url}"
+            );
         }
         // Scheme policy: HTTPS only in production; the fixture allows exactly
         // its own scheme.
@@ -316,9 +329,11 @@ mod tests {
             settings.validate_endpoint("file:///etc/passwd"),
             Err(AuthError::ProviderMetadata)
         );
-        assert!(settings
-            .validate_endpoint("https://huggingface.co/oauth/token")
-            .is_ok());
+        assert!(
+            settings
+                .validate_endpoint("https://huggingface.co/oauth/token")
+                .is_ok()
+        );
     }
 
     #[test]
@@ -326,14 +341,26 @@ mod tests {
         let settings = OidcSettings::huggingface();
         // Production: only the HTTPS service port — an absent/default port is
         // the single allowed form; any explicit or foreign port is rejected.
-        assert!(settings.validate_endpoint("https://huggingface.co/oauth/token").is_ok());
-        assert!(settings.validate_endpoint("https://huggingface.co:443/oauth/token").is_ok());
+        assert!(
+            settings
+                .validate_endpoint("https://huggingface.co/oauth/token")
+                .is_ok()
+        );
+        assert!(
+            settings
+                .validate_endpoint("https://huggingface.co:443/oauth/token")
+                .is_ok()
+        );
         for url in [
             "https://huggingface.co:444/oauth/token",
             "https://huggingface.co:8443/oauth/token",
             "https://huggingface.co:0/oauth/token",
         ] {
-            assert_eq!(settings.validate_endpoint(url), Err(AuthError::ProviderMetadata), "{url}");
+            assert_eq!(
+                settings.validate_endpoint(url),
+                Err(AuthError::ProviderMetadata),
+                "{url}"
+            );
         }
 
         // Fixture: exactly the fixture's own port is allowed.
@@ -343,13 +370,21 @@ mod tests {
             "127.0.0.1",
             300,
         );
-        assert!(fixture.validate_endpoint("http://127.0.0.1:9417/device").is_ok());
+        assert!(
+            fixture
+                .validate_endpoint("http://127.0.0.1:9417/device")
+                .is_ok()
+        );
         for url in [
             "http://127.0.0.1/device",
             "http://127.0.0.1:9418/device",
             "http://127.0.0.1:0/device",
         ] {
-            assert_eq!(fixture.validate_endpoint(url), Err(AuthError::ProviderMetadata), "{url}");
+            assert_eq!(
+                fixture.validate_endpoint(url),
+                Err(AuthError::ProviderMetadata),
+                "{url}"
+            );
         }
     }
 

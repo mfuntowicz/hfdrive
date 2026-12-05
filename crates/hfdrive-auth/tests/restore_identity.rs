@@ -15,7 +15,8 @@ use uuid::Uuid;
 use support::*;
 
 async fn signed_in(fixture: &Fixture, dir: &std::path::Path) -> (AuthManager, AccountKey) {
-    let settings = OidcSettings::fixture(&fixture.issuer, &fixture.discovery_url(), "127.0.0.1", 300);
+    let settings =
+        OidcSettings::fixture(&fixture.issuer, &fixture.discovery_url(), "127.0.0.1", 300);
     let config = AuthConfig::with_client_id(Some(fixture.client_id.clone()));
     let manager = AuthManager::with_settings_and_launcher(
         config,
@@ -37,9 +38,13 @@ async fn signed_in(fixture: &Fixture, dir: &std::path::Path) -> (AuthManager, Ac
         .expect("start_login");
     let (redirect, state, nonce) = await_authorization(&manager, session.session_id).await;
     fixture.controls.lock().unwrap().id_token_nonce = Some(nonce);
-    let response = callback_request(&redirect, &format!("code=test-code&state={state}"), None).await;
+    let response =
+        callback_request(&redirect, &format!("code=test-code&state={state}"), None).await;
     assert!(response.contains("302"));
-    let profile = manager.wait_for_login(session.session_id).await.expect("login");
+    let profile = manager
+        .wait_for_login(session.session_id)
+        .await
+        .expect("login");
     (manager, profile.account_key)
 }
 
@@ -120,10 +125,17 @@ async fn credential_record_file_name_matches_the_file_on_disk() {
     on_disk.sort();
     assert_eq!(
         on_disk,
-        vec!["oauth-refresh-fence.hfdcred".to_owned(), "oauth.hfdcred".to_owned()],
+        vec![
+            "oauth-refresh-fence.hfdcred".to_owned(),
+            "oauth.hfdcred".to_owned()
+        ],
         "the refresh fence and credential must use their real record file names"
     );
-    assert!(on_disk.iter().any(|name| name.as_str() == manager.credential_record_file_name()));
+    assert!(
+        on_disk
+            .iter()
+            .any(|name| name.as_str() == manager.credential_record_file_name())
+    );
 }
 
 #[test]
@@ -134,7 +146,10 @@ fn login_session_debug_redacts_url_and_user_code() {
         purpose: LoginPurpose::Signin,
         state: LoginState::Pending,
         expires_at_unix: 2_000_000_000,
-        authorization_url: Some("https://huggingface.co/oauth/authorize?state=MARKER_STATE&nonce=MARKER_NONCE".to_owned()),
+        authorization_url: Some(
+            "https://huggingface.co/oauth/authorize?state=MARKER_STATE&nonce=MARKER_NONCE"
+                .to_owned(),
+        ),
         user_code: Some("MARKER-CODE".to_owned()),
         verification_uri: Some("https://huggingface.co/device?code=MARKER-CODE".to_owned()),
         error: None,
@@ -173,7 +188,12 @@ async fn snapshot_debug_and_error_paths_leak_no_secret_markers() {
     let (redirect, state, nonce) = await_authorization(&manager, session.session_id).await;
     fixture.controls.lock().unwrap().id_token_nonce = Some(nonce);
     fixture.controls.lock().unwrap().id_token_mode = IdTokenMode::BadSignature;
-    let _ = callback_request(&redirect, &format!("code=MARKER-SECRET-CODE&state={state}"), None).await;
+    let _ = callback_request(
+        &redirect,
+        &format!("code=MARKER-SECRET-CODE&state={state}"),
+        None,
+    )
+    .await;
     let outcome = manager.wait_for_login(session.session_id).await;
     assert!(outcome.is_err());
     let output = format!("{} {:?}", manager.snapshot().revision, outcome);

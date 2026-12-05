@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use openidconnect::core::{CoreGenderClaim, CoreJwsSigningAlgorithm, CoreRsaPrivateSigningKey};
 use openidconnect::{IdToken, IdTokenClaims, JsonWebKeyId, JsonWebKeySet, PrivateSigningKey};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -152,7 +152,11 @@ pub fn build_id_token(controls: &Controls, client_id: &str, issuer: &str) -> Opt
         .expect("clock")
         .as_secs() as i64;
     let mode = controls.id_token_mode;
-    let exp = if mode == IdTokenMode::Expired { now - 3600 } else { now + 3600 };
+    let exp = if mode == IdTokenMode::Expired {
+        now - 3600
+    } else {
+        now + 3600
+    };
     let iss = if mode == IdTokenMode::WrongIssuer {
         "https://evil.example".to_owned()
     } else {
@@ -198,7 +202,11 @@ pub fn build_id_token(controls: &Controls, client_id: &str, issuer: &str) -> Opt
         // signature segment.
         let mut parts: Vec<String> = text.split('.').map(str::to_owned).collect();
         let sig = parts.pop().expect("jwt has signature");
-        let flipped = if sig.starts_with('A') { format!("B{}", &sig[1..]) } else { format!("A{}", &sig[1..]) };
+        let flipped = if sig.starts_with('A') {
+            format!("B{}", &sig[1..])
+        } else {
+            format!("A{}", &sig[1..])
+        };
         parts.push(flipped);
         Some(parts.join("."))
     } else {
@@ -219,8 +227,10 @@ fn token_response(
         "expires_in": if c.expires_in == 0 { 3600 } else { c.expires_in },
     });
     if rotate_refresh {
-        response["refresh_token"] =
-            json!(format!("refresh-{}", counters.token_requests.load(Ordering::SeqCst)));
+        response["refresh_token"] = json!(format!(
+            "refresh-{}",
+            counters.token_requests.load(Ordering::SeqCst)
+        ));
     }
     if let Some(scope) = &c.granted_scope {
         if let Some(scope) = scope {
@@ -251,7 +261,9 @@ impl Fixture {
             let client_id = client_id.clone();
             tokio::spawn(async move {
                 loop {
-                    let Ok((stream, _)) = listener.accept().await else { break };
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
                     let controls = controls.clone();
                     let counters = counters.clone();
                     let issuer = issuer.clone();
@@ -325,7 +337,9 @@ async fn handle(
     let mut parts = request_line.split(' ');
     let method = parts.next().unwrap_or("").to_owned();
     let target = parts.next().unwrap_or("").to_owned();
-    let path = target.split_once('?').map_or(target.as_str(), |(path, _)| path);
+    let path = target
+        .split_once('?')
+        .map_or(target.as_str(), |(path, _)| path);
 
     let response_body = match (method.as_str(), path) {
         ("GET", "/.well-known/openid-configuration") => {
@@ -347,7 +361,11 @@ async fn handle(
         ("GET", "/jwks") => jwks_json(),
         ("POST", "/token") => {
             let form = parse_form(&body);
-            let grant = form.get("grant_type").map(String::as_str).unwrap_or("").to_owned();
+            let grant = form
+                .get("grant_type")
+                .map(String::as_str)
+                .unwrap_or("")
+                .to_owned();
             let is_refresh = grant == "refresh_token";
             let is_device = grant.contains("device_code");
             if is_refresh {
@@ -367,7 +385,9 @@ async fn handle(
             if is_device {
                 if let Some(error) = &c.device_error {
                     json!({ "error": error }).to_string()
-                } else if counters.device_polls.load(Ordering::SeqCst) as u32 <= c.device_pending_polls {
+                } else if counters.device_polls.load(Ordering::SeqCst) as u32
+                    <= c.device_pending_polls
+                {
                     r#"{"error":"authorization_pending"}"#.to_owned()
                 } else {
                     token_response(&c, &counters, &client_id, &issuer, true).to_string()
@@ -490,13 +510,15 @@ pub async fn callback_request(redirect_uri: &str, query: &str, host: Option<&str
         None => (rest, "/"),
     };
     let host_header = host.unwrap_or(authority);
-    let request = format!(
-        "GET {path}?{query} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
-    );
+    let request =
+        format!("GET {path}?{query} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
     let Ok(mut stream) = tokio::net::TcpStream::connect(authority).await else {
         return String::new();
     };
-    stream.write_all(request.as_bytes()).await.expect("callback write");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("callback write");
     let mut response = Vec::new();
     let _ = stream.read_to_end(&mut response).await;
     String::from_utf8_lossy(&response).into_owned()

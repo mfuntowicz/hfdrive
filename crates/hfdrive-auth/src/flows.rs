@@ -10,17 +10,16 @@ use std::time::Duration;
 
 use openidconnect::core::{
     CoreAuthDisplay, CoreAuthPrompt, CoreDeviceAuthorizationResponse, CoreErrorResponseType,
-    CoreGenderClaim, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm, CoreJsonWebKey,
+    CoreGenderClaim, CoreJsonWebKey, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm,
     CoreRevocableToken, CoreRevocationErrorResponse, CoreTokenIntrospectionResponse, CoreTokenType,
 };
 use openidconnect::{
     AccessToken, AuthType, AuthenticationFlow, AuthorizationCode, Client, ClientId, CsrfToken,
     DeviceAuthorizationResponse, DeviceCodeErrorResponseType, EmptyExtraDeviceAuthorizationFields,
     EmptyExtraTokenFields, EndpointMaybeSet, EndpointNotSet, EndpointSet, IdTokenFields, Nonce,
-    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RefreshToken, RequestTokenError, Scope,
-    StandardErrorResponse, StandardTokenResponse, SubjectIdentifier,
+    OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RefreshToken,
+    RequestTokenError, Scope, StandardErrorResponse, StandardTokenResponse, SubjectIdentifier,
     TokenResponse as OidcTokenResponse, UserInfoClaims,
-    OAuth2TokenResponse,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -29,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config;
 use crate::error::AuthError;
 use crate::http;
-use crate::identity::{validate_avatar_url, AccountProfile, ExtraClaims, VerifiedOrg};
+use crate::identity::{AccountProfile, ExtraClaims, VerifiedOrg, validate_avatar_url};
 use crate::login::{LoginFlow, LoginPurpose, LoginRequest};
 use crate::protocol::{self, CallbackCheck, MAX_CALLBACK_REQUEST_BYTES};
 
@@ -67,10 +66,11 @@ type OidcClient<HasAuth, HasDev, HasTok, HasUi> = Client<
 >;
 
 /// Client for code exchange/refresh/userinfo (metadata endpoints).
-pub(crate) type CodeClient = OidcClient<EndpointSet, EndpointNotSet, EndpointMaybeSet, EndpointMaybeSet>;
+pub(crate) type CodeClient =
+    OidcClient<EndpointSet, EndpointNotSet, EndpointMaybeSet, EndpointMaybeSet>;
 /// Client additionally carrying the device authorization endpoint.
-pub(crate) type DeviceClient = OidcClient<EndpointSet, EndpointSet, EndpointMaybeSet, EndpointMaybeSet>;
-
+pub(crate) type DeviceClient =
+    OidcClient<EndpointSet, EndpointSet, EndpointMaybeSet, EndpointMaybeSet>;
 
 /// Build the public-client code/refresh/userinfo client. No client secret is
 /// ever attached; `AuthType::RequestBody` puts `client_id` in the form body.
@@ -116,8 +116,8 @@ pub(crate) fn build_device_client(
         .clone()
         .ok_or(AuthError::DeviceFlowUnavailable)?;
     settings.validate_endpoint(&endpoint)?;
-    let url =
-        openidconnect::DeviceAuthorizationUrl::new(endpoint).map_err(|_| AuthError::DeviceFlowUnavailable)?;
+    let url = openidconnect::DeviceAuthorizationUrl::new(endpoint)
+        .map_err(|_| AuthError::DeviceFlowUnavailable)?;
     Ok(client.set_device_authorization_url(url))
 }
 
@@ -218,9 +218,14 @@ pub(crate) async fn run_pkce_callback(
         }
         match protocol::validate_callback(&head.request_line, head.total_bytes, &state) {
             Ok(CallbackCheck::Success { code }) => {
-                let sent =
-                    respond(&mut stream, deadline, cancel, "302 Found", Some("https://huggingface.co/"))
-                        .await;
+                let sent = respond(
+                    &mut stream,
+                    deadline,
+                    cancel,
+                    "302 Found",
+                    Some("https://huggingface.co/"),
+                )
+                .await;
                 return outcome_after_response(sent, PkceCallback::Code(code));
             }
             Ok(CallbackCheck::Denied) => {
@@ -296,7 +301,10 @@ async fn read_request_head(
     let total;
     loop {
         let n = bound_callback_io(deadline, cancel, async {
-            stream.read(&mut chunk).await.map_err(|_| AuthError::Internal)
+            stream
+                .read(&mut chunk)
+                .await
+                .map_err(|_| AuthError::Internal)
         })
         .await?;
         if n == 0 {
@@ -340,9 +348,9 @@ fn host_matches(headers: &[(String, String)], expected: &str) -> bool {
         .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
         .count()
         == 1
-        && headers
-            .iter()
-            .any(|(name, value)| name.eq_ignore_ascii_case("host") && value.eq_ignore_ascii_case(expected))
+        && headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("host") && value.eq_ignore_ascii_case(expected)
+        })
 }
 
 /// Write one minimal response and close the stream. Each write/flush is
@@ -371,7 +379,10 @@ async fn respond(
             .await
             .map_err(|_| AuthError::Internal)?;
         if redirect.is_none() {
-            stream.write_all(body).await.map_err(|_| AuthError::Internal)?;
+            stream
+                .write_all(body)
+                .await
+                .map_err(|_| AuthError::Internal)?;
         }
         let _ = stream.flush().await;
         Ok(())
@@ -393,7 +404,10 @@ pub(crate) async fn exchange_code_once(
         .exchange_code(AuthorizationCode::new(code.to_owned()))
         .map_err(|_| AuthError::Internal)?
         .set_pkce_verifier(PkceCodeVerifier::new(verifier.to_owned()));
-    request.request_async(&adapter).await.map_err(map_token_error)
+    request
+        .request_async(&adapter)
+        .await
+        .map_err(map_token_error)
 }
 
 /// Refresh an access token. `invalid_grant` maps to [`AuthError::InvalidGrant`]
@@ -408,7 +422,10 @@ pub(crate) async fn refresh_once(
     let request = client
         .exchange_refresh_token(&token)
         .map_err(|_| AuthError::Internal)?;
-    request.request_async(&adapter).await.map_err(map_token_error)
+    request
+        .request_async(&adapter)
+        .await
+        .map_err(map_token_error)
 }
 
 /// Begin RFC 8628 device authorization (explicit flow, never automatic).
@@ -599,7 +616,10 @@ fn userinfo_status_error(status: openidconnect::http::StatusCode) -> AuthError {
 /// embedded credentials. Absent or rejected claims are `None` — never an
 /// identity or login failure, and never combined with a bearer credential.
 pub(crate) fn avatar_from_userinfo(userinfo: &HfUserInfoClaims) -> Option<String> {
-    let raw_picture = userinfo.standard_claims().picture().and_then(|p| p.get(None));
+    let raw_picture = userinfo
+        .standard_claims()
+        .picture()
+        .and_then(|p| p.get(None));
     validate_avatar_url(raw_picture.map(|u| u.as_str()))
 }
 
@@ -666,7 +686,10 @@ pub(crate) fn build_profile(
 
     let purpose_covered = config::purpose_covered(purpose, granted_scopes.as_deref());
     Ok(AccountProfile {
-        account_key: hfdrive_core::ids::AccountKey::from_subject(&identity.issuer, &identity.subject),
+        account_key: hfdrive_core::ids::AccountKey::from_subject(
+            &identity.issuer,
+            &identity.subject,
+        ),
         issuer: identity.issuer.clone(),
         subject: identity.subject.clone(),
         namespace,
@@ -679,7 +702,9 @@ pub(crate) fn build_profile(
     })
 }
 
-fn map_token_error(err: RequestTokenError<http::HttpTransportError, HfTokenErrorResponse>) -> AuthError {
+fn map_token_error(
+    err: RequestTokenError<http::HttpTransportError, HfTokenErrorResponse>,
+) -> AuthError {
     match err {
         RequestTokenError::ServerResponse(err) => match err.error() {
             CoreErrorResponseType::InvalidGrant => AuthError::InvalidGrant,
@@ -703,8 +728,8 @@ fn map_device_auth_error(
 
 /// Random bytes from the OS CSPRNG (32 bytes for state/nonce/verifier).
 pub(crate) fn random_bytes(len: usize) -> Result<zeroize::Zeroizing<Vec<u8>>, AuthError> {
-    use rand::rngs::SysRng;
     use rand::TryRng as _;
+    use rand::rngs::SysRng;
     let mut bytes = zeroize::Zeroizing::new(vec![0u8; len]);
     let mut rng = SysRng;
     rng.try_fill_bytes(bytes.as_mut_slice())
@@ -729,8 +754,8 @@ pub(crate) fn refresh_due_at(expires_at: u64, lifetime_secs: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        avatar_from_userinfo, build_device_client, device_authorize, fetch_userinfo_bearer,
-        refresh_due_at, run_pkce_callback, HfUserInfoClaims, PkceCallback,
+        HfUserInfoClaims, PkceCallback, avatar_from_userinfo, build_device_client,
+        device_authorize, fetch_userinfo_bearer, refresh_due_at, run_pkce_callback,
     };
     use crate::config::OidcSettings;
     use crate::error::AuthError;
@@ -769,7 +794,11 @@ mod tests {
             // Prove the bearer-only shape: Authorization present, no client_id.
             let request = String::from_utf8_lossy(&buf);
             assert!(request.starts_with("GET /userinfo"));
-            assert!(request.to_ascii_lowercase().contains("authorization: bearer"));
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer")
+            );
             assert!(!request.contains("client_id"));
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -791,10 +820,9 @@ mod tests {
         )
         .await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let claims =
-            fetch_userinfo_bearer(&endpoint, &client, "fixture-bearer", "fixture-subject")
-                .await
-                .expect("bearer-only fetch succeeds");
+        let claims = fetch_userinfo_bearer(&endpoint, &client, "fixture-bearer", "fixture-subject")
+            .await
+            .expect("bearer-only fetch succeeds");
         assert_eq!(
             avatar_from_userinfo(&claims).as_deref(),
             Some("https://cdn-avatars.huggingface.co/v1/production/uploads/a.jpeg")
@@ -823,8 +851,14 @@ mod tests {
             Some("https://cdn-avatars.huggingface.co/v1/production/uploads/a.jpeg")
         );
         // External and HTTP claims validate away to absence, not an error.
-        assert_eq!(avatar_from_userinfo(&userinfo("https://evil.example.com/a.png")), None);
-        assert_eq!(avatar_from_userinfo(&userinfo("http://huggingface.co/a.png")), None);
+        assert_eq!(
+            avatar_from_userinfo(&userinfo("https://evil.example.com/a.png")),
+            None
+        );
+        assert_eq!(
+            avatar_from_userinfo(&userinfo("http://huggingface.co/a.png")),
+            None
+        );
     }
 
     #[test]
@@ -898,7 +932,9 @@ mod tests {
         use openidconnect::core::{
             CoreJwsSigningAlgorithm, CoreResponseType, CoreSubjectIdentifierType,
         };
-        use openidconnect::{AuthUrl, IssuerUrl, JsonWebKeySetUrl, ProviderMetadata, ResponseTypes};
+        use openidconnect::{
+            AuthUrl, IssuerUrl, JsonWebKeySetUrl, ProviderMetadata, ResponseTypes,
+        };
         // The alias annotation fixes every generic parameter; only the RS256,
         // code-response and public-subject markers are named explicitly.
         let metadata: crate::discovery::HfProviderMetadata = ProviderMetadata::new(
@@ -962,8 +998,7 @@ mod tests {
         let metadata = device_metadata(&base, &format!("{base}/device"));
         let client = build_device_client(&settings, &metadata, "test-client").unwrap();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let outcome =
-            device_authorize(&settings, &client, &http, &device_request()).await;
+        let outcome = device_authorize(&settings, &client, &http, &device_request()).await;
         assert_eq!(outcome.unwrap_err(), AuthError::ProviderMetadata);
 
         // A trusted verification_uri does not launder an untrusted
@@ -980,8 +1015,7 @@ mod tests {
         let metadata = device_metadata(&base, &format!("{base}/device"));
         let client = build_device_client(&settings, &metadata, "test-client").unwrap();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let outcome =
-            device_authorize(&settings, &client, &http, &device_request()).await;
+        let outcome = device_authorize(&settings, &client, &http, &device_request()).await;
         assert_eq!(outcome.unwrap_err(), AuthError::ProviderMetadata);
 
         // And a usercode-bearing userinfo-style bypass in the URI is rejected.
@@ -996,8 +1030,7 @@ mod tests {
         let metadata = device_metadata(&base, &format!("{base}/device"));
         let client = build_device_client(&settings, &metadata, "test-client").unwrap();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let outcome =
-            device_authorize(&settings, &client, &http, &device_request()).await;
+        let outcome = device_authorize(&settings, &client, &http, &device_request()).await;
         assert_eq!(outcome.unwrap_err(), AuthError::ProviderMetadata);
     }
 
@@ -1037,7 +1070,9 @@ mod tests {
         // `expected_host` until it completes, so the request copies the host.
         let request_host = expected_host.clone();
         let browser = tokio::spawn(async move {
-            let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
             let request = format!(
                 "GET /oauth/callback?code=test-code&state=state-1 HTTP/1.1\r\nHost: {request_host}\r\nConnection: close\r\n\r\n"
             );
@@ -1054,7 +1089,10 @@ mod tests {
         assert_eq!(outcome, PkceCallback::Code("test-code".to_owned()));
 
         let text = browser.await.unwrap();
-        assert!(text.starts_with("HTTP/1.1 302"), "unexpected response: {text}");
+        assert!(
+            text.starts_with("HTTP/1.1 302"),
+            "unexpected response: {text}"
+        );
     }
 
     #[tokio::test]
@@ -1069,7 +1107,9 @@ mod tests {
         let cancel = CancellationToken::new();
         let server = run_pkce_callback(listener, &expected_host, "state-1", deadline, &cancel);
 
-        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
         // Partial request head: no terminating CRLFCRLF, and no more bytes.
         client.write_all(b"GET /oauth/callback?co").await.unwrap();
 
@@ -1092,7 +1132,9 @@ mod tests {
         let cancel = CancellationToken::new();
         let server = run_pkce_callback(listener, &expected_host, "state-1", deadline, &cancel);
 
-        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
         client.write_all(b"GET /oauth/callback?co").await.unwrap();
 
         let canceller = {

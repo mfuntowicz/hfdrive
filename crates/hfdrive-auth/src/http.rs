@@ -46,8 +46,8 @@ pub(crate) async fn send_bounded(
     for (name, value) in &parts.headers {
         let name = reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes())
             .map_err(|_| HttpTransportError)?;
-        let value =
-            reqwest::header::HeaderValue::from_bytes(value.as_bytes()).map_err(|_| HttpTransportError)?;
+        let value = reqwest::header::HeaderValue::from_bytes(value.as_bytes())
+            .map_err(|_| HttpTransportError)?;
         builder = builder.header(name, value);
     }
     if !body.is_empty() {
@@ -84,7 +84,8 @@ macro_rules! oidc_adapter {
         move |request: $crate::http::OidcRequest| {
             let client = client.clone();
             async move {
-                $crate::http::send_bounded(&client, request, $crate::http::MAX_OIDC_RESPONSE_BYTES).await
+                $crate::http::send_bounded(&client, request, $crate::http::MAX_OIDC_RESPONSE_BYTES)
+                    .await
             }
         }
     }};

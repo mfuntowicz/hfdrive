@@ -260,7 +260,10 @@ mod tests {
     #[test]
     fn rejects_http_external_and_embedded_credentials() {
         // Plain HTTP is never accepted.
-        assert_eq!(validate_avatar_url(Some("http://huggingface.co/avatar.png")), None);
+        assert_eq!(
+            validate_avatar_url(Some("http://huggingface.co/avatar.png")),
+            None
+        );
         // External hosts are dropped, never fetched or authorized.
         assert_eq!(
             validate_avatar_url(Some("https://evil.example.com/avatar.png")),

@@ -284,7 +284,11 @@ mod tests {
             Err(CallbackError::PathMismatch)
         );
         assert_eq!(
-            validate_callback("GET /oauth/callback?x=1 HTTP/1.1", MAX_CALLBACK_REQUEST_BYTES, STATE),
+            validate_callback(
+                "GET /oauth/callback?x=1 HTTP/1.1",
+                MAX_CALLBACK_REQUEST_BYTES,
+                STATE
+            ),
             Err(CallbackError::TooLarge)
         );
     }
@@ -296,7 +300,11 @@ mod tests {
             Err(CallbackError::DuplicateParameter)
         );
         assert_eq!(
-            validate_callback(&line(&format!("error=access_denied&error=x&state={STATE}")), 10, STATE),
+            validate_callback(
+                &line(&format!("error=access_denied&error=x&state={STATE}")),
+                10,
+                STATE
+            ),
             Err(CallbackError::DuplicateParameter)
         );
     }
@@ -308,7 +316,10 @@ mod tests {
             Err(CallbackError::StateMismatch)
         );
         // Prefix/suffix variations must not compare equal.
-        assert!(!constant_time_eq(STATE.as_bytes(), &STATE.as_bytes()[..STATE.len() - 1]));
+        assert!(!constant_time_eq(
+            STATE.as_bytes(),
+            &STATE.as_bytes()[..STATE.len() - 1]
+        ));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(constant_time_eq(b"abc", b"abc"));
     }
@@ -316,12 +327,22 @@ mod tests {
     #[test]
     fn denial_and_provider_errors_are_distinct() {
         assert_eq!(
-            validate_callback(&line(&format!("error=access_denied&state={STATE}")), 10, STATE),
+            validate_callback(
+                &line(&format!("error=access_denied&state={STATE}")),
+                10,
+                STATE
+            ),
             Ok(CallbackCheck::Denied)
         );
         assert_eq!(
-            validate_callback(&line(&format!("error=server_error&state={STATE}")), 10, STATE),
-            Ok(CallbackCheck::Failed { code: "server_error".to_owned() })
+            validate_callback(
+                &line(&format!("error=server_error&state={STATE}")),
+                10,
+                STATE
+            ),
+            Ok(CallbackCheck::Failed {
+                code: "server_error".to_owned()
+            })
         );
     }
 
@@ -331,7 +352,10 @@ mod tests {
             validate_callback(&line(&format!("state={STATE}")), 10, STATE),
             Err(CallbackError::MissingCode)
         );
-        assert_eq!(validate_callback(&line("code=a"), 10, STATE), Err(CallbackError::MissingState));
+        assert_eq!(
+            validate_callback(&line("code=a"), 10, STATE),
+            Err(CallbackError::MissingState)
+        );
     }
 
     #[test]
@@ -345,7 +369,10 @@ mod tests {
 
     #[test]
     fn empty_and_malformed_queries_reject() {
-        assert_eq!(validate_callback("GET /oauth/callback HTTP/1.1", 10, STATE), Err(CallbackError::MissingState));
+        assert_eq!(
+            validate_callback("GET /oauth/callback HTTP/1.1", 10, STATE),
+            Err(CallbackError::MissingState)
+        );
         assert_eq!(
             validate_callback(&line(&format!("state={STATE}&=%zz")), 10, STATE),
             Err(CallbackError::MalformedQuery)

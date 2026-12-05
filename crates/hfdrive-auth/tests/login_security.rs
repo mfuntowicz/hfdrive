@@ -15,7 +15,11 @@ use uuid::Uuid;
 
 use support::*;
 
-async fn make_manager(fixture: &Fixture, lifetime: u64, launcher_ok: bool) -> (AuthManager, tempfile::TempDir) {
+async fn make_manager(
+    fixture: &Fixture,
+    lifetime: u64,
+    launcher_ok: bool,
+) -> (AuthManager, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let settings = OidcSettings::fixture(
         &fixture.issuer,
@@ -96,7 +100,10 @@ async fn await_user_code(manager: &AuthManager, session_id: Uuid) -> String {
 async fn drive_browser(fixture: &Fixture, redirect: &str, state: &str, nonce: &str) {
     fixture.controls.lock().unwrap().id_token_nonce = Some(nonce.to_owned());
     let response = callback_request(redirect, &format!("code=test-code&state={state}"), None).await;
-    assert!(response.contains("302"), "valid callback rejected: {response}");
+    assert!(
+        response.contains("302"),
+        "valid callback rejected: {response}"
+    );
 }
 
 #[tokio::test]
@@ -105,7 +112,10 @@ async fn pkce_login_completes_and_persists_verified_namespace() {
     let (manager, _dir) = make_manager(&fixture, 300, true).await;
 
     let session = manager
-        .start_login(request(LoginFlow::Pkce, LoginPurpose::Signin, None), CancellationToken::new())
+        .start_login(
+            request(LoginFlow::Pkce, LoginPurpose::Signin, None),
+            CancellationToken::new(),
+        )
         .expect("start_login");
     assert_eq!(session.state, LoginState::Pending);
     // Pending is visible before any subscription races.
@@ -139,27 +149,53 @@ async fn invalid_state_and_adversarial_requests_never_consume_the_attempt() {
     let fixture = Fixture::start(Controls::user("alice")).await;
     let (manager, _dir) = make_manager(&fixture, 300, true).await;
     let session = manager
-        .start_login(request(LoginFlow::Pkce, LoginPurpose::Signin, None), CancellationToken::new())
+        .start_login(
+            request(LoginFlow::Pkce, LoginPurpose::Signin, None),
+            CancellationToken::new(),
+        )
         .expect("start_login");
     let (redirect, state, nonce) = await_authorization(&manager, session.session_id).await;
 
     // Attacker traffic first: none of it may consume the real attempt.
     let wrong_state = callback_request(&redirect, "code=evil&state=WRONG", None).await;
     assert!(wrong_state.contains("400"));
-    let duplicate = callback_request(&redirect, &format!("code=a&code=b&state={state}"), None).await;
+    let duplicate =
+        callback_request(&redirect, &format!("code=a&code=b&state={state}"), None).await;
     assert!(duplicate.contains("400"));
-    let post = raw_request(&redirect, &format!("POST /oauth/callback?code=x&state={state} HTTP/1.1\r\nHost: x\r\n\r\n")).await;
+    let post = raw_request(
+        &redirect,
+        &format!("POST /oauth/callback?code=x&state={state} HTTP/1.1\r\nHost: x\r\n\r\n"),
+    )
+    .await;
     assert!(post.contains("400"));
-    let wrong_path = raw_request(&redirect, &format!("GET /steal?code=x&state={state} HTTP/1.1\r\nHost: x\r\n\r\n")).await;
+    let wrong_path = raw_request(
+        &redirect,
+        &format!("GET /steal?code=x&state={state} HTTP/1.1\r\nHost: x\r\n\r\n"),
+    )
+    .await;
     assert!(wrong_path.contains("400"));
-    let wrong_host = callback_request(&redirect, &format!("code=x&state={state}"), Some("evil.example")).await;
+    let wrong_host = callback_request(
+        &redirect,
+        &format!("code=x&state={state}"),
+        Some("evil.example"),
+    )
+    .await;
     assert!(wrong_host.contains("400"));
 
     // The real callback still completes exactly once.
     drive_browser(&fixture, &redirect, &state, &nonce).await;
-    let profile = manager.wait_for_login(session.session_id).await.expect("login");
+    let profile = manager
+        .wait_for_login(session.session_id)
+        .await
+        .expect("login");
     assert_eq!(profile.namespace.as_str(), "alice");
-    assert_eq!(fixture.counters.code_exchanges.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        fixture
+            .counters
+            .code_exchanges
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
 }
 
 #[tokio::test]
@@ -167,7 +203,10 @@ async fn oversized_callback_head_is_rejected_without_consuming() {
     let fixture = Fixture::start(Controls::user("alice")).await;
     let (manager, _dir) = make_manager(&fixture, 300, true).await;
     let session = manager
-        .start_login(request(LoginFlow::Pkce, LoginPurpose::Signin, None), CancellationToken::new())
+        .start_login(
+            request(LoginFlow::Pkce, LoginPurpose::Signin, None),
+            CancellationToken::new(),
+        )
         .expect("start_login");
     let (redirect, state, nonce) = await_authorization(&manager, session.session_id).await;
 
@@ -179,7 +218,10 @@ async fn oversized_callback_head_is_rejected_without_consuming() {
     assert!(response.is_empty() || response.contains("431") || response.contains("400"));
 
     drive_browser(&fixture, &redirect, &state, &nonce).await;
-    manager.wait_for_login(session.session_id).await.expect("login");
+    manager
+        .wait_for_login(session.session_id)
+        .await
+        .expect("login");
 }
 
 #[tokio::test]
@@ -187,16 +229,31 @@ async fn duplicate_successful_callback_cannot_exchange_the_code_twice() {
     let fixture = Fixture::start(Controls::user("alice")).await;
     let (manager, _dir) = make_manager(&fixture, 300, true).await;
     let session = manager
-        .start_login(request(LoginFlow::Pkce, LoginPurpose::Signin, None), CancellationToken::new())
+        .start_login(
+            request(LoginFlow::Pkce, LoginPurpose::Signin, None),
+            CancellationToken::new(),
+        )
         .expect("start_login");
     let (redirect, state, nonce) = await_authorization(&manager, session.session_id).await;
     drive_browser(&fixture, &redirect, &state, &nonce).await;
-    manager.wait_for_login(session.session_id).await.expect("login");
+    manager
+        .wait_for_login(session.session_id)
+        .await
+        .expect("login");
 
     // The listener is closed: a repeated success callback cannot arrive.
     let second = callback_request(&redirect, &format!("code=test-code&state={state}"), None).await;
-    assert!(second.is_empty(), "listener still accepted a duplicate: {second}");
-    assert_eq!(fixture.counters.code_exchanges.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        second.is_empty(),
+        "listener still accepted a duplicate: {second}"
+    );
+    assert_eq!(
+        fixture
+            .counters
+            .code_exchanges
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
 }
 
 #[tokio::test]
@@ -205,10 +262,18 @@ async fn denial_expires_cancel_and_browser_failure_are_distinct_terminal_states(
     let fixture = Fixture::start(Controls::user("alice")).await;
     let (manager, _dir) = make_manager(&fixture, 300, true).await;
     let session = manager
-        .start_login(request(LoginFlow::Pkce, LoginPurpose::Signin, None), CancellationToken::new())
+        .start_login(
+            request(LoginFlow::Pkce, LoginPurpose::Signin, None),
+            CancellationToken::new(),
+        )
         .expect("start_login");
     let (redirect, state, _nonce) = await_authorization(&manager, session.session_id).await;
-    let response = callback_request(&redirect, &format!("error=access_denied&state={state}"), None).await;
+    let response = callback_request(
+        &redirect,
+        &format!("error=access_denied&state={state}"),
+        None,
+    )
+    .await;
     assert!(response.contains("400"));
     assert_eq!(
         manager.wait_for_login(session.session_id).await,
@@ -219,7 +284,10 @@ async fn denial_expires_cancel_and_browser_failure_are_distinct_terminal_states(
     let fixture = Fixture::start(Controls::user("alice")).await;
     let (manager, _dir) = make_manager(&fixture, 1, true).await;
     let session = manager
-        .start_login(request(LoginFlow::Pkce, LoginPurpose::Signin, None), CancellationToken::new())
+        .start_login(
+            request(LoginFlow::Pkce, LoginPurpose::Signin, None),
+            CancellationToken::new(),
+        )
         .expect("start_login");
     assert_eq!(
         manager.wait_for_login(session.session_id).await,
@@ -231,7 +299,10 @@ async fn denial_expires_cancel_and_browser_failure_are_distinct_terminal_states(
     let (manager, _dir) = make_manager(&fixture, 300, true).await;
     let cancel = CancellationToken::new();
     let session = manager
-        .start_login(request(LoginFlow::Pkce, LoginPurpose::Signin, None), cancel.clone())
+        .start_login(
+            request(LoginFlow::Pkce, LoginPurpose::Signin, None),
+            cancel.clone(),
+        )
         .expect("start_login");
     let _ = await_authorization(&manager, session.session_id).await;
     assert!(manager.cancel_login(session.session_id));
@@ -244,7 +315,10 @@ async fn denial_expires_cancel_and_browser_failure_are_distinct_terminal_states(
     let fixture = Fixture::start(Controls::user("alice")).await;
     let (manager, _dir) = make_manager(&fixture, 300, false).await;
     let session = manager
-        .start_login(request(LoginFlow::Pkce, LoginPurpose::Signin, None), CancellationToken::new())
+        .start_login(
+            request(LoginFlow::Pkce, LoginPurpose::Signin, None),
+            CancellationToken::new(),
+        )
         .expect("start_login");
     assert_eq!(
         manager.wait_for_login(session.session_id).await,
@@ -257,10 +331,16 @@ async fn one_outstanding_login_only() {
     let fixture = Fixture::start(Controls::user("alice")).await;
     let (manager, _dir) = make_manager(&fixture, 300, true).await;
     let _first = manager
-        .start_login(request(LoginFlow::Pkce, LoginPurpose::Signin, None), CancellationToken::new())
+        .start_login(
+            request(LoginFlow::Pkce, LoginPurpose::Signin, None),
+            CancellationToken::new(),
+        )
         .expect("start_login");
     assert_eq!(
-        manager.start_login(request(LoginFlow::Pkce, LoginPurpose::Signin, None), CancellationToken::new()),
+        manager.start_login(
+            request(LoginFlow::Pkce, LoginPurpose::Signin, None),
+            CancellationToken::new()
+        ),
         Err(AuthError::LoginAlreadyInProgress)
     );
 }
@@ -273,7 +353,10 @@ async fn absent_or_invalid_preferred_username_rejects_the_identity() {
     let fixture = Fixture::start(controls).await;
     let (manager, _dir) = make_manager(&fixture, 300, true).await;
     let session = manager
-        .start_login(request(LoginFlow::Pkce, LoginPurpose::Signin, None), CancellationToken::new())
+        .start_login(
+            request(LoginFlow::Pkce, LoginPurpose::Signin, None),
+            CancellationToken::new(),
+        )
         .expect("start_login");
     let (redirect, state, nonce) = await_authorization(&manager, session.session_id).await;
     drive_browser(&fixture, &redirect, &state, &nonce).await;
@@ -287,7 +370,10 @@ async fn absent_or_invalid_preferred_username_rejects_the_identity() {
     let fixture = Fixture::start(Controls::user("not a namespace!")).await;
     let (manager, _dir) = make_manager(&fixture, 300, true).await;
     let session = manager
-        .start_login(request(LoginFlow::Pkce, LoginPurpose::Signin, None), CancellationToken::new())
+        .start_login(
+            request(LoginFlow::Pkce, LoginPurpose::Signin, None),
+            CancellationToken::new(),
+        )
         .expect("start_login");
     let (redirect, state, nonce) = await_authorization(&manager, session.session_id).await;
     drive_browser(&fixture, &redirect, &state, &nonce).await;
@@ -314,13 +400,19 @@ async fn id_token_validation_rejects_tampering_and_mismatch() {
         let fixture = Fixture::start(controls).await;
         let (manager, _dir) = make_manager(&fixture, 300, true).await;
         let session = manager
-            .start_login(request(LoginFlow::Pkce, LoginPurpose::Signin, None), CancellationToken::new())
+            .start_login(
+                request(LoginFlow::Pkce, LoginPurpose::Signin, None),
+                CancellationToken::new(),
+            )
             .expect("start_login");
         let (redirect, state, nonce) = await_authorization(&manager, session.session_id).await;
         drive_browser(&fixture, &redirect, &state, &nonce).await;
         let outcome = manager.wait_for_login(session.session_id).await;
         assert!(outcome.is_err(), "accepted id_token_mode {mode:?}");
-        assert!(manager.active_profile().is_none(), "published profile for {mode:?}");
+        assert!(
+            manager.active_profile().is_none(),
+            "published profile for {mode:?}"
+        );
     }
 }
 
@@ -358,7 +450,10 @@ async fn scope_purpose_is_enforced_and_none_stays_unknown() {
         .expect("start_login");
     let (redirect, state, nonce) = await_authorization(&manager, session.session_id).await;
     drive_browser(&fixture, &redirect, &state, &nonce).await;
-    let profile = manager.wait_for_login(session.session_id).await.expect("login");
+    let profile = manager
+        .wait_for_login(session.session_id)
+        .await
+        .expect("login");
     assert!(profile.granted_scopes.is_none());
     assert!(profile.purpose_covered);
 }
@@ -394,9 +489,16 @@ async fn org_reconsent_requires_a_verified_org_subject() {
         .expect("start_login");
     let (redirect, state, nonce) = await_authorization(&manager, session.session_id).await;
     drive_browser(&fixture, &redirect, &state, &nonce).await;
-    let profile = manager.wait_for_login(session.session_id).await.expect("login");
+    let profile = manager
+        .wait_for_login(session.session_id)
+        .await
+        .expect("login");
     assert!(profile.org_consent_requested);
-    let org = profile.orgs.iter().find(|o| o.subject == "org-123").expect("org");
+    let org = profile
+        .orgs
+        .iter()
+        .find(|o| o.subject == "org-123")
+        .expect("org");
     assert!(org.consented_this_session);
     assert_eq!(org.name.as_deref(), Some("Team"));
     assert_eq!(org.role.as_deref(), Some("admin"));
@@ -410,7 +512,10 @@ async fn device_flow_is_explicit_and_respects_denial_and_pending() {
     let fixture = Fixture::start(controls).await;
     let (manager, _dir) = make_manager(&fixture, 300, true).await;
     let session = manager
-        .start_login(request(LoginFlow::Device, LoginPurpose::Signin, None), CancellationToken::new())
+        .start_login(
+            request(LoginFlow::Device, LoginPurpose::Signin, None),
+            CancellationToken::new(),
+        )
         .expect("start_login");
     let user_code = await_user_code(&manager, session.session_id).await;
     assert_eq!(user_code, "ABCD-EFGH");
@@ -419,7 +524,13 @@ async fn device_flow_is_explicit_and_respects_denial_and_pending() {
         .await
         .expect("device login completes");
     assert!(profile.reconsent_required_for_storage);
-    assert!(fixture.counters.device_requests.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    assert!(
+        fixture
+            .counters
+            .device_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 1
+    );
 
     // Denied at the provider.
     let mut controls = Controls::user("alice");
@@ -427,7 +538,10 @@ async fn device_flow_is_explicit_and_respects_denial_and_pending() {
     let fixture = Fixture::start(controls).await;
     let (manager, _dir) = make_manager(&fixture, 300, true).await;
     let session = manager
-        .start_login(request(LoginFlow::Device, LoginPurpose::Signin, None), CancellationToken::new())
+        .start_login(
+            request(LoginFlow::Device, LoginPurpose::Signin, None),
+            CancellationToken::new(),
+        )
         .expect("start_login");
     assert_eq!(
         manager.wait_for_login(session.session_id).await,

@@ -85,9 +85,15 @@ impl fmt::Debug for LoginSession {
             .field("purpose", &self.purpose)
             .field("state", &self.state)
             .field("expires_at_unix", &self.expires_at_unix)
-            .field("authorization_url", &self.authorization_url.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "authorization_url",
+                &self.authorization_url.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("user_code", &self.user_code.as_ref().map(|_| "[REDACTED]"))
-            .field("verification_uri", &self.verification_uri.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "verification_uri",
+                &self.verification_uri.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("error", &self.error)
             .finish()
     }

@@ -4,8 +4,8 @@
 
 mod support;
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use hfdrive_auth::{
     AuthConfig, AuthError, AuthManager, LoginFlow, LoginPurpose, LoginRequest, OidcSettings,
@@ -16,9 +16,16 @@ use uuid::Uuid;
 
 use support::*;
 
-async fn signed_in_manager(fixture: &Fixture) -> (AuthManager, tempfile::TempDir, hfdrive_core::ids::AccountKey) {
+async fn signed_in_manager(
+    fixture: &Fixture,
+) -> (
+    AuthManager,
+    tempfile::TempDir,
+    hfdrive_core::ids::AccountKey,
+) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let settings = OidcSettings::fixture(&fixture.issuer, &fixture.discovery_url(), "127.0.0.1", 300);
+    let settings =
+        OidcSettings::fixture(&fixture.issuer, &fixture.discovery_url(), "127.0.0.1", 300);
     let config = AuthConfig::with_client_id(Some(fixture.client_id.clone()));
     let manager = AuthManager::with_settings_and_launcher(
         config,
@@ -40,9 +47,13 @@ async fn signed_in_manager(fixture: &Fixture) -> (AuthManager, tempfile::TempDir
         .expect("start_login");
     let (redirect, state, nonce) = await_authorization(&manager, session.session_id).await;
     fixture.controls.lock().unwrap().id_token_nonce = Some(nonce.clone());
-    let response = callback_request(&redirect, &format!("code=test-code&state={state}"), None).await;
+    let response =
+        callback_request(&redirect, &format!("code=test-code&state={state}"), None).await;
     assert!(response.contains("302"));
-    let profile = manager.wait_for_login(session.session_id).await.expect("login");
+    let profile = manager
+        .wait_for_login(session.session_id)
+        .await
+        .expect("login");
     (manager, dir, profile.account_key)
 }
 
@@ -86,7 +97,9 @@ async fn refresh_is_singleflight_and_rotations_persist_before_exposure() {
         let barrier = barrier.clone();
         handles.push(tokio::spawn(async move {
             barrier.wait().await;
-            manager.refresh_after_unauthorized(account, first_generation).await
+            manager
+                .refresh_after_unauthorized(account, first_generation)
+                .await
         }));
     }
     let mut refreshed = Vec::new();
@@ -111,7 +124,13 @@ async fn refresh_is_singleflight_and_rotations_persist_before_exposure() {
     .load()
     .expect("record");
     assert_eq!(record.generation, refreshed[0].generation());
-    assert!(record.refresh_token.as_deref().expect("refresh token").starts_with("refresh-"));
+    assert!(
+        record
+            .refresh_token
+            .as_deref()
+            .expect("refresh token")
+            .starts_with("refresh-")
+    );
 }
 
 #[tokio::test]
@@ -158,7 +177,9 @@ async fn invalid_grant_fails_closed_without_a_retry_loop() {
 
     fixture.controls.lock().unwrap().token_fail = true;
     assert!(matches!(
-        manager.refresh_after_unauthorized(account, first.generation()).await,
+        manager
+            .refresh_after_unauthorized(account, first.generation())
+            .await,
         Err(hfdrive_auth::AuthorizationError::NeedsSignIn)
     ));
     // No retry loop: exactly one refresh attempt.
@@ -187,7 +208,10 @@ async fn credential_generation_rotates_but_the_epoch_survives_refresh() {
 
     // Credential generation moved; the authorization epoch did not.
     assert!(rotated.generation() > first.generation());
-    assert_eq!(manager.authorization_epoch(account).expect("epoch"), epoch_before);
+    assert_eq!(
+        manager.authorization_epoch(account).expect("epoch"),
+        epoch_before
+    );
     lease_before.check().expect("lease survives token rotation");
 }
 
@@ -219,10 +243,16 @@ async fn sign_out_revokes_leases_and_blocks_late_login_activation() {
         Err(AuthError::Cancelled)
     );
     let late = callback_request(&redirect, &format!("code=test-code&state={state}"), None).await;
-    assert!(late.is_empty(), "callback still reachable after sign-out: {late}");
+    assert!(
+        late.is_empty(),
+        "callback still reachable after sign-out: {late}"
+    );
     fixture.controls.lock().unwrap().id_token_nonce = Some(nonce);
     assert!(manager.active_profile().is_none());
-    assert_eq!(lease.check(), Err(hfdrive_auth::AuthorizationError::NeedsSignIn));
+    assert_eq!(
+        lease.check(),
+        Err(hfdrive_auth::AuthorizationError::NeedsSignIn)
+    );
     assert!(matches!(
         manager.access_token(account).await,
         Err(hfdrive_auth::AuthorizationError::NeedsSignIn)
@@ -238,19 +268,32 @@ async fn refresh_response_after_logout_cannot_recreate_credentials() {
     fixture.controls.lock().unwrap().refresh_gate = Some(gate.clone());
     let refreshing = manager.clone();
     let refresh = tokio::spawn(async move {
-        refreshing.refresh_after_unauthorized(account, token.generation()).await
+        refreshing
+            .refresh_after_unauthorized(account, token.generation())
+            .await
     });
     tokio::time::timeout(std::time::Duration::from_secs(10), gate.reached.notified())
-        .await.expect("fixture refresh barrier");
+        .await
+        .expect("fixture refresh barrier");
     manager.sign_out().await.unwrap();
     let record = hfdrive_auth::store::account_credentials_dir(directory.path(), account)
         .join(manager.credential_record_file_name());
     assert!(!record.exists());
     gate.release.notify_one();
-    assert!(refresh.await.unwrap().is_err(), "a revoked refresh must not expose a token");
-    assert!(!record.exists(), "a late refresh must not recreate the deleted credential record");
+    assert!(
+        refresh.await.unwrap().is_err(),
+        "a revoked refresh must not expose a token"
+    );
+    assert!(
+        !record.exists(),
+        "a late refresh must not recreate the deleted credential record"
+    );
     assert!(manager.active_profile().is_none());
-    assert_eq!(manager.snapshot().last_error, None, "successful logout is SignedOut, not NeedsSignIn");
+    assert_eq!(
+        manager.snapshot().last_error,
+        None,
+        "successful logout is SignedOut, not NeedsSignIn"
+    );
 }
 
 #[tokio::test]
@@ -260,15 +303,27 @@ async fn logout_without_an_account_cancels_the_first_pending_login() {
     let manager = AuthManager::with_settings_and_launcher(
         AuthConfig::with_client_id(Some(fixture.client_id.clone())),
         OidcSettings::fixture(&fixture.issuer, &fixture.discovery_url(), "127.0.0.1", 300),
-        directory.path().to_owned(), None, Arc::new(|_: &str| Ok(())),
+        directory.path().to_owned(),
+        None,
+        Arc::new(|_: &str| Ok(())),
     );
-    let login = manager.start_login(LoginRequest {
-        operation_id: Uuid::new_v4(), flow: LoginFlow::Pkce,
-        purpose: LoginPurpose::Signin, organization_id: None,
-    }, CancellationToken::new()).unwrap();
+    let login = manager
+        .start_login(
+            LoginRequest {
+                operation_id: Uuid::new_v4(),
+                flow: LoginFlow::Pkce,
+                purpose: LoginPurpose::Signin,
+                organization_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .unwrap();
     let _ = await_authorization(&manager, login.session_id).await;
     manager.sign_out().await.unwrap();
-    assert_eq!(manager.wait_for_login(login.session_id).await, Err(AuthError::Cancelled));
+    assert_eq!(
+        manager.wait_for_login(login.session_id).await,
+        Err(AuthError::Cancelled)
+    );
     assert!(manager.active_profile().is_none());
     assert_eq!(manager.snapshot().last_error, None);
 }
@@ -280,18 +335,35 @@ async fn login_after_logout_never_reuses_a_cached_credential_generation() {
     let old_token = manager.access_token(account).await.unwrap();
     let old_epoch = manager.authorization_epoch(account).unwrap();
     manager.sign_out().await.unwrap();
-    let login = manager.start_login(LoginRequest {
-        operation_id: Uuid::new_v4(), flow: LoginFlow::Pkce,
-        purpose: LoginPurpose::Signin, organization_id: None,
-    }, CancellationToken::new()).unwrap();
+    let login = manager
+        .start_login(
+            LoginRequest {
+                operation_id: Uuid::new_v4(),
+                flow: LoginFlow::Pkce,
+                purpose: LoginPurpose::Signin,
+                organization_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .unwrap();
     let (redirect, state, nonce) = await_authorization(&manager, login.session_id).await;
     fixture.controls.lock().unwrap().id_token_nonce = Some(nonce);
     let _ = callback_request(&redirect, &format!("code=test-code&state={state}"), None).await;
-    assert_eq!(manager.wait_for_login(login.session_id).await.unwrap().account_key, account);
+    assert_eq!(
+        manager
+            .wait_for_login(login.session_id)
+            .await
+            .unwrap()
+            .account_key,
+        account
+    );
     let new_token = manager.access_token(account).await.unwrap();
     assert!(new_token.generation() > old_token.generation());
     assert!(manager.authorization_epoch(account).unwrap() > old_epoch);
-    assert!(new_token.as_str() != old_token.as_str(), "fresh authorization must replace the bearer");
+    assert!(
+        new_token.as_str() != old_token.as_str(),
+        "fresh authorization must replace the bearer"
+    );
 }
 
 #[tokio::test]
@@ -306,19 +378,37 @@ async fn changed_refresh_grants_revoke_old_leases_and_restore_the_new_epoch() {
         controls.username = Some("alice-renamed".into());
         controls.granted_scope = Some(Some("openid profile read-memberships read-repos".into()));
     }
-    let _ = manager.refresh_after_unauthorized(account, old_token.generation()).await.unwrap();
+    let _ = manager
+        .refresh_after_unauthorized(account, old_token.generation())
+        .await
+        .unwrap();
     let profile = manager.active_profile().unwrap();
     assert_eq!(profile.namespace.as_str(), "alice-renamed");
-    assert!(!profile.granted_scopes.as_ref().unwrap().iter().any(|scope| scope == "write-repos"));
-    assert_eq!(old_lease.check(), Err(hfdrive_auth::AuthorizationError::NeedsSignIn));
+    assert!(
+        !profile
+            .granted_scopes
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|scope| scope == "write-repos")
+    );
+    assert_eq!(
+        old_lease.check(),
+        Err(hfdrive_auth::AuthorizationError::NeedsSignIn)
+    );
     let epoch = manager.authorization_epoch(account).unwrap();
     let restored = AuthManager::with_settings_and_launcher(
         AuthConfig::with_client_id(Some(fixture.client_id.clone())),
         OidcSettings::fixture(&fixture.issuer, &fixture.discovery_url(), "127.0.0.1", 300),
-        directory.path().to_owned(), Some(account), Arc::new(|_: &str| Ok(())),
+        directory.path().to_owned(),
+        Some(account),
+        Arc::new(|_: &str| Ok(())),
     );
     assert_eq!(restored.authorization_epoch(account).unwrap(), epoch);
-    assert_eq!(restored.active_profile().unwrap().namespace.as_str(), "alice-renamed");
+    assert_eq!(
+        restored.active_profile().unwrap().namespace.as_str(),
+        "alice-renamed"
+    );
 }
 
 #[tokio::test]
@@ -332,13 +422,29 @@ async fn refresh_without_id_token_still_rejects_a_changed_userinfo_subject() {
         controls.id_token_mode = IdTokenMode::Omitted;
         controls.userinfo_subject = Some("different-subject".into());
     }
-    assert!(manager.refresh_after_unauthorized(account, old_token.generation()).await.is_err());
-    assert_eq!(lease.check(), Err(hfdrive_auth::AuthorizationError::NeedsSignIn));
+    assert!(
+        manager
+            .refresh_after_unauthorized(account, old_token.generation())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        lease.check(),
+        Err(hfdrive_auth::AuthorizationError::NeedsSignIn)
+    );
     assert_eq!(manager.snapshot().last_error, Some(AuthError::NeedsSignIn));
     let saved = hfdrive_auth::AccountCredentialStore::open(
-        hfdrive_auth::store::account_credentials_dir(directory.path(), account), account,
-    ).unwrap().load().unwrap();
-    assert_eq!(saved.generation, old_token.generation(), "rejected identity must not replace credentials");
+        hfdrive_auth::store::account_credentials_dir(directory.path(), account),
+        account,
+    )
+    .unwrap()
+    .load()
+    .unwrap();
+    assert_eq!(
+        saved.generation,
+        old_token.generation(),
+        "rejected identity must not replace credentials"
+    );
     assert_eq!(saved.subject, "subject-1");
 }
 
@@ -349,7 +455,9 @@ async fn rejected_invalid_grant_envelope_is_never_reactivated_after_restart() {
     let first = manager.access_token(account).await.expect("cached");
     fixture.controls.lock().unwrap().token_fail = true;
     assert!(matches!(
-        manager.refresh_after_unauthorized(account, first.generation()).await,
+        manager
+            .refresh_after_unauthorized(account, first.generation())
+            .await,
         Err(hfdrive_auth::AuthorizationError::NeedsSignIn)
     ));
     assert_eq!(
@@ -362,12 +470,26 @@ async fn rejected_invalid_grant_envelope_is_never_reactivated_after_restart() {
     // keeps its verified identity, generation and epoch bookkeeping but holds
     // no replayable secret for a later startup to reactivate.
     let saved = hfdrive_auth::AccountCredentialStore::open(
-        hfdrive_auth::store::account_credentials_dir(directory.path(), account), account,
-    ).unwrap().load().unwrap();
-    assert!(saved.access_token.is_empty(), "a rejected bearer must not survive for restart");
-    assert!(saved.refresh_token.is_none(), "a rejected refresh token must not survive for restart");
+        hfdrive_auth::store::account_credentials_dir(directory.path(), account),
+        account,
+    )
+    .unwrap()
+    .load()
+    .unwrap();
+    assert!(
+        saved.access_token.is_empty(),
+        "a rejected bearer must not survive for restart"
+    );
+    assert!(
+        saved.refresh_token.is_none(),
+        "a rejected refresh token must not survive for restart"
+    );
     assert_eq!(saved.expires_at, 0);
-    assert_eq!(saved.generation, first.generation(), "generation stays monotonic for the replacement login");
+    assert_eq!(
+        saved.generation,
+        first.generation(),
+        "generation stays monotonic for the replacement login"
+    );
     assert_eq!(saved.subject, "subject-1");
     assert!(saved.authorization_epoch > 0);
 
@@ -381,7 +503,9 @@ async fn rejected_invalid_grant_envelope_is_never_reactivated_after_restart() {
         Arc::new(|_: &str| Ok(())),
     );
     assert_eq!(restored.snapshot().last_error, Some(AuthError::NeedsSignIn));
-    let profile = restored.active_profile().expect("the verified identity is retained for display");
+    let profile = restored
+        .active_profile()
+        .expect("the verified identity is retained for display");
     assert_eq!(profile.subject, "subject-1");
     assert!(matches!(
         restored.access_token(account).await,
@@ -397,7 +521,12 @@ async fn rejected_invalid_grant_envelope_is_never_reactivated_after_restart() {
         "epoch bookkeeping survives the rejection but issues no lease"
     );
     // The rejected grant is never replayed against the token endpoint.
-    assert!(restored.refresh_after_unauthorized(account, first.generation()).await.is_err());
+    assert!(
+        restored
+            .refresh_after_unauthorized(account, first.generation())
+            .await
+            .is_err()
+    );
     assert_eq!(
         fixture.counters.refresh_requests.load(Ordering::SeqCst),
         1,
@@ -415,20 +544,38 @@ async fn rejected_identity_envelope_is_never_reactivated_after_restart() {
         controls.id_token_mode = IdTokenMode::Omitted;
         controls.userinfo_subject = Some("different-subject".into());
     }
-    assert!(manager.refresh_after_unauthorized(account, first.generation()).await.is_err());
+    assert!(
+        manager
+            .refresh_after_unauthorized(account, first.generation())
+            .await
+            .is_err()
+    );
     assert_eq!(manager.snapshot().last_error, Some(AuthError::NeedsSignIn));
 
     // The rejected credentials are durably neutralized: the identity is
     // retained for display but no bearer/refresh material survives for a
     // later startup to reactivate.
     let saved = hfdrive_auth::AccountCredentialStore::open(
-        hfdrive_auth::store::account_credentials_dir(directory.path(), account), account,
-    ).unwrap().load().unwrap();
-    assert!(saved.access_token.is_empty(), "a rejected bearer must not survive for restart");
-    assert!(saved.refresh_token.is_none(), "a rejected refresh token must not survive for restart");
+        hfdrive_auth::store::account_credentials_dir(directory.path(), account),
+        account,
+    )
+    .unwrap()
+    .load()
+    .unwrap();
+    assert!(
+        saved.access_token.is_empty(),
+        "a rejected bearer must not survive for restart"
+    );
+    assert!(
+        saved.refresh_token.is_none(),
+        "a rejected refresh token must not survive for restart"
+    );
     assert_eq!(saved.expires_at, 0);
     assert_eq!(saved.generation, first.generation());
-    assert_eq!(saved.subject, "subject-1", "rejected identity must not replace credentials");
+    assert_eq!(
+        saved.subject, "subject-1",
+        "rejected identity must not replace credentials"
+    );
 
     // Restart over the rejected record: it must not become a usable session.
     let restored = AuthManager::with_settings_and_launcher(
@@ -456,20 +603,28 @@ async fn rejected_refresh_survives_failed_replacement(identity_rejection: bool) 
     let first = manager.access_token(account).await.expect("active bearer");
     let lease = manager.authorization_lease(account).expect("active lease");
     let paths = hfdrive_state::StatePaths::new(directory.path().to_path_buf());
-    let state = hfdrive_state::StateStore::open(paths.clone()).await.expect("state");
-    state.record_account(hfdrive_state::AccountRecord {
-        account_key: account,
-        issuer: fixture.issuer.clone(),
-        subject: "subject-1".to_owned(),
-        namespace: "alice".to_owned(),
-        credential_ref: hfdrive_state::CredentialRef(manager.credential_record_file_name()),
-        auth_epoch: manager.authorization_epoch(account).expect("epoch"),
-        status: hfdrive_state::AccountStatus::Active,
-    }).await.expect("persist Active account");
-    state.select_account(account).await.expect("select active account");
+    let state = hfdrive_state::StateStore::open(paths.clone())
+        .await
+        .expect("state");
+    state
+        .record_account(hfdrive_state::AccountRecord {
+            account_key: account,
+            issuer: fixture.issuer.clone(),
+            subject: "subject-1".to_owned(),
+            namespace: "alice".to_owned(),
+            credential_ref: hfdrive_state::CredentialRef(manager.credential_record_file_name()),
+            auth_epoch: manager.authorization_epoch(account).expect("epoch"),
+            status: hfdrive_state::AccountStatus::Active,
+        })
+        .await
+        .expect("persist Active account");
+    state
+        .select_account(account)
+        .await
+        .expect("select active account");
     let credentials = hfdrive_auth::store::account_credentials_dir(directory.path(), account);
-    let store = hfdrive_auth::AccountCredentialStore::open(credentials, account)
-        .expect("credentials");
+    let store =
+        hfdrive_auth::AccountCredentialStore::open(credentials, account).expect("credentials");
     // Fail only envelope replacement, after it has loaded successfully. The
     // write-ahead fence uses its independent durable credential record.
     manager.fail_rejection_replacement_for_test(true);
@@ -483,27 +638,47 @@ async fn rejected_refresh_survives_failed_replacement(identity_rejection: bool) 
         }
     }
     assert!(matches!(
-        manager.refresh_after_unauthorized(account, first.generation()).await,
+        manager
+            .refresh_after_unauthorized(account, first.generation())
+            .await,
         Err(hfdrive_auth::AuthorizationError::NeedsSignIn)
     ));
     assert_eq!(manager.snapshot().rejected, Some(account));
-    assert_eq!(lease.check(), Err(hfdrive_auth::AuthorizationError::NeedsSignIn));
-    let preserved = store.load().expect("failed replacement preserves readable envelope");
+    assert_eq!(
+        lease.check(),
+        Err(hfdrive_auth::AuthorizationError::NeedsSignIn)
+    );
+    let preserved = store
+        .load()
+        .expect("failed replacement preserves readable envelope");
     assert!(!preserved.access_token.is_empty());
     assert!(preserved.refresh_token.is_some());
     assert_eq!(preserved.generation, first.generation());
 
     // A later, independent login denial must not remove the account-scoped
     // rejection, including when no account observer has persisted it.
-    let login = manager.start_login(LoginRequest {
-        operation_id: Uuid::new_v4(),
-        flow: LoginFlow::Pkce,
-        purpose: LoginPurpose::Signin,
-        organization_id: None,
-    }, CancellationToken::new()).expect("re-login");
+    let login = manager
+        .start_login(
+            LoginRequest {
+                operation_id: Uuid::new_v4(),
+                flow: LoginFlow::Pkce,
+                purpose: LoginPurpose::Signin,
+                organization_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .expect("re-login");
     let (redirect, csrf_state, _) = await_authorization(&manager, login.session_id).await;
-    callback_request(&redirect, &format!("error=access_denied&state={csrf_state}"), None).await;
-    assert_eq!(manager.wait_for_login(login.session_id).await, Err(AuthError::Denied));
+    callback_request(
+        &redirect,
+        &format!("error=access_denied&state={csrf_state}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        manager.wait_for_login(login.session_id).await,
+        Err(AuthError::Denied)
+    );
     assert_eq!(manager.snapshot().last_error, Some(AuthError::Denied));
     assert_eq!(manager.snapshot().rejected, Some(account));
     assert_eq!(
@@ -514,7 +689,9 @@ async fn rejected_refresh_survives_failed_replacement(identity_rejection: bool) 
     drop(manager);
     drop(state);
 
-    let state = hfdrive_state::StateStore::open(paths).await.expect("reopen state");
+    let state = hfdrive_state::StateStore::open(paths)
+        .await
+        .expect("reopen state");
     assert_eq!(state.selected_account().await.unwrap(), Some(account));
     assert_eq!(
         state.get_account(account).await.unwrap().unwrap().status,
@@ -524,10 +701,14 @@ async fn rejected_refresh_survives_failed_replacement(identity_rejection: bool) 
     let restored = AuthManager::with_settings_and_launcher(
         AuthConfig::with_client_id(Some(fixture.client_id.clone())),
         OidcSettings::fixture(&fixture.issuer, &fixture.discovery_url(), "127.0.0.1", 300),
-        directory.path().to_owned(), None, Arc::new(|_: &str| Ok(())),
+        directory.path().to_owned(),
+        None,
+        Arc::new(|_: &str| Ok(())),
     );
     restored.fail_rejection_replacement_for_test(true);
-    restored.restore_account(account).expect("restore from stale Active account status");
+    restored
+        .restore_account(account)
+        .expect("restore from stale Active account status");
     assert_eq!(restored.snapshot().last_error, Some(AuthError::NeedsSignIn));
     assert_eq!(restored.snapshot().rejected, Some(account));
     assert_eq!(restored.active_profile().unwrap().subject, "subject-1");
@@ -539,9 +720,17 @@ async fn rejected_refresh_survives_failed_replacement(identity_rejection: bool) 
         restored.authorization_lease(account),
         Err(hfdrive_auth::AuthorizationError::NeedsSignIn)
     ));
-    assert!(restored.refresh_after_unauthorized(account, first.generation()).await.is_err());
+    assert!(
+        restored
+            .refresh_after_unauthorized(account, first.generation())
+            .await
+            .is_err()
+    );
     assert_eq!(fixture.counters.refresh_requests.load(Ordering::SeqCst), 1);
-    assert!(!store.load().unwrap().access_token.is_empty(), "envelope replacement still fails");
+    assert!(
+        !store.load().unwrap().access_token.is_empty(),
+        "envelope replacement still fails"
+    );
     restored.fail_rejection_replacement_for_test(false);
 
     // Only a fresh, durably saved successful login releases the rejection.
@@ -551,16 +740,29 @@ async fn rejected_refresh_survives_failed_replacement(identity_rejection: bool) 
         controls.id_token_mode = IdTokenMode::Valid;
         controls.userinfo_subject = None;
     }
-    let login = restored.start_login(LoginRequest {
-        operation_id: Uuid::new_v4(),
-        flow: LoginFlow::Pkce,
-        purpose: LoginPurpose::Signin,
-        organization_id: None,
-    }, CancellationToken::new()).expect("fresh login");
+    let login = restored
+        .start_login(
+            LoginRequest {
+                operation_id: Uuid::new_v4(),
+                flow: LoginFlow::Pkce,
+                purpose: LoginPurpose::Signin,
+                organization_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .expect("fresh login");
     let (redirect, csrf_state, nonce) = await_authorization(&restored, login.session_id).await;
     fixture.controls.lock().unwrap().id_token_nonce = Some(nonce);
-    callback_request(&redirect, &format!("code=test-code&state={csrf_state}"), None).await;
-    restored.wait_for_login(login.session_id).await.expect("fresh grant");
+    callback_request(
+        &redirect,
+        &format!("code=test-code&state={csrf_state}"),
+        None,
+    )
+    .await;
+    restored
+        .wait_for_login(login.session_id)
+        .await
+        .expect("fresh grant");
     let fresh = restored.access_token(account).await.expect("fresh bearer");
     assert!(fresh.generation() > first.generation());
     assert_eq!(restored.snapshot().rejected, None);
@@ -568,11 +770,18 @@ async fn rejected_refresh_survives_failed_replacement(identity_rejection: bool) 
     let restarted = AuthManager::with_settings_and_launcher(
         AuthConfig::with_client_id(Some(fixture.client_id.clone())),
         OidcSettings::fixture(&fixture.issuer, &fixture.discovery_url(), "127.0.0.1", 300),
-        directory.path().to_owned(), Some(account), Arc::new(|_: &str| Ok(())),
+        directory.path().to_owned(),
+        Some(account),
+        Arc::new(|_: &str| Ok(())),
     );
     assert_eq!(restarted.snapshot().rejected, None);
-    assert_eq!(restarted.access_token(account).await.unwrap().generation(), fresh.generation());
-    restarted.authorization_lease(account).expect("fresh grant survives restart");
+    assert_eq!(
+        restarted.access_token(account).await.unwrap().generation(),
+        fresh.generation()
+    );
+    restarted
+        .authorization_lease(account)
+        .expect("fresh grant survives restart");
 }
 
 #[cfg(feature = "test-support")]
@@ -598,24 +807,40 @@ async fn failed_write_ahead_fence_prevents_refresh_dispatch() {
     let name = hfdrive_windows::credentials::RecordName::new("oauth-refresh-fence").unwrap();
     let fence_path = hfdrive_auth::store::account_credentials_dir(directory.path(), account)
         .join(hfdrive_windows::credentials::record_file_name(&name));
-    let blocker = std::fs::OpenOptions::new().read(true).share_mode(1)
-        .open(fence_path).expect("deny write-ahead fence replacement");
+    let blocker = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(fence_path)
+        .expect("deny write-ahead fence replacement");
     fixture.controls.lock().unwrap().token_fail = true;
     assert!(matches!(
-        manager.refresh_after_unauthorized(account, first.generation()).await,
+        manager
+            .refresh_after_unauthorized(account, first.generation())
+            .await,
         Err(hfdrive_auth::AuthorizationError::Unavailable)
     ));
     assert_eq!(fixture.counters.refresh_requests.load(Ordering::SeqCst), 0);
-    assert_eq!(manager.snapshot().rejected, None, "the grant was never dispatched for rejection");
+    assert_eq!(
+        manager.snapshot().rejected,
+        None,
+        "the grant was never dispatched for rejection"
+    );
     drop(blocker);
     drop(manager);
     let restored = AuthManager::with_settings_and_launcher(
         AuthConfig::with_client_id(Some(fixture.client_id.clone())),
         OidcSettings::fixture(&fixture.issuer, &fixture.discovery_url(), "127.0.0.1", 300),
-        directory.path().to_owned(), Some(account), Arc::new(|_: &str| Ok(())),
+        directory.path().to_owned(),
+        Some(account),
+        Arc::new(|_: &str| Ok(())),
     );
-    assert_eq!(restored.access_token(account).await.unwrap().generation(), first.generation());
-    restored.authorization_lease(account).expect("unrejected authority survives");
+    assert_eq!(
+        restored.access_token(account).await.unwrap().generation(),
+        first.generation()
+    );
+    restored
+        .authorization_lease(account)
+        .expect("unrejected authority survives");
 }
 
 #[tokio::test]
@@ -625,7 +850,9 @@ async fn transient_refresh_failure_durably_releases_the_restart_fence() {
     let first = manager.access_token(account).await.unwrap();
     fixture.controls.lock().unwrap().token_error = Some("temporarily_unavailable".to_owned());
     assert!(matches!(
-        manager.refresh_after_unauthorized(account, first.generation()).await,
+        manager
+            .refresh_after_unauthorized(account, first.generation())
+            .await,
         Err(hfdrive_auth::AuthorizationError::Unavailable)
     ));
     assert_eq!(fixture.counters.refresh_requests.load(Ordering::SeqCst), 1);
@@ -634,9 +861,16 @@ async fn transient_refresh_failure_durably_releases_the_restart_fence() {
     let restored = AuthManager::with_settings_and_launcher(
         AuthConfig::with_client_id(Some(fixture.client_id.clone())),
         OidcSettings::fixture(&fixture.issuer, &fixture.discovery_url(), "127.0.0.1", 300),
-        directory.path().to_owned(), Some(account), Arc::new(|_: &str| Ok(())),
+        directory.path().to_owned(),
+        Some(account),
+        Arc::new(|_: &str| Ok(())),
     );
     assert_eq!(restored.snapshot().rejected, None);
-    assert_eq!(restored.access_token(account).await.unwrap().generation(), first.generation());
-    restored.authorization_lease(account).expect("non-rejected session survives restart");
+    assert_eq!(
+        restored.access_token(account).await.unwrap().generation(),
+        first.generation()
+    );
+    restored
+        .authorization_lease(account)
+        .expect("non-rejected session survives restart");
 }

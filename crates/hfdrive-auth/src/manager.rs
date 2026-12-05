@@ -37,9 +37,11 @@ use crate::config::{self, AuthConfig, OidcSettings};
 use crate::discovery::{self, Provider};
 use crate::error::{self, AuthError};
 use crate::flows::{self, CodeClient, HfTokenResponse};
-use crate::identity::{validate_avatar_url, AccountProfile, OrgCandidate, VerifiedOrg};
+use crate::identity::{AccountProfile, OrgCandidate, VerifiedOrg, validate_avatar_url};
 use crate::login::{LoginFlow, LoginPurpose, LoginRequest, LoginSession, LoginState};
-use crate::store::{account_credentials_dir, AccountCredentialStore, CredentialEnvelope, ENVELOPE_SCHEMA};
+use crate::store::{
+    AccountCredentialStore, CredentialEnvelope, ENVELOPE_SCHEMA, account_credentials_dir,
+};
 use crate::{AuthorizationAuthority, AuthorizationLease, SecretAccessToken, TokenSource};
 
 /// Immutable ordering-token snapshot of the whole authorization state.
@@ -94,6 +96,11 @@ struct Inner {
     cancel_epoch: AtomicU64,
     // Serialize durable credential commits with cancellation/removal. Never held across await.
     credential_commit: Mutex<()>,
+    /// Serializes interactive activation with provider-owned durable commits.
+    /// The revision changes before activation waits for this lock, allowing a
+    /// queued state-worker mutation to reject an already-displaced request.
+    activation: tokio::sync::Mutex<()>,
+    activation_revision: AtomicU64,
     snapshot_publish: Mutex<()>,
     signing_out: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
@@ -129,7 +136,9 @@ struct SharedAccount {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn unix_now() -> u64 {
@@ -168,13 +177,7 @@ impl AuthManager {
         state_base: PathBuf,
         restore: Option<AccountKey>,
     ) -> Self {
-        Self::with_settings_and_launcher(
-            config,
-            settings,
-            state_base,
-            restore,
-            default_launcher(),
-        )
+        Self::with_settings_and_launcher(config, settings, state_base, restore, default_launcher())
     }
 
     /// Constructor with an explicit browser-launch boundary (tests only use
@@ -213,6 +216,8 @@ impl AuthManager {
             revision: AtomicU64::new(0),
             cancel_epoch: AtomicU64::new(0),
             credential_commit: Mutex::new(()),
+            activation: tokio::sync::Mutex::new(()),
+            activation_revision: AtomicU64::new(0),
             snapshot_publish: Mutex::new(()),
             signing_out: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
@@ -236,17 +241,39 @@ impl AuthManager {
         self.0.watch_tx.borrow().clone()
     }
 
+    /// Holds interactive activation behind a provider-owned durable commit.
+    /// Cross-crate admission uses this together with [`Self::activation_revision`].
+    #[doc(hidden)]
+    pub async fn activation_permit(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.0.activation.lock().await
+    }
+
+    /// Changes whenever a completed interactive login is ready to activate,
+    /// including while that activation is waiting for an admitted commit.
+    #[doc(hidden)]
+    pub fn activation_revision(&self) -> u64 {
+        self.0.activation_revision.load(Ordering::Acquire)
+    }
+
+    fn note_activation(&self) {
+        self.0.activation_revision.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Force the replacement boundary to fail after a rejected record was
     /// loaded successfully. Used only by the cross-crate recovery regression.
     #[doc(hidden)]
     #[cfg(any(test, feature = "test-support"))]
     pub fn fail_rejection_replacement_for_test(&self, fail: bool) {
-        self.0.fail_rejection_replacement.store(fail, Ordering::SeqCst);
+        self.0
+            .fail_rejection_replacement
+            .store(fail, Ordering::SeqCst);
     }
 
     /// The active verified identity, when signed in.
     pub fn active_profile(&self) -> Option<AccountProfile> {
-        if self.0.signing_out.load(Ordering::SeqCst) { return None; }
+        if self.0.signing_out.load(Ordering::SeqCst) {
+            return None;
+        }
         let active = *lock(&self.0.active);
         let entry = self.entry_opt(active?)?;
         Some(lock(&entry.shared).profile.clone())
@@ -262,7 +289,10 @@ impl AuthManager {
     /// from credential generations.
     pub fn authorization_epoch(&self, account: AccountKey) -> Result<u64, AuthError> {
         let entry = self.entry_opt(account).ok_or(AuthError::NeedsSignIn)?;
-        entry.authority.current_epoch().map_err(|_| AuthError::Internal)
+        entry
+            .authority
+            .current_epoch()
+            .map_err(|_| AuthError::Internal)
     }
 
     /// Restore the explicitly selected account from its protected record.
@@ -285,7 +315,10 @@ impl AuthManager {
     /// a usable token epoch until a fresh interactive login durably replaces
     /// the record; the credential generation stays available so that
     /// replacement remains monotonic per account.
-    pub fn restore_rejected_account(&self, account: AccountKey) -> Result<AccountProfile, AuthError> {
+    pub fn restore_rejected_account(
+        &self,
+        account: AccountKey,
+    ) -> Result<AccountProfile, AuthError> {
         self.restore_account_with(account, RestoreMode::Rejected)
     }
 
@@ -300,7 +333,10 @@ impl AuthManager {
         }
         // Restoration is startup-only, never an account switch or a way to revive logout.
         if !lock(&self.0.accounts).is_empty()
-            || lock(&self.0.login).session.as_ref().is_some_and(|s| !s.state.is_terminal())
+            || lock(&self.0.login)
+                .session
+                .as_ref()
+                .is_some_and(|s| !s.state.is_terminal())
         {
             return Err(AuthError::ExistingSessionPreserved);
         }
@@ -320,7 +356,10 @@ impl AuthManager {
             let (entry, profile) = entry_from_envelope(account, envelope, mode)?;
             let needs_sign_in = lock(&entry.shared).needs_sign_in;
             if !needs_sign_in {
-                entry.authority.activate().map_err(|_| AuthError::Internal)?;
+                entry
+                    .authority
+                    .activate()
+                    .map_err(|_| AuthError::Internal)?;
             }
             Ok((entry, profile, needs_sign_in, mode))
         })();
@@ -369,12 +408,12 @@ impl AuthManager {
     /// Idempotent: returns immediately when the profile already has a
     /// validated avatar. Callers bound the attempt per provider run.
     pub async fn backfill_avatar(&self, account: AccountKey) {
-        if self.0.signing_out.load(Ordering::SeqCst)
-            || *lock(&self.0.active) != Some(account)
-        {
+        if self.0.signing_out.load(Ordering::SeqCst) || *lock(&self.0.active) != Some(account) {
             return;
         }
-        let Some(entry) = self.entry_opt(account) else { return };
+        let Some(entry) = self.entry_opt(account) else {
+            return;
+        };
         let (subject, bearer) = {
             let shared = lock(&entry.shared);
             if shared.needs_sign_in || shared.profile.avatar_url.is_some() {
@@ -386,7 +425,9 @@ impl AuthManager {
             // `Self::access_token` is never invoked, so no refresh (token
             // rotation, envelope rewrite, `NeedsSignIn` marking) is reachable.
             let now = unix_now();
-            let Some(bearer) = shared.token.clone() else { return };
+            let Some(bearer) = shared.token.clone() else {
+                return;
+            };
             if now >= bearer.expires_at() {
                 return;
             }
@@ -432,8 +473,12 @@ impl AuthManager {
         {
             // Only the restored session this fetch started from is updated; a
             // concurrent login/replacement entry keeps its own verified value.
-            let Some(current) = self.entry_opt(account) else { return };
-            if !Arc::ptr_eq(&current, &entry) { return; }
+            let Some(current) = self.entry_opt(account) else {
+                return;
+            };
+            if !Arc::ptr_eq(&current, &entry) {
+                return;
+            }
             let mut shared = lock(&current.shared);
             // Never clobber a value that login/refresh produced meanwhile.
             if shared.needs_sign_in || shared.profile.avatar_url.is_some() {
@@ -472,7 +517,11 @@ impl AuthManager {
         let epoch = self.0.cancel_epoch.load(Ordering::SeqCst);
         {
             let mut slot = lock(&self.0.login);
-            if slot.session.as_ref().is_some_and(|s| !s.state.is_terminal()) {
+            if slot
+                .session
+                .as_ref()
+                .is_some_and(|s| !s.state.is_terminal())
+            {
                 return Err(AuthError::LoginAlreadyInProgress);
             }
             slot.session = Some(session.clone());
@@ -489,7 +538,9 @@ impl AuthManager {
         }
         let manager = self.clone();
         tokio::spawn(async move {
-            let outcome = manager.run_login(request, session_id, cancel, client_id, epoch).await;
+            let outcome = manager
+                .run_login(request, session_id, cancel, client_id, epoch)
+                .await;
             manager.finish_session(session_id, outcome);
         });
         Ok(session)
@@ -567,7 +618,9 @@ impl AuthManager {
                 session.state = LoginState::Cancelled;
                 session.error = Some(AuthError::Cancelled);
             }
-            if let Some(token) = slot.cancel.take() { token.cancel(); }
+            if let Some(token) = slot.cancel.take() {
+                token.cancel();
+            }
         }
         self.publish();
         let manager = self.clone();
@@ -584,7 +637,9 @@ impl AuthManager {
                 if let Err(error) = AccountCredentialStore::open(dir, entry.account)
                     .and_then(|store| store.delete().map(|_| ()))
                 {
-                    if result.is_ok() { result = Err(error); }
+                    if result.is_ok() {
+                        result = Err(error);
+                    }
                 }
             }
             // Retain only non-secret identity/generation metadata so native client caches
@@ -593,7 +648,9 @@ impl AuthManager {
             manager.0.signing_out.store(false, Ordering::SeqCst);
             manager.publish();
             result
-        }).await.map_err(|_| AuthError::Internal)?
+        })
+        .await
+        .map_err(|_| AuthError::Internal)?
     }
 
     // ---- internals -------------------------------------------------------
@@ -674,7 +731,9 @@ impl AuthManager {
         let terminal_error;
         {
             let mut slot = lock(&self.0.login);
-            let Some(session) = slot.session.as_mut() else { return };
+            let Some(session) = slot.session.as_mut() else {
+                return;
+            };
             if session.session_id != session_id || session.state.is_terminal() {
                 return;
             }
@@ -728,7 +787,10 @@ impl AuthManager {
         let listener = TcpListener::bind(("127.0.0.1", self.0.settings.callback_port))
             .await
             .map_err(|_| AuthError::Internal)?;
-        let port = listener.local_addr().map_err(|_| AuthError::Internal)?.port();
+        let port = listener
+            .local_addr()
+            .map_err(|_| AuthError::Internal)?
+            .port();
         let redirect_uri = format!("http://127.0.0.1:{port}{}", config::CALLBACK_PATH);
         let provider = self.provider().await?;
         let client = flows::build_code_client(&provider.metadata, client_id, Some(&redirect_uri))?;
@@ -778,7 +840,8 @@ impl AuthManager {
         epoch: u64,
     ) -> Result<AccountProfile, AuthError> {
         let provider = self.provider().await?;
-        let device_client = flows::build_device_client(&self.0.settings, &provider.metadata, client_id)?;
+        let device_client =
+            flows::build_device_client(&self.0.settings, &provider.metadata, client_id)?;
         let code_client = flows::build_code_client(&provider.metadata, client_id, None)?;
         let http = self.http_client()?;
 
@@ -792,7 +855,8 @@ impl AuthManager {
         });
 
         let token = flows::device_poll(&device_client, &http, &authorization, cancel).await?;
-        self.complete_login(request, &code_client, token, None, epoch).await
+        self.complete_login(request, &code_client, token, None, epoch)
+            .await
     }
 
     /// Verify, persist and activate one completed login.
@@ -824,8 +888,11 @@ impl AuthManager {
         let granted_scopes: Option<Vec<String>> = token
             .scopes()
             .map(|scopes| scopes.iter().map(|s| s.as_str().to_owned()).collect());
-        let lifetime_secs = token.expires_in()
-            .filter(|duration| !duration.is_zero()).ok_or(AuthError::TokenEndpoint)?.as_secs();
+        let lifetime_secs = token
+            .expires_in()
+            .filter(|duration| !duration.is_zero())
+            .ok_or(AuthError::TokenEndpoint)?
+            .as_secs();
         let refresh_token = token.refresh_token().map(|t| t.secret().to_owned());
         let has_refresh = refresh_token.is_some();
         let profile = flows::build_profile(
@@ -840,9 +907,18 @@ impl AuthManager {
         if !profile.purpose_covered {
             return Err(AuthError::ScopesNotGranted);
         }
+        // Mark the pending activation before waiting for a provider commit.
+        // A mutation already queued on the state worker observes this revision
+        // and refuses to change the account being replaced; activation then
+        // proceeds only after that worker reply has settled.
+        self.note_activation();
+        let _activation = self.0.activation.lock().await;
         let _commit = lock(&self.0.credential_commit);
         if self.0.signing_out.load(Ordering::SeqCst)
-            || lock(&self.0.login).cancel.as_ref().is_none_or(CancellationToken::is_cancelled)
+            || lock(&self.0.login)
+                .cancel
+                .as_ref()
+                .is_none_or(CancellationToken::is_cancelled)
         {
             return Err(AuthError::Cancelled);
         }
@@ -852,17 +928,22 @@ impl AuthManager {
 
         let account = profile.account_key;
 
-
         let generation = self
             .entry_opt(account)
             .map(|entry| lock(&entry.shared).generation)
             .unwrap_or(0)
-            .checked_add(1).ok_or(AuthError::Internal)?;
-        let expires_at = unix_now().checked_add(lifetime_secs).ok_or(AuthError::TokenEndpoint)?;
-        let authorization_epoch = self.entry_opt(account)
-            .map(|entry| entry.authority.current_epoch()).transpose()
+            .checked_add(1)
+            .ok_or(AuthError::Internal)?;
+        let expires_at = unix_now()
+            .checked_add(lifetime_secs)
+            .ok_or(AuthError::TokenEndpoint)?;
+        let authorization_epoch = self
+            .entry_opt(account)
+            .map(|entry| entry.authority.current_epoch())
+            .transpose()
             .map_err(|_| AuthError::Internal)?
-            .map_or(Some(1), |epoch| epoch.checked_add(2)).ok_or(AuthError::Internal)?;
+            .map_or(Some(1), |epoch| epoch.checked_add(2))
+            .ok_or(AuthError::Internal)?;
         let envelope = CredentialEnvelope {
             schema: ENVELOPE_SCHEMA,
             authorization_epoch,
@@ -900,9 +981,13 @@ impl AuthManager {
 
         // Persist first: a failed replacement must not revoke the usable previous login.
         if let Some(old) = (*lock(&self.0.active)).filter(|old| *old != account) {
-            if let Some(entry) = self.entry_opt(old) { revoke_entry(&entry); }
+            if let Some(entry) = self.entry_opt(old) {
+                revoke_entry(&entry);
+            }
         }
-        if let Some(entry) = self.entry_opt(account) { revoke_entry(&entry); }
+        if let Some(entry) = self.entry_opt(account) {
+            revoke_entry(&entry);
+        }
         let authority_epoch = authorization_epoch - 1;
 
         let entry = Arc::new(AccountEntry {
@@ -924,7 +1009,10 @@ impl AuthManager {
                 login_flow: request.flow,
             }),
         });
-        entry.authority.activate().map_err(|_| AuthError::Internal)?;
+        entry
+            .authority
+            .activate()
+            .map_err(|_| AuthError::Internal)?;
         lock(&entry.shared).token = Some(Arc::new(SecretAccessToken::new(
             Zeroizing::new(token.access_token().secret().to_owned()),
             account,
@@ -967,7 +1055,9 @@ impl AuthManager {
                     let refresh_missing = shared.refresh_token.is_none();
                     match rejected_generation {
                         // Already rotated past the rejected generation: reuse.
-                        Some(rejected) if token.generation() > rejected && now < token.expires_at() => {
+                        Some(rejected)
+                            if token.generation() > rejected && now < token.expires_at() =>
+                        {
                             Some(Ok(token.clone()))
                         }
                         // Caller's token predates the current credential era
@@ -1026,17 +1116,22 @@ impl AuthManager {
             if let Some(token) = &shared.token {
                 let now = unix_now();
                 match rejected_generation {
-                    Some(rejected) if token.generation() != rejected && now < token.expires_at() => {
+                    Some(rejected)
+                        if token.generation() != rejected && now < token.expires_at() =>
+                    {
                         // A concurrent refresh already produced a usable successor.
                         return Ok(token.clone());
                     }
                     Some(_) => {}
                     None if now < shared.refresh_due_at && now < token.expires_at() => {
-                        return Ok(token.clone())
+                        return Ok(token.clone());
                     }
                     None => {}
                 }
-                if rejected_generation.is_none() && now < token.expires_at() && shared.refresh_token.is_none() {
+                if rejected_generation.is_none()
+                    && now < token.expires_at()
+                    && shared.refresh_token.is_none()
+                {
                     return Ok(token.clone());
                 }
             }
@@ -1058,13 +1153,18 @@ impl AuthManager {
             let _commit = lock(&self.0.credential_commit);
             if self.0.signing_out.load(Ordering::SeqCst)
                 || *lock(&self.0.active) != Some(entry.account)
-                || self.entry_opt(entry.account).is_none_or(|current| !Arc::ptr_eq(&current, entry))
+                || self
+                    .entry_opt(entry.account)
+                    .is_none_or(|current| !Arc::ptr_eq(&current, entry))
                 || lock(&entry.shared).needs_sign_in
             {
                 return Err(AuthError::NeedsSignIn);
             }
             let generation = lock(&entry.shared).generation;
-            let epoch = entry.authority.current_epoch().map_err(|_| AuthError::Internal)?;
+            let epoch = entry
+                .authority
+                .current_epoch()
+                .map_err(|_| AuthError::Internal)?;
             // Before the request can reject this grant, durably prohibit
             // replay of this exact envelope on restart. If this write fails,
             // no refresh is dispatched and no new rejection can be lost.
@@ -1081,7 +1181,9 @@ impl AuthManager {
                 let _commit = lock(&self.0.credential_commit);
                 if !self.0.signing_out.load(Ordering::SeqCst)
                     && *lock(&self.0.active) == Some(entry.account)
-                    && self.entry_opt(entry.account).is_some_and(|current| Arc::ptr_eq(&current, entry))
+                    && self
+                        .entry_opt(entry.account)
+                        .is_some_and(|current| Arc::ptr_eq(&current, entry))
                     && !lock(&entry.shared).needs_sign_in
                 {
                     // A known non-rejection can retain the previous session,
@@ -1116,13 +1218,15 @@ impl AuthManager {
         let http = self.http_client()?;
         let token = flows::refresh_once(&client, &http, refresh_token).await?;
 
-        if !matches!(token.token_type(), openidconnect::core::CoreTokenType::Bearer) {
+        if !matches!(
+            token.token_type(),
+            openidconnect::core::CoreTokenType::Bearer
+        ) {
             return Err(AuthError::TokenEndpoint);
         }
         let identity = if token.id_token().is_some() {
-            let identity = flows::verify_id_token(&client, &token, None).map_err(|error| {
-                self.mark_needs_sign_in(entry).err().unwrap_or(error)
-            })?;
+            let identity = flows::verify_id_token(&client, &token, None)
+                .map_err(|error| self.mark_needs_sign_in(entry).err().unwrap_or(error))?;
             if identity.subject != entry.subject || identity.issuer != entry.issuer {
                 self.mark_needs_sign_in(entry)?;
                 return Err(AuthError::ExistingSessionPreserved);
@@ -1132,42 +1236,71 @@ impl AuthManager {
             // Refresh may omit an ID token. Userinfo must still agree with the
             // identity verified by the original grant, never a new inferred subject.
             flows::VerifiedIdentity {
-                issuer: entry.issuer.clone(), subject: entry.subject.clone(), extra: Default::default(),
+                issuer: entry.issuer.clone(),
+                subject: entry.subject.clone(),
+                extra: Default::default(),
             }
         };
-        let userinfo = flows::fetch_userinfo(&client, &http, token.access_token().secret(), &entry.subject)
-            .await.map_err(|error| {
-                if error == AuthError::IdentityValidation {
-                    self.mark_needs_sign_in(entry).err().unwrap_or(error)
-                } else {
-                    error
-                }
-            })?;
+        let userinfo = flows::fetch_userinfo(
+            &client,
+            &http,
+            token.access_token().secret(),
+            &entry.subject,
+        )
+        .await
+        .map_err(|error| {
+            if error == AuthError::IdentityValidation {
+                self.mark_needs_sign_in(entry).err().unwrap_or(error)
+            } else {
+                error
+            }
+        })?;
         let (purpose, flow) = {
             let shared = lock(&entry.shared);
             (shared.covered_purpose, shared.login_flow)
         };
-        let mut profile = flows::build_profile(&identity, &userinfo,
-            token.scopes().map(|scopes| scopes.iter().map(|scope| scope.as_str().to_owned()).collect()),
-            purpose, flow, None, true).map_err(|error| {
-                if error == AuthError::IdentityValidation {
-                    self.mark_needs_sign_in(entry).err().unwrap_or(error)
-                } else {
-                    error
-                }
-            })?;
+        let mut profile = flows::build_profile(
+            &identity,
+            &userinfo,
+            token.scopes().map(|scopes| {
+                scopes
+                    .iter()
+                    .map(|scope| scope.as_str().to_owned())
+                    .collect()
+            }),
+            purpose,
+            flow,
+            None,
+            true,
+        )
+        .map_err(|error| {
+            if error == AuthError::IdentityValidation {
+                self.mark_needs_sign_in(entry).err().unwrap_or(error)
+            } else {
+                error
+            }
+        })?;
 
         let _commit = lock(&self.0.credential_commit);
         if self.0.signing_out.load(Ordering::SeqCst)
             || *lock(&self.0.active) != Some(entry.account)
-            || entry.authority.capture().and_then(|lease| lease.check()).is_err()
+            || entry
+                .authority
+                .capture()
+                .and_then(|lease| lease.check())
+                .is_err()
         {
             return Err(AuthError::NeedsSignIn);
         }
         let now = unix_now();
-        let lifetime_secs = token.expires_in()
-            .filter(|duration| !duration.is_zero()).ok_or(AuthError::TokenEndpoint)?.as_secs();
-        let expires_at = now.checked_add(lifetime_secs).ok_or(AuthError::TokenEndpoint)?;
+        let lifetime_secs = token
+            .expires_in()
+            .filter(|duration| !duration.is_zero())
+            .ok_or(AuthError::TokenEndpoint)?
+            .as_secs();
+        let expires_at = now
+            .checked_add(lifetime_secs)
+            .ok_or(AuthError::TokenEndpoint)?;
         let new_refresh = token
             .refresh_token()
             .map(|t| t.secret().to_owned())
@@ -1184,16 +1317,27 @@ impl AuthManager {
                 profile.avatar_url = shared.profile.avatar_url.clone();
             }
             for org in &mut profile.orgs {
-                org.consented_this_session = shared.profile.orgs.iter()
+                org.consented_this_session = shared
+                    .profile
+                    .orgs
+                    .iter()
                     .any(|old| old.subject == org.subject && old.consented_this_session);
             }
             authorization_changed = !profile.same_authorization(&shared.profile);
-            let epoch = entry.authority.current_epoch().map_err(|_| AuthError::Internal)?;
-            authorization_epoch = epoch.checked_add(u64::from(authorization_changed)).ok_or(AuthError::Internal)?;
+            let epoch = entry
+                .authority
+                .current_epoch()
+                .map_err(|_| AuthError::Internal)?;
+            authorization_epoch = epoch
+                .checked_add(u64::from(authorization_changed))
+                .ok_or(AuthError::Internal)?;
         }
         let (generation, envelope) = {
             let shared = lock(&entry.shared);
-            let generation = shared.generation.checked_add(1).ok_or(AuthError::Internal)?;
+            let generation = shared
+                .generation
+                .checked_add(1)
+                .ok_or(AuthError::Internal)?;
             let envelope = CredentialEnvelope {
                 schema: ENVELOPE_SCHEMA,
                 authorization_epoch,
@@ -1201,7 +1345,8 @@ impl AuthManager {
                 subject: entry.subject.clone(),
                 namespace: profile.namespace.as_str().to_owned(),
                 avatar_url: validate_avatar_url(profile.avatar_url.as_deref()),
-                orgs: profile.orgs
+                orgs: profile
+                    .orgs
                     .iter()
                     .map(|org| OrgCandidate {
                         subject: org.subject.clone(),
@@ -1238,7 +1383,10 @@ impl AuthManager {
             let mut shared = lock(&entry.shared);
             if authorization_changed {
                 // Activation advances the epoch atomically; old dispatch leases stay revoked.
-                entry.authority.activate().map_err(|_| AuthError::Internal)?;
+                entry
+                    .authority
+                    .activate()
+                    .map_err(|_| AuthError::Internal)?;
             }
             shared.profile = profile;
             shared.token = Some(secret.clone());
@@ -1258,13 +1406,19 @@ impl AuthManager {
         revoke_entry(entry);
         if self.0.signing_out.load(Ordering::SeqCst)
             || *lock(&self.0.active) != Some(entry.account)
-            || self.entry_opt(entry.account).is_none_or(|current| !Arc::ptr_eq(&current, entry))
+            || self
+                .entry_opt(entry.account)
+                .is_none_or(|current| !Arc::ptr_eq(&current, entry))
         {
             return Ok(());
         }
         let persisted = self.persist_rejection(entry.account);
         self.set_last_error(Some(
-            persisted.as_ref().err().cloned().unwrap_or(AuthError::NeedsSignIn),
+            persisted
+                .as_ref()
+                .err()
+                .cloned()
+                .unwrap_or(AuthError::NeedsSignIn),
         ));
         self.publish();
         persisted
@@ -1294,7 +1448,8 @@ impl AuthManager {
             .map_err(|_| AuthError::Persistence)?;
         let name = RecordName::new("oauth-refresh-fence").expect("static record name is valid");
         let bytes = serde_json::to_vec(&fence).map_err(|_| AuthError::Persistence)?;
-        store.save_record(&name, &bytes, Some(account.as_bytes()))
+        store
+            .save_record(&name, &bytes, Some(account.as_bytes()))
             .map_err(|_| AuthError::Persistence)
     }
 
@@ -1329,7 +1484,10 @@ impl AuthManager {
         if let Err(error) = replacement {
             // Rejection is already durable. Surface the failed secret cleanup
             // without weakening the fence or replacing a later login outcome.
-            tracing::warn!(?error, "rejected credential envelope could not be neutralized; durable refresh fence retained");
+            tracing::warn!(
+                ?error,
+                "rejected credential envelope could not be neutralized; durable refresh fence retained"
+            );
         }
         Ok(())
     }
@@ -1423,8 +1581,8 @@ fn entry_from_envelope(
 }
 
 fn profile_from_envelope(envelope: &CredentialEnvelope) -> Result<AccountProfile, AuthError> {
-    let namespace =
-        Namespace::new(envelope.namespace.clone()).map_err(|_| AuthError::CredentialRecordUnreadable)?;
+    let namespace = Namespace::new(envelope.namespace.clone())
+        .map_err(|_| AuthError::CredentialRecordUnreadable)?;
     Ok(AccountProfile {
         account_key: AccountKey::from_subject(&envelope.issuer, &envelope.subject),
         issuer: envelope.issuer.clone(),
@@ -1457,7 +1615,8 @@ impl TokenSource for AuthManager {
     fn access_token(
         &self,
         account: AccountKey,
-    ) -> impl Future<Output = Result<Arc<SecretAccessToken>, crate::AuthorizationError>> + Send {
+    ) -> impl Future<Output = Result<Arc<SecretAccessToken>, crate::AuthorizationError>> + Send
+    {
         let manager = self.clone();
         async move {
             manager
@@ -1471,7 +1630,8 @@ impl TokenSource for AuthManager {
         &self,
         account: AccountKey,
         rejected_generation: u64,
-    ) -> impl Future<Output = Result<Arc<SecretAccessToken>, crate::AuthorizationError>> + Send {
+    ) -> impl Future<Output = Result<Arc<SecretAccessToken>, crate::AuthorizationError>> + Send
+    {
         let manager = self.clone();
         async move {
             manager
@@ -1488,13 +1648,48 @@ impl TokenSource for AuthManager {
         if self.0.signing_out.load(Ordering::SeqCst) || *lock(&self.0.active) != Some(account) {
             return Err(crate::AuthorizationError::NeedsSignIn);
         }
-        let lease = self.entry_opt(account)
+        let lease = self
+            .entry_opt(account)
             .ok_or(crate::AuthorizationError::NeedsSignIn)?
-            .authority.capture()?;
+            .authority
+            .capture()?;
         if self.0.signing_out.load(Ordering::SeqCst) || *lock(&self.0.active) != Some(account) {
             return Err(crate::AuthorizationError::NeedsSignIn);
         }
         lease.check()?;
         Ok(lease)
+    }
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pending_activation_invalidates_a_queued_commit_before_waiting() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = AuthManager::new(AuthConfig::default(), directory.path().to_path_buf(), None);
+        let permit = manager.activation_permit().await;
+        let admitted_revision = manager.activation_revision();
+        let activating = manager.clone();
+        let activation = tokio::spawn(async move {
+            // This is complete_login's ordering: publish the activation intent
+            // first, then wait for the admitted durable commit to settle.
+            activating.note_activation();
+            let _permit = activating.activation_permit().await;
+        });
+        while manager.activation_revision() == admitted_revision {
+            tokio::task::yield_now().await;
+        }
+        assert_ne!(manager.activation_revision(), admitted_revision);
+        assert!(
+            !activation.is_finished(),
+            "activation remains serialized behind the admitted commit"
+        );
+        drop(permit);
+        tokio::time::timeout(std::time::Duration::from_secs(2), activation)
+            .await
+            .expect("activation proceeds after the commit releases its permit")
+            .unwrap();
     }
 }

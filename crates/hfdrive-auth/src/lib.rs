@@ -20,7 +20,10 @@
 #![forbid(unsafe_code)]
 
 use hfdrive_core::ids::AccountKey;
-use std::{fmt, sync::{Arc, Mutex}};
+use std::{
+    fmt,
+    sync::{Arc, Mutex},
+};
 use zeroize::Zeroizing;
 
 pub mod config;
@@ -34,7 +37,7 @@ pub mod manager;
 pub mod protocol;
 pub mod store;
 
-pub use config::{AuthConfig, OidcSettings, OAUTH_CLIENT_ID};
+pub use config::{AuthConfig, OAUTH_CLIENT_ID, OidcSettings};
 pub use error::AuthError;
 pub use identity::{AccountProfile, AccountProfileSummary, OrgCandidate, VerifiedOrg};
 pub use login::{LoginFlow, LoginPurpose, LoginRequest, LoginSession, LoginState};
@@ -74,7 +77,10 @@ impl AuthorizationAuthority {
     pub fn new(account: AccountKey, generation: u64) -> Self {
         Self {
             account,
-            state: Arc::new(Mutex::new(EpochState { generation, enabled: false })),
+            state: Arc::new(Mutex::new(EpochState {
+                generation,
+                enabled: false,
+            })),
         }
     }
 
@@ -84,9 +90,15 @@ impl AuthorizationAuthority {
     }
 
     pub fn activate(&self) -> Result<AuthorizationLease, AuthorizationError> {
-        let mut state = self.state.lock().map_err(|_| AuthorizationError::Unavailable)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| AuthorizationError::Unavailable)?;
         state.enabled = false;
-        state.generation = state.generation.checked_add(1).ok_or(AuthorizationError::EpochExhausted)?;
+        state.generation = state
+            .generation
+            .checked_add(1)
+            .ok_or(AuthorizationError::EpochExhausted)?;
         state.enabled = true;
         Ok(AuthorizationLease {
             state: self.state.clone(),
@@ -98,14 +110,23 @@ impl AuthorizationAuthority {
     /// Revoke first (closing every live lease), then advance the epoch. No
     /// later activation can revive a lease issued before this call.
     pub fn revoke(&self) -> Result<u64, AuthorizationError> {
-        let mut state = self.state.lock().map_err(|_| AuthorizationError::Unavailable)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| AuthorizationError::Unavailable)?;
         state.enabled = false;
-        state.generation = state.generation.checked_add(1).ok_or(AuthorizationError::EpochExhausted)?;
+        state.generation = state
+            .generation
+            .checked_add(1)
+            .ok_or(AuthorizationError::EpochExhausted)?;
         Ok(state.generation)
     }
 
     pub fn capture(&self) -> Result<AuthorizationLease, AuthorizationError> {
-        let state = self.state.lock().map_err(|_| AuthorizationError::Unavailable)?;
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| AuthorizationError::Unavailable)?;
         if !state.enabled {
             return Err(AuthorizationError::NeedsSignIn);
         }
@@ -119,7 +140,10 @@ impl AuthorizationAuthority {
     /// The current epoch generation (whether or not it is enabled). This is
     /// the durable `auth_epoch` value — distinct from credential generations.
     pub fn current_epoch(&self) -> Result<u64, AuthorizationError> {
-        let state = self.state.lock().map_err(|_| AuthorizationError::Unavailable)?;
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| AuthorizationError::Unavailable)?;
         Ok(state.generation)
     }
 }
@@ -136,7 +160,10 @@ pub struct AuthorizationLease {
 
 impl AuthorizationLease {
     pub fn check(&self) -> Result<(), AuthorizationError> {
-        let state = self.state.lock().map_err(|_| AuthorizationError::Unavailable)?;
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| AuthorizationError::Unavailable)?;
         if !state.enabled || state.generation != self.generation {
             return Err(AuthorizationError::NeedsSignIn);
         }
@@ -162,8 +189,18 @@ pub struct SecretAccessToken {
 }
 
 impl SecretAccessToken {
-    pub fn new(token: Zeroizing<String>, account: AccountKey, generation: u64, expires_at: u64) -> Self {
-        Self { token, account, generation, expires_at }
+    pub fn new(
+        token: Zeroizing<String>,
+        account: AccountKey,
+        generation: u64,
+        expires_at: u64,
+    ) -> Self {
+        Self {
+            token,
+            account,
+            generation,
+            expires_at,
+        }
     }
 
     pub fn as_str(&self) -> &str {
@@ -187,7 +224,9 @@ impl SecretAccessToken {
 
 impl fmt::Debug for SecretAccessToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SecretAccessToken").field("token", &"[REDACTED]").finish_non_exhaustive()
+        f.debug_struct("SecretAccessToken")
+            .field("token", &"[REDACTED]")
+            .finish_non_exhaustive()
     }
 }
 
@@ -195,13 +234,21 @@ impl fmt::Debug for SecretAccessToken {
 /// copied per lookup. A rejected generation permits one serialized refresh;
 /// concurrent callers reuse its replacement.
 pub trait TokenSource: Send + Sync {
-    fn access_token(&self, account: AccountKey)
-        -> impl Future<Output = Result<Arc<SecretAccessToken>, AuthorizationError>> + Send;
+    fn access_token(
+        &self,
+        account: AccountKey,
+    ) -> impl Future<Output = Result<Arc<SecretAccessToken>, AuthorizationError>> + Send;
 
-    fn refresh_after_unauthorized(&self, account: AccountKey, rejected_generation: u64)
-        -> impl Future<Output = Result<Arc<SecretAccessToken>, AuthorizationError>> + Send;
+    fn refresh_after_unauthorized(
+        &self,
+        account: AccountKey,
+        rejected_generation: u64,
+    ) -> impl Future<Output = Result<Arc<SecretAccessToken>, AuthorizationError>> + Send;
 
-    fn authorization_lease(&self, account: AccountKey) -> Result<AuthorizationLease, AuthorizationError>;
+    fn authorization_lease(
+        &self,
+        account: AccountKey,
+    ) -> Result<AuthorizationLease, AuthorizationError>;
 }
 
 #[cfg(test)]
@@ -215,7 +262,10 @@ mod tests {
     #[test]
     fn revocation_invalidates_every_existing_lease_and_reconsent_cannot_revive_one() {
         let authority = AuthorizationAuthority::new(account(), 42);
-        assert!(matches!(authority.capture(), Err(AuthorizationError::NeedsSignIn)));
+        assert!(matches!(
+            authority.capture(),
+            Err(AuthorizationError::NeedsSignIn)
+        ));
         let old = authority.activate().unwrap();
         let second = authority.capture().unwrap();
         authority.revoke().unwrap();
@@ -233,7 +283,10 @@ mod tests {
         let lease = authority.activate().unwrap();
         assert_eq!(authority.revoke(), Err(AuthorizationError::EpochExhausted));
         assert_eq!(lease.check(), Err(AuthorizationError::NeedsSignIn));
-        assert!(matches!(authority.activate(), Err(AuthorizationError::EpochExhausted)));
+        assert!(matches!(
+            authority.activate(),
+            Err(AuthorizationError::EpochExhausted)
+        ));
     }
 
     #[test]
