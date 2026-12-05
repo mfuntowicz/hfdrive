@@ -1,8 +1,8 @@
 //! Native Hugging Face Bucket/Xet boundary.
 //!
-//! This crate is the only place that touches the official `hf-hub` Git revision
-//! (`473de943`) and `hf-xet` 1.8.1. No SDK type (HF client, Xet session/commit/
-//! stream/handle, SDK error) escapes this boundary: consumers see only HF Drive
+//! This crate is the only place that touches `hf-xet` 1.8.1 and the native
+//! Bucket HTTP routes. No SDK type (Xet session/commit/stream/handle or SDK
+//! error) escapes this boundary: consumers see only HF Drive
 //! core identities (`hfdrive_core::{ids, storage}`), `hfdrive_auth`'s
 //! `TokenSource`/`AuthorizationLease`, and the sanitized types below.
 //!
@@ -34,19 +34,20 @@ mod control;
 mod http;
 mod store;
 mod wire;
-mod xet;
 pub mod wire_budget;
+mod xet;
 
 pub use auth::{NativeApi, NativeLease};
 pub use control::{
-    BucketRegion, BucketSummary, CreateBucket, HeadRead, NativeControl, OwnerLocator, OwnerRef, OwnerResolution,
-    PrefixInspection, PrefixState, VerifiedOwner,
+    BucketRegion, BucketSummary, CreateBucket, HeadRead, NativeControl, OwnerLocator, OwnerRef,
+    OwnerResolution, PrefixInspection, PrefixState, VerifiedOwner,
 };
 pub use store::{
-    BatchAdd, BatchFailure, BatchOp, BatchReport, BoundObject, CasCommitCheckpoint, ChangeOp, EventCursor, EventResume,
-    IngestionCheckpoint, NativeBucketStore, NativeChange, NativeEvent, NativeEventStream, NativeRawStore, NativeTreeEntry,
-    ObjectMetadata, PageCursor, PathInfo, PathKind, PathsInfoReport, RangeCache, RangeReader, StagedCommitted, StagedIngested,
-    StagedUpload, TreePage, UploadSource,
+    BatchAdd, BatchFailure, BatchOp, BatchReport, BoundObject, CasCommitCheckpoint, ChangeOp,
+    EventCursor, EventResume, IngestionCheckpoint, NativeBucketStore, NativeChange, NativeEvent,
+    NativeEventStream, NativeRawStore, NativeTreeEntry, ObjectMetadata, OrdinaryObjectMetadata,
+    PageCursor, PathInfo, PathKind, PathsInfoReport, RangeCache, RangeReader, StagedCommitted,
+    StagedIngested, StagedUpload, TreePage, UploadSource,
 };
 pub use wire::{HeadFormat, HeadRecord};
 pub use xet::XetLimits;

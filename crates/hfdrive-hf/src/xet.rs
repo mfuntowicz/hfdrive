@@ -10,10 +10,11 @@ use hfdrive_core::storage::BucketBinding;
 use reqwest::header::HeaderMap;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use xet::xet_session::{
-    Sha256Policy, XetDownloadStreamGroup, XetFileInfo, XetSession, XetSessionBuilder, XetUploadCommit,
-};
 use xet::XetError;
+use xet::xet_session::{
+    Sha256Policy, XetDownloadStreamGroup, XetFileInfo, XetSession, XetSessionBuilder,
+    XetUploadCommit,
+};
 
 /// Transfer bounds applied to the Xet session. Defaults match the provider
 /// scheduler's initial permits (2 uploads, 4 concurrent range reads, 8 metadata
@@ -59,12 +60,18 @@ impl Default for XetLimits {
 pub(crate) fn map_xet_error(error: XetError) -> NativeError {
     match &error {
         XetError::Authentication(_) => NativeError::PermissionDenied,
-        XetError::UserCancelled(_) | XetError::Cancelled(_) | XetError::KeyboardInterrupt => NativeError::Cancelled,
-        XetError::RateLimited(_) => NativeError::RateLimited { retry_after_seconds: None },
+        XetError::UserCancelled(_) | XetError::Cancelled(_) | XetError::KeyboardInterrupt => {
+            NativeError::Cancelled
+        }
+        XetError::RateLimited(_) => NativeError::RateLimited {
+            retry_after_seconds: None,
+        },
         XetError::NotFound(_) => NativeError::RemoteContentUnavailable,
         XetError::Network(_) | XetError::Timeout(_) | XetError::Io(_) => NativeError::Transport,
         XetError::DataIntegrity(_) => NativeError::InvalidResponse,
-        XetError::Configuration(m) => NativeError::InvalidRequest { detail: NativeError::detail(m) },
+        XetError::Configuration(m) => NativeError::InvalidRequest {
+            detail: NativeError::detail(m),
+        },
         // InvalidTaskID/AlreadyCompleted/PreviousTaskError/TaskError/Internal/
         // WrongRuntimeMode and anything added later are transport-class faults
         // for this boundary; SDK text never crosses it.
@@ -102,8 +109,12 @@ impl xet_client::common::transport_budget::TransportBudgetHook for XetTransportH
         bytes: u64,
     ) -> xet_client::common::transport_budget::GateFuture {
         let direction = match direction {
-            xet_client::common::transport_budget::Direction::Upload => crate::wire_budget::Direction::Upload,
-            xet_client::common::transport_budget::Direction::Download => crate::wire_budget::Direction::Download,
+            xet_client::common::transport_budget::Direction::Upload => {
+                crate::wire_budget::Direction::Upload
+            }
+            xet_client::common::transport_budget::Direction::Download => {
+                crate::wire_budget::Direction::Download
+            }
         };
         Box::pin(self.0.gate(direction, bytes))
     }
@@ -117,7 +128,9 @@ impl XetStore {
     ) -> Result<Self, NativeError> {
         // The transport hook is process-global and must exist before any CAS
         // byte moves; the shared budget is the same instance for every store.
-        xet_client::common::transport_budget::install_global_hook(std::sync::Arc::new(XetTransportHook(budget.clone())));
+        xet_client::common::transport_budget::install_global_hook(std::sync::Arc::new(
+            XetTransportHook(budget.clone()),
+        ));
 
         let mut config = xet::xet_session::XetConfig::new();
         config.client.enable_adaptive_concurrency = limits.adaptive_concurrency;
@@ -128,7 +141,8 @@ impl XetStore {
         // Programmatic buffering bounds only; never process-global env vars.
         config.data.ingestion_block_size = limits.ingestion_block_bytes.into();
         config.reconstruction.download_buffer_size = limits.download_buffer_bytes.into();
-        config.reconstruction.download_buffer_perfile_size = limits.download_buffer_per_file_bytes.into();
+        config.reconstruction.download_buffer_perfile_size =
+            limits.download_buffer_per_file_bytes.into();
         config.reconstruction.download_buffer_limit = limits.max_download_buffer_bytes.into();
 
         let mut builder = XetSessionBuilder::new_with_config(config);
@@ -139,16 +153,27 @@ impl XetStore {
             builder = builder.with_tokio_handle(handle);
         }
         let session = builder.build().map_err(map_xet_error)?;
-        Ok(Self { inner: Arc::new(XetInner { session, read_groups: Mutex::new(HashMap::new()) }) })
+        Ok(Self {
+            inner: Arc::new(XetInner {
+                session,
+                read_groups: Mutex::new(HashMap::new()),
+            }),
+        })
     }
 
     /// The bucket's Xet read-token refresh route on the trusted HF API origin.
-    pub(crate) fn read_token_url(endpoint: &str, binding: &BucketBinding) -> Result<String, NativeError> {
+    pub(crate) fn read_token_url(
+        endpoint: &str,
+        binding: &BucketBinding,
+    ) -> Result<String, NativeError> {
         token_url(endpoint, binding, "read")
     }
 
     /// The bucket's Xet write-token refresh route on the trusted HF API origin.
-    pub(crate) fn write_token_url(endpoint: &str, binding: &BucketBinding) -> Result<String, NativeError> {
+    pub(crate) fn write_token_url(
+        endpoint: &str,
+        binding: &BucketBinding,
+    ) -> Result<String, NativeError> {
         token_url(endpoint, binding, "write")
     }
 
@@ -162,9 +187,17 @@ impl XetStore {
         bearer: HeaderMap,
         generation: u64,
     ) -> Result<XetDownloadStreamGroup, NativeError> {
-        let key = format!("{}/{}", binding.owner_namespace.as_str(), binding.bucket_name.as_str());
+        let key = format!(
+            "{}/{}",
+            binding.owner_namespace.as_str(),
+            binding.bucket_name.as_str()
+        );
         {
-            let guard = self.inner.read_groups.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self
+                .inner
+                .read_groups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.get(&key)
                 && entry.generation == generation
             {
@@ -178,8 +211,18 @@ impl XetStore {
             .map_err(map_xet_error)?
             .with_token_refresh_url(refresh_url, bearer);
         let group = builder.build().await.map_err(map_xet_error)?;
-        let mut guard = self.inner.read_groups.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(key, ReadGroup { generation, group: group.clone() });
+        let mut guard = self
+            .inner
+            .read_groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            key,
+            ReadGroup {
+                generation,
+                group: group.clone(),
+            },
+        );
         Ok(group)
     }
 

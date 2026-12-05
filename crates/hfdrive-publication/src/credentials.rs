@@ -70,7 +70,11 @@ impl SupplementalCredentialRecord {
     /// there. The source record itself is never modified and the pair never
     /// leaves zeroizing storage.
     pub fn rebind(self, context: PublicationProtectionContext) -> Self {
-        Self { context, key_id: self.key_id, secret_key: self.secret_key }
+        Self {
+            context,
+            key_id: self.key_id,
+            secret_key: self.secret_key,
+        }
     }
 
     /// Requires exact equality with the expected context (including `connection_id`).
@@ -102,8 +106,8 @@ impl SupplementalCredentialRecord {
 
     /// Parses and re-validates a record produced by [`Self::encode`].
     pub fn decode(plaintext: &[u8]) -> Result<Self, PublicationError> {
-        let wire: RecordWire =
-            serde_json::from_slice(plaintext).map_err(|_| PublicationError::InvalidCredentialRecord)?;
+        let wire: RecordWire = serde_json::from_slice(plaintext)
+            .map_err(|_| PublicationError::InvalidCredentialRecord)?;
         validate_member(wire.key_id.as_str(), MAX_KEY_ID_BYTES)?;
         validate_member(wire.secret_key.as_str(), MAX_SECRET_BYTES)?;
         Ok(Self {
@@ -163,7 +167,7 @@ mod tests {
             owner_kind: hfdrive_protocol::OwnerKind::Personal,
             bucket_id: "bucket-stable-1".to_owned(),
             workspace_id: Uuid::from_bytes([9; 16]),
-            prefix: "hfdrive/work".to_owned(),
+            prefix: ".hfdrive".to_owned(),
         }
     }
 
@@ -199,42 +203,38 @@ mod tests {
         let mut target = source.clone();
         target.connection_id = Uuid::from_bytes([8; 16]);
         target.workspace_id = Uuid::from_bytes([10; 16]);
-        target.prefix = "hfdrive/repaired".to_owned();
 
         let rebound = record().rebind(target.clone());
         assert_eq!(rebound.key_id(), "AKIAEXAMPLEKEYID1234");
         assert_eq!(rebound.secret_key(), "secret-key-material-0123456789");
         assert_eq!(rebound.context(), &target);
         assert!(rebound.validate_context(&target).is_ok());
-        assert!(rebound.validate_context(&source).is_err(), "rebinding must not leave the old binding accepted");
+        assert!(
+            rebound.validate_context(&source).is_err(),
+            "rebinding must not leave the old binding accepted"
+        );
 
         // The re-protected record round-trips under the target context and its
         // encoded form carries the pair, never the source context.
-        let decoded = SupplementalCredentialRecord::decode(rebound.encode().unwrap().as_slice()).unwrap();
+        let decoded =
+            SupplementalCredentialRecord::decode(rebound.encode().unwrap().as_slice()).unwrap();
         assert_eq!(decoded, rebound);
         assert!(decoded.validate_context(&source).is_err());
     }
 
     #[test]
     fn rejects_control_octets_and_oversized_members() {
-        assert!(SupplementalCredentialRecord::new(
-            context(),
-            "key\nid".to_owned(),
-            "secret".to_owned()
-        )
-        .is_err());
-        assert!(SupplementalCredentialRecord::new(
-            context(),
-            "k".repeat(129),
-            "secret".to_owned()
-        )
-        .is_err());
-        assert!(SupplementalCredentialRecord::new(
-            context(),
-            "key".to_owned(),
-            String::new()
-        )
-        .is_err());
+        assert!(
+            SupplementalCredentialRecord::new(context(), "key\nid".to_owned(), "secret".to_owned())
+                .is_err()
+        );
+        assert!(
+            SupplementalCredentialRecord::new(context(), "k".repeat(129), "secret".to_owned())
+                .is_err()
+        );
+        assert!(
+            SupplementalCredentialRecord::new(context(), "key".to_owned(), String::new()).is_err()
+        );
     }
 
     #[test]
@@ -245,7 +245,7 @@ mod tests {
         tampered.connection_id = Uuid::from_bytes([8; 16]);
         assert!(record.validate_context(&tampered).is_err());
         let mut tampered = context();
-        tampered.prefix = "hfdrive/other".to_owned();
+        tampered.prefix = ".hfdrive/probes/2f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f".to_owned();
         assert!(record.validate_context(&tampered).is_err());
     }
 

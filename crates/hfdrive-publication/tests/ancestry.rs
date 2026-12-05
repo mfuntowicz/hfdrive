@@ -57,7 +57,9 @@ struct Source {
 
 impl Source {
     fn new() -> Self {
-        Self { remote: Remote::new() }
+        Self {
+            remote: Remote::new(),
+        }
     }
 
     fn seed(&self, commit: &CommitV1) {
@@ -100,7 +102,10 @@ async fn walk(
 ) -> Result<AncestryProgress, PublicationError> {
     let cancel = CancellationToken::new();
     let lease = common::lease();
-    ancestry::walk_ancestry(source, &lease, workspace, cursor, &goal, stop, bounds, &cancel).await
+    ancestry::walk_ancestry(
+        source, &lease, workspace, cursor, &goal, stop, bounds, &cancel,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -113,7 +118,10 @@ async fn bounded_walk_pauses_and_resumes_without_losing_accounting() {
     }
     let tip = chain[chain.len() - 1].commit_id;
     let candidate = chain[0].commit_id;
-    let goal = AncestryGoal { candidate: Some(candidate), operations: Vec::new() };
+    let goal = AncestryGoal {
+        candidate: Some(candidate),
+        operations: Vec::new(),
+    };
 
     // The bound stops the search before the chain is consumed; the cursor
     // resumes exactly where the walk paused.
@@ -123,14 +131,20 @@ async fn bounded_walk_pauses_and_resumes_without_losing_accounting() {
         AncestryCursor::begin(tip),
         goal.clone(),
         AncestryStop::CandidateOrComplete,
-        AncestryBounds { max_commits: 3, max_bytes: 1024 * 1024 },
+        AncestryBounds {
+            max_commits: 3,
+            max_bytes: 1024 * 1024,
+        },
     )
     .await
     .unwrap();
     let AncestryProgress::Paused { cursor, matches } = &first else {
         panic!("the bound must pause before reaching the candidate: {first:?}");
     };
-    assert!(matches.is_empty(), "no goal location exists in the first segment");
+    assert!(
+        matches.is_empty(),
+        "no goal location exists in the first segment"
+    );
     assert_eq!(cursor.scanned, 3);
 
     let second = walk(
@@ -171,7 +185,10 @@ async fn partial_workflow_chunk_is_not_mistaken_for_completion() {
         &source,
         workspace,
         AncestryCursor::begin(chain[1].commit_id),
-        AncestryGoal { candidate: Some(candidate_id), operations: operations.to_vec() },
+        AncestryGoal {
+            candidate: Some(candidate_id),
+            operations: operations.to_vec(),
+        },
         AncestryStop::CandidateOrComplete,
         AncestryBounds::default(),
     )
@@ -182,8 +199,15 @@ async fn partial_workflow_chunk_is_not_mistaken_for_completion() {
     };
     assert_eq!(matches.len(), 1, "only the landed operation is located");
     assert_eq!(matches[0].commit_id, chain[1].commit_id);
-    assert_eq!(matches[0].operations, vec![landed], "partial workflows never report the pending half");
-    assert!(!matches[0].is_candidate, "the candidate itself was not published");
+    assert_eq!(
+        matches[0].operations,
+        vec![landed],
+        "partial workflows never report the pending half"
+    );
+    assert!(
+        !matches[0].is_candidate,
+        "the candidate itself was not published"
+    );
 }
 
 #[tokio::test]
@@ -200,7 +224,10 @@ async fn first_match_stops_at_the_first_operation_location() {
         &source,
         workspace,
         AncestryCursor::begin(chain[2].commit_id),
-        AncestryGoal { candidate: None, operations: vec![landed] },
+        AncestryGoal {
+            candidate: None,
+            operations: vec![landed],
+        },
         AncestryStop::FirstMatch,
         AncestryBounds::default(),
     )
@@ -217,13 +244,19 @@ async fn first_match_stops_at_the_first_operation_location() {
         &source,
         workspace,
         AncestryCursor::begin(chain[2].commit_id),
-        AncestryGoal { candidate: None, operations: vec![OperationId::new()] },
+        AncestryGoal {
+            candidate: None,
+            operations: vec![OperationId::new()],
+        },
         AncestryStop::FirstMatch,
         AncestryBounds::default(),
     )
     .await
     .unwrap();
-    assert!(absent.matches().is_empty(), "an unlocated operation yields no match");
+    assert!(
+        absent.matches().is_empty(),
+        "an unlocated operation yields no match"
+    );
 }
 
 #[tokio::test]
@@ -241,7 +274,10 @@ async fn chain_with_repeated_commit_is_corruption() {
         &source,
         workspace,
         AncestryCursor::begin(chain[1].commit_id),
-        AncestryGoal { candidate: None, operations: Vec::new() },
+        AncestryGoal {
+            candidate: None,
+            operations: Vec::new(),
+        },
         AncestryStop::FirstMatch,
         AncestryBounds::default(),
     )
@@ -261,12 +297,18 @@ async fn missing_referenced_commit_is_retryable_not_deletion() {
         &source,
         workspace,
         AncestryCursor::begin(chain[1].commit_id),
-        AncestryGoal { candidate: None, operations: Vec::new() },
+        AncestryGoal {
+            candidate: None,
+            operations: Vec::new(),
+        },
         AncestryStop::FirstMatch,
         AncestryBounds::default(),
     )
     .await;
-    assert!(matches!(outcome, Err(PublicationError::RemoteContentUnavailable)));
+    assert!(matches!(
+        outcome,
+        Err(PublicationError::RemoteContentUnavailable)
+    ));
 }
 
 #[tokio::test]
@@ -285,7 +327,10 @@ async fn cancellation_is_exact_and_discards_partial_progress() {
         &lease,
         workspace,
         AncestryCursor::begin(chain[2].commit_id),
-        &AncestryGoal { candidate: None, operations: Vec::new() },
+        &AncestryGoal {
+            candidate: None,
+            operations: Vec::new(),
+        },
         AncestryStop::FirstMatch,
         AncestryBounds::default(),
         &cancel,
@@ -304,8 +349,9 @@ async fn load_commit_enforces_key_workspace_and_record_validity() {
     let cancel = CancellationToken::new();
 
     // Exact key/body agreement is validated by `load_commit`.
-    let loaded =
-        ancestry::load_commit(&source, &lease, workspace, chain[0].commit_id, &cancel).await.unwrap();
+    let loaded = ancestry::load_commit(&source, &lease, workspace, chain[0].commit_id, &cancel)
+        .await
+        .unwrap();
     assert_eq!(loaded.commit_id, chain[0].commit_id);
 
     // A record for another workspace is a binding mismatch, never trusted.
@@ -320,11 +366,11 @@ async fn load_commit_enforces_key_workspace_and_record_validity() {
     assert!(matches!(foreign, Err(PublicationError::BindingMismatch)));
 
     // A corrupt record is a contract violation, never an absence.
-    source
-        .remote
-        .lock()
-        .unwrap()
-        .seed(&format!("commits/{}.json", chain[0].commit_id), b"{".to_vec());
-    let corrupt = ancestry::load_commit(&source, &lease, workspace, chain[0].commit_id, &cancel).await;
+    source.remote.lock().unwrap().seed(
+        &format!("commits/{}.json", chain[0].commit_id),
+        b"{".to_vec(),
+    );
+    let corrupt =
+        ancestry::load_commit(&source, &lease, workspace, chain[0].commit_id, &cancel).await;
     assert!(matches!(corrupt, Err(PublicationError::InvalidResponse)));
 }

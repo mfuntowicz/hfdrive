@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -25,8 +26,8 @@ use hfdrive_core::ids::{
 };
 use hfdrive_core::storage::{
     BucketBinding, BucketId, BucketName, ByteRange, DriveBinding, ImmutableKey, Namespace,
-    ObjectRef, OwnerId, OwnerKind, PayloadKey, RelativeKey, RemotePrefix, Sha256Digest,
-    StableSnapshot, XetFileId,
+    ObjectRef, OrdinaryPath, OwnerId, OwnerKind, PayloadKey, RelativeKey, RemotePrefix,
+    Sha256Digest, StableSnapshot, XetFileId,
 };
 use hfdrive_hf::wire_budget::{BudgetConfig, WireBudget};
 use hfdrive_hf::{
@@ -35,12 +36,13 @@ use hfdrive_hf::{
 };
 use hfdrive_publication::binding::{AccountIdentity, PublicationBinding};
 use hfdrive_publication::coordinator::{
-    decode_head, HeadVersion, PublicationCandidate, PublicationCoordinator, PublicationNative,
-    PublicationStore, RangeSource, UploadEvidence,
+    HeadVersion, PublicationCandidate, PublicationCoordinator, PublicationNative, PublicationStore,
+    RangeSource, UploadEvidence, decode_head,
 };
 use hfdrive_publication::probe::{ProbeJournal, ProbeTransport};
 use hfdrive_publication::transport::{
-    BoundedRecord, MetadataRecord, ProbeKey, ProbeRecord, MAX_PROBE_RECORD_BYTES,
+    BoundedRecord, MAX_PROBE_RECORD_BYTES, MetadataRecord, OrdinaryChunks, OrdinaryObservation,
+    OrdinaryTransport, OrdinaryWrite, ProbeKey, ProbeRecord, verify_ordinary,
 };
 use hfdrive_publication::{OpaqueEtag, PublicationError, PublishOutcome};
 use hfdrive_state::{ProbeKeyRecord, ProbeKeyState, StateError};
@@ -78,6 +80,13 @@ pub struct Remote {
     pub s3_reads: u64,
     /// S3 write transactions observed.
     pub s3_writes: u64,
+    /// The exact precondition of every write that reached the remote, in
+    /// order. Every write is guarded (`If-None-Match: *` or `If-Match`);
+    /// there is no unguarded write path in the fixture.
+    pub write_guards: Vec<String>,
+    /// Withhold destination evidence from the next otherwise successful write
+    /// (a 200 answer that does not identify the destination).
+    pub strip_next_write_etag: bool,
 }
 
 impl Remote {
@@ -95,6 +104,13 @@ impl Remote {
         let tag = self.tag();
         self.objects.insert(key.to_owned(), bytes);
         self.etags.insert(key.to_owned(), tag);
+    }
+
+    /// Seeds exact bytes under an explicit raw validator — including shapes a
+    /// real answer must never be trusted with (weak, unquoted, missing).
+    pub fn seed_with_etag(&mut self, key: &str, bytes: Vec<u8>, raw_etag: String) {
+        self.objects.insert(key.to_owned(), bytes);
+        self.etags.insert(key.to_owned(), raw_etag);
     }
 
     pub fn keys_owned(&self) -> impl Iterator<Item = String> + '_ {
@@ -116,6 +132,7 @@ impl Remote {
     /// Exact `If-None-Match: *` create.
     pub fn create(&mut self, key: &str, bytes: Vec<u8>) -> PublishOutcome {
         self.s3_writes += 1;
+        self.write_guards.push("If-None-Match: *".to_owned());
         if self.objects.contains_key(key) {
             return PublishOutcome::PreconditionFailed;
         }
@@ -130,6 +147,7 @@ impl Remote {
     /// Exact `If-Match` replace.
     pub fn replace(&mut self, key: &str, expected: &str, bytes: Vec<u8>) -> PublishOutcome {
         self.s3_writes += 1;
+        self.write_guards.push(format!("If-Match: {expected}"));
         match self.etags.get(key) {
             Some(current) if current == expected => {
                 self.seed(key, bytes);
@@ -195,7 +213,9 @@ impl TokenSource for FixtureTokens {
 }
 
 pub fn lease() -> NativeLease {
-    let tokens = Arc::new(FixtureTokens { authority: AuthorizationAuthority::new(account(), 1) });
+    let tokens = Arc::new(FixtureTokens {
+        authority: AuthorizationAuthority::new(account(), 1),
+    });
     NativeApi::new(tokens, account(), "https://huggingface.co".to_owned())
         .unwrap()
         .capture_lease()
@@ -220,7 +240,7 @@ pub fn drive_binding() -> DriveBinding {
             owner_kind: OwnerKind::Personal,
             owner_namespace: Namespace::new("alice".to_owned()).unwrap(),
         },
-        prefix: RemotePrefix::new("hfdrive/work".to_owned()).unwrap(),
+        prefix: RemotePrefix::new(".hfdrive".to_owned()).unwrap(),
         workspace_id: workspace_id(),
     }
 }
@@ -231,8 +251,14 @@ pub fn identity() -> (String, String) {
 
 pub fn binding() -> PublicationBinding {
     let (issuer, subject) = identity();
-    PublicationBinding::new(&drive_binding(), &AccountIdentity { issuer: &issuer, subject: &subject })
-        .unwrap()
+    PublicationBinding::new(
+        &drive_binding(),
+        &AccountIdentity {
+            issuer: &issuer,
+            subject: &subject,
+        },
+    )
+    .unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -275,10 +301,17 @@ impl PublicationStore for FixtureStore {
     ) -> impl Future<Output = Result<HeadVersion, PublicationError>> + Send {
         async move {
             let key = self.binding.head_key().as_str().to_owned();
-            let (body, etag) =
-                self.remote.lock().unwrap().get(&key).ok_or(PublicationError::Absent)?;
+            let (body, etag) = self
+                .remote
+                .lock()
+                .unwrap()
+                .get(&key)
+                .ok_or(PublicationError::Absent)?;
             let head = decode_head(&body)?;
-            Ok(HeadVersion { head, etag: OpaqueEtag::new(etag)? })
+            Ok(HeadVersion {
+                head,
+                etag: OpaqueEtag::new(etag)?,
+            })
         }
     }
 
@@ -318,8 +351,12 @@ impl PublicationStore for FixtureStore {
     ) -> impl Future<Output = Result<BoundedRecord, PublicationError>> + Send {
         async move {
             let key = metadata_key(&self.binding, record);
-            let (body, etag) =
-                self.remote.lock().unwrap().get(&key).ok_or(PublicationError::Absent)?;
+            let (body, etag) = self
+                .remote
+                .lock()
+                .unwrap()
+                .get(&key)
+                .ok_or(PublicationError::Absent)?;
             let etag = OpaqueEtag::new(etag)?;
             Ok(BoundedRecord::from_parts(etag, Bytes::from(body)))
         }
@@ -543,10 +580,15 @@ impl PublicationNative for FixtureNative {
                 .get(&object.key.upload_id())
                 .cloned()
                 .ok_or(NativeError::RemoteContentUnavailable)?;
-            range.validate_for(bytes.len() as u64).map_err(|_| NativeError::InvalidRange)?;
+            range
+                .validate_for(bytes.len() as u64)
+                .map_err(|_| NativeError::InvalidRange)?;
             let start = range.start() as usize;
             let end = range.end_exclusive() as usize;
-            Ok(FixtureRanges { bytes: bytes[start..end].to_vec(), offset: 0 })
+            Ok(FixtureRanges {
+                bytes: bytes[start..end].to_vec(),
+                offset: 0,
+            })
         }
     }
 }
@@ -562,11 +604,15 @@ pub struct FixtureProbeTransport {
 
 impl FixtureProbeTransport {
     pub fn new(remote: Arc<Mutex<Remote>>, run_id: GenerationId) -> Self {
-        Self { remote, run_id: *run_id.as_uuid() }
+        Self {
+            remote,
+            run_id: *run_id.as_uuid(),
+        }
     }
 
     fn owned(&self, key: &ProbeKey) -> Result<(), PublicationError> {
-        if key.run_id() == self.run_id {
+        if key.run_id() == self.run_id && ProbeKey::owned_name(self.run_id, key.as_str()).is_some()
+        {
             Ok(())
         } else {
             Err(PublicationError::KeyOutOfScope)
@@ -593,7 +639,10 @@ impl ProbeTransport for FixtureProbeTransport {
             if body.len() > max_bytes {
                 return Err(PublicationError::RecordTooLarge);
             }
-            Ok(BoundedRecord::from_parts(OpaqueEtag::new(etag)?, Bytes::from(body)))
+            Ok(BoundedRecord::from_parts(
+                OpaqueEtag::new(etag)?,
+                Bytes::from(body),
+            ))
         }
     }
 
@@ -606,7 +655,11 @@ impl ProbeTransport for FixtureProbeTransport {
     ) -> impl Future<Output = Result<PublishOutcome, PublicationError>> + Send {
         async move {
             self.owned(key)?;
-            Ok(self.remote.lock().unwrap().create(key.as_str(), body.as_bytes().to_vec()))
+            Ok(self
+                .remote
+                .lock()
+                .unwrap()
+                .create(key.as_str(), body.as_bytes().to_vec()))
         }
     }
 
@@ -621,7 +674,11 @@ impl ProbeTransport for FixtureProbeTransport {
         let expected = expected.as_str().to_owned();
         async move {
             self.owned(key)?;
-            Ok(self.remote.lock().unwrap().replace(key.as_str(), &expected, body.as_bytes().to_vec()))
+            Ok(self.remote.lock().unwrap().replace(
+                key.as_str(),
+                &expected,
+                body.as_bytes().to_vec(),
+            ))
         }
     }
 
@@ -749,9 +806,15 @@ pub fn initial_candidate(bind: &PublicationBinding) -> PublicationCandidate {
         root_item_id,
         commit_id: commit.commit_id,
         generation: GenerationId::new(),
-        required_features: Vec::new(),
+        required_features: hfdrive_core::format::required_features(),
     };
-    PublicationCandidate { head, commit, versions: Vec::new(), catalog: publish_set, payloads: Vec::new() }
+    PublicationCandidate {
+        head,
+        commit,
+        versions: Vec::new(),
+        catalog: publish_set,
+        payloads: Vec::new(),
+    }
 }
 
 /// A candidate advancing `base` with one fresh operation and the unchanged
@@ -781,7 +844,7 @@ pub fn next_candidate(
         root_item_id: base.head.root_item_id,
         commit_id: commit.commit_id,
         generation: GenerationId::new(),
-        required_features: Vec::new(),
+        required_features: hfdrive_core::format::required_features(),
     };
     let catalog = PublishSet {
         root: catalog::CatalogRoot::from_digest(catalog_root),
@@ -789,7 +852,13 @@ pub fn next_candidate(
         reused_pages: 0,
         loaded_pages: 0,
     };
-    PublicationCandidate { head, commit, versions: Vec::new(), catalog, payloads: Vec::new() }
+    PublicationCandidate {
+        head,
+        commit,
+        versions: Vec::new(),
+        catalog,
+        payloads: Vec::new(),
+    }
 }
 
 pub struct Fixture {
@@ -800,10 +869,16 @@ pub struct Fixture {
 impl Fixture {
     pub fn new() -> Self {
         let remote = Remote::new();
-        let coordinator =
-            PublicationCoordinator::new(binding(), FixtureNative::new(remote.clone()), FixtureStore::new(remote.clone()))
-                .unwrap();
-        Self { remote, coordinator }
+        let coordinator = PublicationCoordinator::new(
+            binding(),
+            FixtureNative::new(remote.clone()),
+            FixtureStore::new(remote.clone()),
+        )
+        .unwrap();
+        Self {
+            remote,
+            coordinator,
+        }
     }
 
     pub fn cancel() -> CancellationToken {
@@ -818,8 +893,213 @@ pub async fn initialize_base(fixture: &Fixture) -> (HeadVersion, Sha256Digest) {
     let bind = binding();
     let candidate = initial_candidate(&bind);
     let catalog_root = candidate.catalog.root.digest();
-    let outcome = fixture.coordinator.initialize_if_absent(candidate, &cancel).await.unwrap();
-    assert!(matches!(outcome, hfdrive_publication::coordinator::InitOutcome::Committed(_)));
-    let base = fixture.coordinator.read_head_with_etag(&cancel).await.unwrap().unwrap();
+    let outcome = fixture
+        .coordinator
+        .initialize_if_absent(candidate, &cancel)
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        hfdrive_publication::coordinator::InitOutcome::Committed(_)
+    ));
+    let base = fixture
+        .coordinator
+        .read_head_with_etag(&cancel)
+        .await
+        .unwrap()
+        .unwrap();
     (base, catalog_root)
+}
+
+// ---------------------------------------------------------------------------
+// Fixture ordinary-object transport: exact guarded semantics over the
+// in-memory remote, with explicit fault injection. Production wires
+// `S3Transport` through the same [`OrdinaryTransport`] seam.
+// ---------------------------------------------------------------------------
+
+/// Reads exactly the captured bytes of one stable snapshot. A capture file
+/// that no longer holds its recorded bytes fails before anything is
+/// dispatched — mirroring the production build refusal — and is never
+/// rewritten, re-captured or trusted.
+fn read_snapshot(source: &StableSnapshot) -> Result<Vec<u8>, PublicationError> {
+    let bytes = std::fs::read(&source.path).map_err(|_| PublicationError::Transport)?;
+    if (bytes.len() as u64) < source.size {
+        return Err(PublicationError::Transport);
+    }
+    Ok(bytes[..source.size as usize].to_vec())
+}
+
+pub struct FixtureOrdinary {
+    pub remote: Arc<Mutex<Remote>>,
+    /// Fault: report the full observation but deliver one byte less than the
+    /// observed size (a body that does not match its destination evidence).
+    pub short_read: bool,
+}
+
+impl FixtureOrdinary {
+    pub fn new(remote: Arc<Mutex<Remote>>) -> Self {
+        Self {
+            remote,
+            short_read: false,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Remote> {
+        self.remote.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+pub struct FixtureOrdinaryRead {
+    observed: OrdinaryObservation,
+    content: Bytes,
+    offset: usize,
+    chunk_bound: usize,
+}
+
+impl OrdinaryChunks for FixtureOrdinaryRead {
+    fn observed(&self) -> &OrdinaryObservation {
+        &self.observed
+    }
+
+    fn next_chunk(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> impl Future<Output = Result<Option<Bytes>, PublicationError>> + Send {
+        async move {
+            if cancel.is_cancelled() {
+                return Err(PublicationError::Cancelled);
+            }
+            if self.offset >= self.content.len() {
+                return Ok(None);
+            }
+            let end = (self.offset + self.chunk_bound).min(self.content.len());
+            let piece = self.content.slice(self.offset..end);
+            self.offset = end;
+            Ok(Some(piece))
+        }
+    }
+}
+
+impl OrdinaryTransport for FixtureOrdinary {
+    type Read = FixtureOrdinaryRead;
+
+    fn observe(
+        &self,
+        _lease: &NativeLease,
+        key: &OrdinaryPath,
+        cancel: &CancellationToken,
+    ) -> impl Future<Output = Result<OrdinaryObservation, PublicationError>> + Send {
+        async move {
+            if cancel.is_cancelled() {
+                return Err(PublicationError::Cancelled);
+            }
+            let Some((bytes, raw)) = self.lock().get(key.as_str()) else {
+                return Err(PublicationError::Absent);
+            };
+            OrdinaryObservation::from_head(key.clone(), Some(bytes.len() as i64), Some(raw))
+        }
+    }
+
+    fn open(
+        &self,
+        _lease: &NativeLease,
+        key: &OrdinaryPath,
+        chunk_bound: NonZeroUsize,
+        cancel: &CancellationToken,
+    ) -> impl Future<Output = Result<Self::Read, PublicationError>> + Send {
+        async move {
+            if cancel.is_cancelled() {
+                return Err(PublicationError::Cancelled);
+            }
+            let Some((bytes, raw)) = self.lock().get(key.as_str()) else {
+                return Err(PublicationError::Absent);
+            };
+            let observed =
+                OrdinaryObservation::from_head(key.clone(), Some(bytes.len() as i64), Some(raw))?;
+            let mut content = Bytes::from(bytes);
+            if self.short_read {
+                content = content.slice(..content.len().saturating_sub(1));
+            }
+            Ok(FixtureOrdinaryRead {
+                observed,
+                content,
+                offset: 0,
+                chunk_bound: chunk_bound.get(),
+            })
+        }
+    }
+
+    fn create(
+        &self,
+        _lease: &NativeLease,
+        key: &OrdinaryPath,
+        source: &StableSnapshot,
+        cancel: &CancellationToken,
+    ) -> impl Future<Output = Result<OrdinaryWrite, PublicationError>> + Send {
+        async move {
+            if cancel.is_cancelled() {
+                return Err(PublicationError::Cancelled);
+            }
+            let bytes = read_snapshot(source)?;
+            let outcome = self.lock().create(key.as_str(), bytes);
+            Ok(self.answer(key, source, outcome))
+        }
+    }
+
+    fn replace(
+        &self,
+        _lease: &NativeLease,
+        key: &OrdinaryPath,
+        source: &StableSnapshot,
+        expected: &OpaqueEtag,
+        cancel: &CancellationToken,
+    ) -> impl Future<Output = Result<OrdinaryWrite, PublicationError>> + Send {
+        async move {
+            if cancel.is_cancelled() {
+                return Err(PublicationError::Cancelled);
+            }
+            let bytes = read_snapshot(source)?;
+            let outcome = self.lock().replace(key.as_str(), expected.as_str(), bytes);
+            Ok(self.answer(key, source, outcome))
+        }
+    }
+}
+
+impl FixtureOrdinary {
+    /// Builds the write answer exactly like production: destination evidence
+    /// only from a committed answer that identified the destination with a
+    /// strong validator, never from an unmatched one.
+    fn answer(
+        &self,
+        key: &OrdinaryPath,
+        source: &StableSnapshot,
+        outcome: PublishOutcome,
+    ) -> OrdinaryWrite {
+        let mut remote = self.lock();
+        let strip = std::mem::take(&mut remote.strip_next_write_etag);
+        let evidence = if outcome == PublishOutcome::Committed && !strip {
+            remote
+                .etag(key.as_str())
+                .and_then(|raw| OpaqueEtag::new(raw).ok())
+                .map(|etag| OrdinaryObservation::from_parts(key.clone(), source.size, etag))
+        } else {
+            None
+        };
+        drop(remote);
+        OrdinaryWrite::from_answer(outcome, evidence)
+    }
+}
+
+/// Builds a flushed stable capture of exactly `bytes` in `dir` and returns it
+/// with the capture record the transport streams from.
+pub fn stable_snapshot(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> StableSnapshot {
+    let path = dir.path().join(name);
+    std::fs::write(&path, bytes).unwrap();
+    StableSnapshot {
+        snapshot_id: hfdrive_core::ids::SnapshotId::new(),
+        upload_id: hfdrive_core::ids::UploadId::new(),
+        path,
+        size: bytes.len() as u64,
+        sha256: Sha256Digest::of(bytes),
+    }
 }

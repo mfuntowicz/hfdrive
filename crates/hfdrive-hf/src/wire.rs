@@ -6,8 +6,8 @@ use hfdrive_core::{
     ids::WorkspaceId,
     storage::{BucketId, Namespace, RelativeKey, XetFileId},
 };
-use reqwest::header::HeaderMap;
 use reqwest::Url;
+use reqwest::header::HeaderMap;
 use std::str::FromStr;
 
 use crate::NativeError;
@@ -33,12 +33,25 @@ impl BucketSummaryWire {
     /// Parse one listing/info record, validating `_id`, `id` (`ns/name`) and
     /// the owner namespace against what the caller selected. A display-name
     /// mismatch is [`NativeError::IdentityMismatch`], never silently accepted.
-    pub fn parse(value: &serde_json::Value, expected_namespace: &str, expected_name: Option<&str>) -> Result<Self, NativeError> {
+    pub fn parse(
+        value: &serde_json::Value,
+        expected_namespace: &str,
+        expected_name: Option<&str>,
+    ) -> Result<Self, NativeError> {
         let obj = value.as_object().ok_or(NativeError::InvalidResponse)?;
-        let raw_id = obj.get("_id").and_then(|v| v.as_str()).ok_or(NativeError::InvalidResponse)?;
-        let bucket_id = BucketId::new(raw_id.to_owned()).map_err(|_| NativeError::InvalidResponse)?;
-        let wire_id = obj.get("id").and_then(|v| v.as_str()).ok_or(NativeError::InvalidResponse)?;
-        let (owner, name) = wire_id.split_once('/').ok_or(NativeError::InvalidResponse)?;
+        let raw_id = obj
+            .get("_id")
+            .and_then(|v| v.as_str())
+            .ok_or(NativeError::InvalidResponse)?;
+        let bucket_id =
+            BucketId::new(raw_id.to_owned()).map_err(|_| NativeError::InvalidResponse)?;
+        let wire_id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or(NativeError::InvalidResponse)?;
+        let (owner, name) = wire_id
+            .split_once('/')
+            .ok_or(NativeError::InvalidResponse)?;
         if owner != expected_namespace {
             return Err(NativeError::IdentityMismatch);
         }
@@ -51,9 +64,18 @@ impl BucketSummaryWire {
             bucket_id,
             name: name.to_owned(),
             owner_namespace: owner.to_owned(),
-            private: obj.get("private").and_then(|v| v.as_bool()).unwrap_or(false),
-            created_at: obj.get("createdAt").and_then(|v| v.as_str()).map(str::to_owned),
-            updated_at: obj.get("updatedAt").and_then(|v| v.as_str()).map(str::to_owned),
+            private: obj
+                .get("private")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            created_at: obj
+                .get("createdAt")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            updated_at: obj
+                .get("updatedAt")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
             size: obj.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
             total_files: obj.get("totalFiles").and_then(|v| v.as_u64()).unwrap_or(0),
         })
@@ -73,14 +95,32 @@ pub struct BatchResponseWire {
 impl BatchResponseWire {
     pub fn parse(value: serde_json::Value, sent: usize) -> Result<Self, NativeError> {
         let obj = value.as_object().ok_or(NativeError::InvalidResponse)?;
-        let success = obj.get("success").and_then(|v| v.as_bool()).ok_or(NativeError::InvalidResponse)?;
-        let processed = obj.get("processed").and_then(|v| v.as_u64()).ok_or(NativeError::InvalidResponse)?;
-        let succeeded = obj.get("succeeded").and_then(|v| v.as_u64()).ok_or(NativeError::InvalidResponse)?;
-        let failed_raw = obj.get("failed").and_then(|v| v.as_array()).ok_or(NativeError::InvalidResponse)?;
+        let success = obj
+            .get("success")
+            .and_then(|v| v.as_bool())
+            .ok_or(NativeError::InvalidResponse)?;
+        let processed = obj
+            .get("processed")
+            .and_then(|v| v.as_u64())
+            .ok_or(NativeError::InvalidResponse)?;
+        let succeeded = obj
+            .get("succeeded")
+            .and_then(|v| v.as_u64())
+            .ok_or(NativeError::InvalidResponse)?;
+        let failed_raw = obj
+            .get("failed")
+            .and_then(|v| v.as_array())
+            .ok_or(NativeError::InvalidResponse)?;
         let mut failed = Vec::with_capacity(failed_raw.len());
         for item in failed_raw {
-            let path = item.get("path").and_then(|v| v.as_str()).ok_or(NativeError::InvalidResponse)?;
-            let error = item.get("error").and_then(|v| v.as_str()).unwrap_or("operation failed");
+            let path = item
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or(NativeError::InvalidResponse)?;
+            let error = item
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("operation failed");
             failed.push((path.to_owned(), NativeError::detail(error)));
         }
         if processed != sent as u64
@@ -89,7 +129,11 @@ impl BatchResponseWire {
         {
             return Err(NativeError::InvalidResponse);
         }
-        Ok(Self { success, succeeded, failed })
+        Ok(Self {
+            success,
+            succeeded,
+            failed,
+        })
     }
 }
 
@@ -110,11 +154,21 @@ pub struct TreeEntryWire {
 impl TreeEntryWire {
     pub fn parse(value: &serde_json::Value) -> Result<Self, NativeError> {
         let obj = value.as_object().ok_or(NativeError::InvalidResponse)?;
-        let kind = obj.get("type").and_then(|v| v.as_str()).ok_or(NativeError::InvalidResponse)?;
-        let path = obj.get("path").and_then(|v| v.as_str()).ok_or(NativeError::InvalidResponse)?.to_owned();
+        let kind = obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .ok_or(NativeError::InvalidResponse)?;
+        let path = obj
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or(NativeError::InvalidResponse)?
+            .to_owned();
         let (is_file, size, xet_hash) = match kind {
             "file" => {
-                let size = obj.get("size").and_then(|v| v.as_u64()).ok_or(NativeError::InvalidResponse)?;
+                let size = obj
+                    .get("size")
+                    .and_then(|v| v.as_u64())
+                    .ok_or(NativeError::InvalidResponse)?;
                 let hash_raw = obj.get("xetHash").and_then(|v| v.as_str()).unwrap_or("");
                 (true, size, XetFileId::new(hash_raw.to_owned()).ok())
             }
@@ -127,7 +181,10 @@ impl TreeEntryWire {
             size,
             xet_hash,
             mtime: obj.get("mtime").and_then(|v| v.as_str()).map(str::to_owned),
-            uploaded_at: obj.get("uploadedAt").and_then(|v| v.as_str()).map(str::to_owned),
+            uploaded_at: obj
+                .get("uploadedAt")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
         })
     }
 }
@@ -137,11 +194,15 @@ impl TreeEntryWire {
 /// HEAD, which workspace does it name, and is it too big to read safely".
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HeadFormat {
-    /// `format == "hfdrive"`, integer `schema_version == 1`, empty
-    /// `required_features`, parseable `workspace_id`.
+    /// `format == "hfdrive"`, integer `schema_version == 1`, exactly the
+    /// required `required_features` list (`bucket-tree-v1`; see
+    /// `hfdrive_core::format::required_features`), and a parseable
+    /// `workspace_id`.
     V1 { workspace_id: WorkspaceId },
-    /// Recognizable HF Drive record from a newer schema or with required
-    /// features this build cannot satisfy. Never treated as empty/initializable.
+    /// Recognizable HF Drive record from a newer schema, or with a
+    /// `required_features` list other than the required one — including the
+    /// empty list an older managed-only writer published. Never dispatched and
+    /// never treated as empty/initializable.
     Newer { schema_version: u64 },
     /// Not an HF Drive managed HEAD record at all.
     Foreign,
@@ -157,7 +218,10 @@ pub struct HeadRecord {
 /// Classify a bounded HEAD record body. Never invents a workspace identity.
 pub fn parse_head_record(bytes: &[u8]) -> HeadRecord {
     let format = classify_head(bytes);
-    HeadRecord { bytes: bytes::Bytes::copy_from_slice(bytes), format }
+    HeadRecord {
+        bytes: bytes::Bytes::copy_from_slice(bytes),
+        format,
+    }
 }
 
 fn classify_head(bytes: &[u8]) -> HeadFormat {
@@ -173,25 +237,47 @@ fn classify_head(bytes: &[u8]) -> HeadFormat {
     let Some(schema) = obj.get("schema_version").and_then(|v| v.as_u64()) else {
         return HeadFormat::Foreign;
     };
-    let required = obj.get("required_features").and_then(|v| v.as_array());
-    let needs_newer = required.is_some_and(|f| !f.is_empty());
-    if schema != 1 || needs_newer {
-        return HeadFormat::Newer { schema_version: schema };
-    }
     let Some(raw_workspace) = obj.get("workspace_id").and_then(|v| v.as_str()) else {
         return HeadFormat::Foreign;
     };
-    match WorkspaceId::from_str(raw_workspace) {
-        Ok(workspace_id) => HeadFormat::V1 { workspace_id },
-        Err(_) => HeadFormat::Foreign,
+    let Ok(workspace_id) = WorkspaceId::from_str(raw_workspace) else {
+        return HeadFormat::Foreign;
+    };
+    // Only the exact required feature list names the layout this build
+    // dispatches. An empty list (an older managed-only writer), a missing
+    // member, or any other list is recognizable HF Drive but never
+    // dispatchable and never treated as empty/initializable.
+    let exact_features = obj
+        .get("required_features")
+        .and_then(|v| v.as_array())
+        .is_some_and(|found| {
+            let expected = hfdrive_core::format::required_features();
+            found.len() == expected.len()
+                && found
+                    .iter()
+                    .zip(expected)
+                    .all(|(found, expected)| found.as_str() == Some(expected.as_str()))
+        });
+    if schema != 1 || !exact_features {
+        return HeadFormat::Newer {
+            schema_version: schema,
+        };
     }
+    HeadFormat::V1 { workspace_id }
 }
 
 /// Parse the `Link` header's `rel="next"` URL and require it to stay on the API
 /// origin and inside the bucket's API prefix. hf-hub's own pagination follows
 /// any URL the header names; this crate must not.
-pub(crate) fn link_next(headers: &HeaderMap, base: &Url, api_prefix: &str) -> Result<Option<Url>, NativeError> {
-    let Some(raw) = headers.get(reqwest::header::LINK).and_then(|v| v.to_str().ok()) else {
+pub(crate) fn link_next(
+    headers: &HeaderMap,
+    base: &Url,
+    api_prefix: &str,
+) -> Result<Option<Url>, NativeError> {
+    let Some(raw) = headers
+        .get(reqwest::header::LINK)
+        .and_then(|v| v.to_str().ok())
+    else {
         return Ok(None);
     };
     let mut found: Option<String> = None;
@@ -216,7 +302,9 @@ pub(crate) fn link_next(headers: &HeaderMap, base: &Url, api_prefix: &str) -> Re
     let Some(next_raw) = found else {
         return Ok(None);
     };
-    let next = base.join(&next_raw).map_err(|_| NativeError::InvalidResponse)?;
+    let next = base
+        .join(&next_raw)
+        .map_err(|_| NativeError::InvalidResponse)?;
     validate_next(&next, base.as_str(), api_prefix)?;
     Ok(Some(next))
 }
@@ -224,7 +312,11 @@ pub(crate) fn link_next(headers: &HeaderMap, base: &Url, api_prefix: &str) -> Re
 /// Validate a caller-supplied next-page URL (persisted cursor round-trip):
 /// same scheme/host/port as the endpoint, inside the API prefix, no embedded
 /// credentials.
-pub(crate) fn validate_next(next: &Url, endpoint: &str, api_prefix: &str) -> Result<(), NativeError> {
+pub(crate) fn validate_next(
+    next: &Url,
+    endpoint: &str,
+    api_prefix: &str,
+) -> Result<(), NativeError> {
     let base = Url::parse(endpoint).map_err(|_| NativeError::InvalidResponse)?;
     if next.scheme() != base.scheme()
         || next.host_str() != base.host_str()
@@ -240,24 +332,6 @@ pub(crate) fn validate_next(next: &Url, endpoint: &str, api_prefix: &str) -> Res
         return Err(NativeError::InvalidResponse);
     }
     Ok(())
-}
-
-/// Percent-encode a bucket-relative key into a URL path. Each `/`-separated
-/// segment keeps only RFC 3986 unreserved bytes; the separators survive.
-pub(crate) fn encode_key_path(key: &str) -> String {
-    let mut out = String::with_capacity(key.len());
-    for byte in key.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(byte as char),
-            b'/' => out.push('/'),
-            other => {
-                out.push('%');
-                out.push(char::from_digit((other >> 4) as u32, 16).unwrap_or('0').to_ascii_uppercase());
-                out.push(char::from_digit((other & 0x0f) as u32, 16).unwrap_or('0').to_ascii_uppercase());
-            }
-        }
-    }
-    out
 }
 
 /// Validate a wire path as a canonical bucket-relative key. Rejecting is what
@@ -294,7 +368,8 @@ pub(crate) type SseError = eventsource_stream::EventStreamError<reqwest::Error>;
 /// Every encoded body byte of the stream is counted and paced at the download
 /// boundary before the event parser sees it.
 pub(crate) struct SseSource {
-    pub(crate) events: std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<SseEvent, SseError>> + Send>>,
+    pub(crate) events:
+        std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<SseEvent, SseError>> + Send>>,
     pub(crate) activity: std::sync::Arc<std::sync::Mutex<std::time::Instant>>,
 }
 
@@ -322,12 +397,24 @@ where
     }
 }
 
-pub(crate) fn sse_stream(response: reqwest::Response, budget: crate::wire_budget::WireBudget) -> SseSource {
+pub(crate) fn sse_stream(
+    response: reqwest::Response,
+    budget: crate::wire_budget::WireBudget,
+) -> SseSource {
     use eventsource_stream::Eventsource;
     let activity = std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
-    let gated = budget.gate_stream(crate::wire_budget::Direction::Download, response.bytes_stream());
-    let tracked = ActivityStream { inner: gated, activity: activity.clone() };
-    SseSource { events: Box::pin(tracked.eventsource()), activity }
+    let gated = budget.gate_stream(
+        crate::wire_budget::Direction::Download,
+        response.bytes_stream(),
+    );
+    let tracked = ActivityStream {
+        inner: gated,
+        activity: activity.clone(),
+    };
+    SseSource {
+        events: Box::pin(tracked.eventsource()),
+        activity,
+    }
 }
 
 fn event_payload(data: &str) -> Result<serde_json::Value, NativeError> {
@@ -371,7 +458,11 @@ fn bounded_name(raw: &serde_json::Value) -> Result<String, NativeError> {
     Ok(text.to_owned())
 }
 
-fn whoami_entry(value: &serde_json::Value, kind: OwnerKind, expected_type: &str) -> Result<WhoamiOwner, NativeError> {
+fn whoami_entry(
+    value: &serde_json::Value,
+    kind: OwnerKind,
+    expected_type: &str,
+) -> Result<WhoamiOwner, NativeError> {
     let object = value.as_object().ok_or(NativeError::InvalidResponse)?;
     if let Some(raw_type) = object.get("type")
         && raw_type.as_str() != Some(expected_type)
@@ -383,14 +474,20 @@ fn whoami_entry(value: &serde_json::Value, kind: OwnerKind, expected_type: &str)
     // The reported name is only usable as a canonical locator when it passes
     // namespace validation; otherwise the owner stays unresolved.
     let namespace = Namespace::new(display_name.clone()).ok();
-    Ok(WhoamiOwner { owner_id, owner_kind: kind, namespace, display_name })
+    Ok(WhoamiOwner {
+        owner_id,
+        owner_kind: kind,
+        namespace,
+        display_name,
+    })
 }
 
 /// Bounded parse of one whoami-v2 body: the authenticated personal identity
 /// first, then its organization memberships, in service order. A malformed
 /// record rejects the whole response; nothing is guessed or repaired.
 pub(crate) fn parse_whoami_owners(bytes: &[u8]) -> Result<Vec<WhoamiOwner>, NativeError> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| NativeError::InvalidResponse)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| NativeError::InvalidResponse)?;
     let object = value.as_object().ok_or(NativeError::InvalidResponse)?;
     if let Some(raw_type) = object.get("type")
         && raw_type.as_str() != Some("user")
@@ -430,20 +527,38 @@ pub(crate) fn event_cursor(data: &str) -> Result<Option<crate::store::EventCurso
 /// `changes` payload: `{"cursor": ..., "changes": [{path, op, ...}]}`.
 pub(crate) fn event_changes(
     data: &str,
-) -> Result<(Option<crate::store::EventCursor>, Vec<crate::store::NativeChange>), NativeError> {
+) -> Result<
+    (
+        Option<crate::store::EventCursor>,
+        Vec<crate::store::NativeChange>,
+    ),
+    NativeError,
+> {
     use crate::store::{EventCursor, NativeChange};
     let value = event_payload(data)?;
     let cursor = match value.get("cursor").and_then(|v| v.as_str()) {
         Some(raw) => Some(EventCursor::new(raw.to_owned())?),
         None => None,
     };
-    let raw_changes = value.get("changes").and_then(|v| v.as_array()).ok_or(NativeError::InvalidResponse)?;
+    let raw_changes = value
+        .get("changes")
+        .and_then(|v| v.as_array())
+        .ok_or(NativeError::InvalidResponse)?;
     let mut changes = Vec::with_capacity(raw_changes.len());
     for raw in raw_changes {
-        let path = raw.get("path").and_then(|v| v.as_str()).ok_or(NativeError::InvalidResponse)?;
-        let op = raw.get("op").and_then(|v| v.as_str()).and_then(parse_change_op).ok_or(NativeError::InvalidResponse)?;
+        let path = raw
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or(NativeError::InvalidResponse)?;
+        let op = raw
+            .get("op")
+            .and_then(|v| v.as_str())
+            .and_then(parse_change_op)
+            .ok_or(NativeError::InvalidResponse)?;
         let xet_file_id = match raw.get("xetHash").and_then(|v| v.as_str()) {
-            Some(hash) => Some(XetFileId::new(hash.to_owned()).map_err(|_| NativeError::InvalidResponse)?),
+            Some(hash) => {
+                Some(XetFileId::new(hash.to_owned()).map_err(|_| NativeError::InvalidResponse)?)
+            }
             None => None,
         };
         changes.push(NativeChange {
@@ -451,7 +566,10 @@ pub(crate) fn event_changes(
             op,
             size: raw.get("size").and_then(|v| v.as_u64()),
             xet_file_id,
-            uploaded_at: raw.get("uploadedAt").and_then(|v| v.as_str()).map(str::to_owned),
+            uploaded_at: raw
+                .get("uploadedAt")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
             mtime: raw.get("mtime").and_then(|v| v.as_str()).map(str::to_owned),
             mtime_nanos: raw.get("mtimeNanos").and_then(|v| v.as_u64()),
         });
@@ -463,7 +581,10 @@ pub(crate) fn event_changes(
 /// caller must re-list; nothing here is a deletion.
 pub(crate) fn event_reset_reason(data: &str) -> Result<String, NativeError> {
     let value = event_payload(data)?;
-    let reason = value.get("reason").and_then(|v| v.as_str()).ok_or(NativeError::InvalidResponse)?;
+    let reason = value
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .ok_or(NativeError::InvalidResponse)?;
     Ok(NativeError::detail(reason))
 }
 
@@ -478,7 +599,9 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             reqwest::header::LINK,
-            HeaderValue::from_static("<https://evil.example/api/buckets/ns/b/tree?c=1>; rel=\"next\""),
+            HeaderValue::from_static(
+                "<https://evil.example/api/buckets/ns/b/tree?c=1>; rel=\"next\"",
+            ),
         );
         assert!(matches!(
             link_next(&headers, &base, "/api/buckets/ns/b"),
@@ -488,7 +611,9 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             reqwest::header::LINK,
-            HeaderValue::from_static("<https://huggingface.co/api/buckets/other/tree?c=1>; rel=\"next\""),
+            HeaderValue::from_static(
+                "<https://huggingface.co/api/buckets/other/tree?c=1>; rel=\"next\"",
+            ),
         );
         assert!(matches!(
             link_next(&headers, &base, "/api/buckets/ns/b"),
@@ -498,15 +623,24 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             reqwest::header::LINK,
-            HeaderValue::from_static("<https://huggingface.co/api/buckets/ns/b/tree?cursor=2>; rel=\"next\""),
+            HeaderValue::from_static(
+                "<https://huggingface.co/api/buckets/ns/b/tree?cursor=2>; rel=\"next\"",
+            ),
         );
-        let next = link_next(&headers, &base, "/api/buckets/ns/b").unwrap().unwrap();
-        assert_eq!(next.as_str(), "https://huggingface.co/api/buckets/ns/b/tree?cursor=2");
+        let next = link_next(&headers, &base, "/api/buckets/ns/b")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            next.as_str(),
+            "https://huggingface.co/api/buckets/ns/b/tree?cursor=2"
+        );
 
         let mut headers = HeaderMap::new();
         headers.insert(
             reqwest::header::LINK,
-            HeaderValue::from_static("<http://huggingface.co/api/buckets/ns/b/tree?cursor=2>; rel=\"next\""),
+            HeaderValue::from_static(
+                "<http://huggingface.co/api/buckets/ns/b/tree?cursor=2>; rel=\"next\"",
+            ),
         );
         assert!(matches!(
             link_next(&headers, &base, "/api/buckets/ns/b"),
@@ -533,13 +667,30 @@ mod tests {
 
     #[test]
     fn head_records_classify_without_inventing_workspace_ids() {
-        let v1 = br#"{"format":"hfdrive","schema_version":1,"workspace_id":"1f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f","root_item_id":"2f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f","commit_id":"3f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f","generation":"4f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f","required_features":[]}"#;
+        let v1 = br#"{"format":"hfdrive","schema_version":1,"workspace_id":"1f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f","root_item_id":"2f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f","commit_id":"3f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f","generation":"4f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f","required_features":["bucket-tree-v1"]}"#;
         match parse_head_record(v1).format {
             HeadFormat::V1 { workspace_id } => {
-                assert_eq!(workspace_id.to_string(), "1f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f");
+                assert_eq!(
+                    workspace_id.to_string(),
+                    "1f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f"
+                );
             }
             other => panic!("expected v1, got {other:?}"),
         }
+
+        // A v1-shaped record from an older managed-only writer: the empty
+        // feature list is not the required layout and is never dispatched.
+        let old_writer = br#"{"format":"hfdrive","schema_version":1,"workspace_id":"1f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f","required_features":[]}"#;
+        assert!(matches!(
+            parse_head_record(old_writer).format,
+            HeadFormat::Newer { .. }
+        ));
+
+        let missing_features = br#"{"format":"hfdrive","schema_version":1,"workspace_id":"1f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f"}"#;
+        assert!(matches!(
+            parse_head_record(missing_features).format,
+            HeadFormat::Newer { .. }
+        ));
 
         let newer = br#"{"format":"hfdrive","schema_version":2,"workspace_id":"1f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f","required_features":[]}"#;
         assert!(matches!(
@@ -548,13 +699,19 @@ mod tests {
         ));
 
         let featured = br#"{"format":"hfdrive","schema_version":1,"workspace_id":"1f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f","required_features":["encryption"]}"#;
-        assert!(matches!(parse_head_record(featured).format, HeadFormat::Newer { .. }));
+        assert!(matches!(
+            parse_head_record(featured).format,
+            HeadFormat::Newer { .. }
+        ));
 
         let foreign = br#"{"format":"other","schema_version":1}"#;
         assert_eq!(parse_head_record(foreign).format, HeadFormat::Foreign);
 
         let missing_workspace = br#"{"format":"hfdrive","schema_version":1}"#;
-        assert_eq!(parse_head_record(missing_workspace).format, HeadFormat::Foreign);
+        assert_eq!(
+            parse_head_record(missing_workspace).format,
+            HeadFormat::Foreign
+        );
 
         let bad_uuid = br#"{"format":"hfdrive","schema_version":1,"workspace_id":"not-a-uuid"}"#;
         assert_eq!(parse_head_record(bad_uuid).format, HeadFormat::Foreign);
@@ -577,17 +734,23 @@ mod tests {
         assert_eq!(parsed.failed.len(), 1);
         assert_eq!(parsed.failed[0].1, "denied");
 
-        let lied = serde_json::json!({"success": true, "processed": 3, "succeeded": 2, "failed": []});
-        assert!(matches!(BatchResponseWire::parse(lied, 2), Err(NativeError::InvalidResponse)));
+        let lied =
+            serde_json::json!({"success": true, "processed": 3, "succeeded": 2, "failed": []});
+        assert!(matches!(
+            BatchResponseWire::parse(lied, 2),
+            Err(NativeError::InvalidResponse)
+        ));
 
-        let negative = serde_json::json!({"success": true, "processed": -1, "succeeded": 0, "failed": []});
-        assert!(matches!(BatchResponseWire::parse(negative, 0), Err(NativeError::InvalidResponse)));
+        let negative =
+            serde_json::json!({"success": true, "processed": -1, "succeeded": 0, "failed": []});
+        assert!(matches!(
+            BatchResponseWire::parse(negative, 0),
+            Err(NativeError::InvalidResponse)
+        ));
     }
 
     #[test]
-    fn key_encoding_rejects_url_and_traversal_ambiguity() {
-        assert_eq!(encode_key_path("objects/abc.bin"), "objects/abc.bin");
-        assert_eq!(encode_key_path("a b/c+d"), "a%20b/c%2Bd");
+    fn internal_key_validation_rejects_url_and_traversal_ambiguity() {
         assert!(wire_key("../escape").is_err());
         assert!(wire_key("objects/../x").is_err());
         assert!(wire_key("a//b").is_err());
@@ -609,9 +772,17 @@ mod tests {
         assert_eq!(changes[0].op, crate::store::ChangeOp::Update);
         // A present-but-invalid Xet id is a contract violation, not a silent
         // "no id" capability result.
-        assert!(event_changes(r#"{"cursor":"c","changes":[{"path":"a","op":"add","xetHash":"zz"}]}"#).is_err());
-        assert!(event_changes(r#"{"cursor":"c","changes":[{"path":"a","op":"mystery"}]}"#).is_err());
+        assert!(
+            event_changes(r#"{"cursor":"c","changes":[{"path":"a","op":"add","xetHash":"zz"}]}"#)
+                .is_err()
+        );
+        assert!(
+            event_changes(r#"{"cursor":"c","changes":[{"path":"a","op":"mystery"}]}"#).is_err()
+        );
 
-        assert_eq!(event_reset_reason(r#"{"reason":"cursor_too_old"}"#).unwrap(), "cursor_too_old");
+        assert_eq!(
+            event_reset_reason(r#"{"reason":"cursor_too_old"}"#).unwrap(),
+            "cursor_too_old"
+        );
     }
 }

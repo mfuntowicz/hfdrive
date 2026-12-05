@@ -5,8 +5,8 @@
 //! name) only address the S3 endpoint; they can change across renames and never
 //! replace the stable identities.
 
-use crate::credentials::SupplementalCredentialRecord;
 use crate::PublicationError;
+use crate::credentials::SupplementalCredentialRecord;
 use hfdrive_core::ids::{AccountKey, WorkspaceId};
 use hfdrive_core::storage::{
     BucketId, BucketName, DriveBinding, Namespace, OwnerId, OwnerKind, RelativeKey, RemotePrefix,
@@ -37,9 +37,13 @@ pub struct EndpointAddress {
 
 impl EndpointAddress {
     /// Verified canonical owner namespace; the S3 endpoint host label.
-    pub fn owner_namespace(&self) -> &Namespace { &self.owner_namespace }
+    pub fn owner_namespace(&self) -> &Namespace {
+        &self.owner_namespace
+    }
     /// Bare bucket name; path-style addressing uses it as the bucket.
-    pub fn bucket_name(&self) -> &BucketName { &self.bucket_name }
+    pub fn bucket_name(&self) -> &BucketName {
+        &self.bucket_name
+    }
 }
 
 /// Exact authorization/namespace binding for one managed drive prefix.
@@ -95,25 +99,45 @@ impl PublicationBinding {
     }
 
     /// The bound credential partition.
-    pub fn account_key(&self) -> AccountKey { self.account_key }
+    pub fn account_key(&self) -> AccountKey {
+        self.account_key
+    }
     /// The bound verified issuer.
-    pub fn issuer(&self) -> &str { &self.issuer }
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
     /// The bound verified subject.
-    pub fn subject(&self) -> &str { &self.subject }
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
     /// The bound stable owner identity.
-    pub fn owner_id(&self) -> &OwnerId { &self.owner_id }
+    pub fn owner_id(&self) -> &OwnerId {
+        &self.owner_id
+    }
     /// The bound owner kind.
-    pub fn owner_kind(&self) -> OwnerKind { self.owner_kind }
+    pub fn owner_kind(&self) -> OwnerKind {
+        self.owner_kind
+    }
     /// The bound stable bucket identity.
-    pub fn bucket_id(&self) -> &BucketId { &self.bucket_id }
+    pub fn bucket_id(&self) -> &BucketId {
+        &self.bucket_id
+    }
     /// The bound managed workspace.
-    pub fn workspace_id(&self) -> WorkspaceId { self.workspace_id }
-    /// The bound managed prefix (may be the explicitly selected bucket root).
-    pub fn prefix(&self) -> &RemotePrefix { &self.prefix }
+    pub fn workspace_id(&self) -> WorkspaceId {
+        self.workspace_id
+    }
+    /// The bound owned prefix: `.hfdrive` for a workspace or one owned probe run.
+    pub fn prefix(&self) -> &RemotePrefix {
+        &self.prefix
+    }
     /// The managed `HEAD` key inside the bound prefix.
-    pub fn head_key(&self) -> &RelativeKey { &self.head_key }
+    pub fn head_key(&self) -> &RelativeKey {
+        &self.head_key
+    }
     /// Addressing locators for the S3 endpoint; not identity.
-    pub fn address(&self) -> &EndpointAddress { &self.address }
+    pub fn address(&self) -> &EndpointAddress {
+        &self.address
+    }
 
     /// Requires exact stable-field agreement between binding and credentials.
     ///
@@ -146,10 +170,7 @@ impl PublicationBinding {
     /// The provider composes entropy from this context and the operation UUID
     /// (`hfdrive_protocol::PublicationProtectionContext::entropy`); this crate
     /// never derives entropy itself.
-    pub fn protection_context(
-        &self,
-        connection_id: uuid::Uuid,
-    ) -> PublicationProtectionContext {
+    pub fn protection_context(&self, connection_id: uuid::Uuid) -> PublicationProtectionContext {
         PublicationProtectionContext {
             connection_id,
             account_key: self.account_key.to_string(),

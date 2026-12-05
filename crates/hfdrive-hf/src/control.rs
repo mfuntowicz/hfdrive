@@ -7,13 +7,16 @@
 
 use bytes::Bytes;
 use hfdrive_core::storage::{
-    BucketBinding, BucketId, BucketName, Namespace, OwnerId, OwnerKind, RelativeKey, RemotePrefix, XetFileId,
+    BucketBinding, BucketId, BucketName, Namespace, OwnerId, OwnerKind, RelativeKey, RemotePrefix,
+    XetFileId,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::NativeLease;
 use crate::http;
-use crate::store::{self, NativeBucketStore, NativeTreeEntry, ObjectMetadata, PageCursor, TreePage};
+use crate::store::{
+    self, NativeBucketStore, NativeTreeEntry, ObjectMetadata, PageCursor, TreePage,
+};
 use crate::wire::{self, BucketSummaryWire, HeadRecord};
 use crate::{NativeApi, NativeConfig, NativeError};
 use hfdrive_auth::TokenSource;
@@ -186,7 +189,10 @@ impl VerifiedOwner {
 
 impl<T: TokenSource> Clone for NativeControl<T> {
     fn clone(&self) -> Self {
-        Self { api: self.api.clone(), config: self.config.clone() }
+        Self {
+            api: self.api.clone(),
+            config: self.config.clone(),
+        }
     }
 }
 
@@ -218,8 +224,8 @@ impl<T: TokenSource> NativeControl<T> {
         lease: &NativeLease,
         cancel: &CancellationToken,
     ) -> Result<Vec<OwnerResolution>, NativeError> {
-        let url =
-            reqwest::Url::parse(&format!("{}/api/whoami-v2", self.api.endpoint())).map_err(|_| NativeError::InvalidResponse)?;
+        let url = reqwest::Url::parse(&format!("{}/api/whoami-v2", self.api.endpoint()))
+            .map_err(|_| NativeError::InvalidResponse)?;
         let Some(body) = self.api.get_optional(lease, url, cancel).await? else {
             // The documented route always exists on the service.
             return Err(NativeError::InvalidResponse);
@@ -258,7 +264,8 @@ impl<T: TokenSource> NativeControl<T> {
             .iter()
             .find(|owner| owner.owner_id == locator.owner_id)
             .ok_or(NativeError::InvalidRequest {
-                detail: "requested owner is not resolvable for the authenticated account".to_owned(),
+                detail: "requested owner is not resolvable for the authenticated account"
+                    .to_owned(),
             })?;
         if entry.owner_kind != locator.owner_kind {
             return Err(NativeError::IdentityMismatch);
@@ -281,7 +288,10 @@ impl<T: TokenSource> NativeControl<T> {
 
     /// Open the storage plane for one connected drive. The binding's account
     /// must match this control plane's account.
-    pub fn open_store(&self, binding: hfdrive_core::storage::DriveBinding) -> Result<NativeBucketStore<T>, NativeError> {
+    pub fn open_store(
+        &self,
+        binding: hfdrive_core::storage::DriveBinding,
+    ) -> Result<NativeBucketStore<T>, NativeError> {
         NativeBucketStore::new(self.api.clone(), binding, self.config.clone())
     }
 
@@ -296,8 +306,13 @@ impl<T: TokenSource> NativeControl<T> {
         store::NativeRawStore::new(self.api.clone(), account, bucket, self.config.clone())
     }
 
-    fn summary_binding(&self, owner: &OwnerRef, summary: &BucketSummaryWire) -> Result<BucketBinding, NativeError> {
-        let bucket_name = BucketName::new(summary.name.clone()).map_err(|_| NativeError::InvalidResponse)?;
+    fn summary_binding(
+        &self,
+        owner: &OwnerRef,
+        summary: &BucketSummaryWire,
+    ) -> Result<BucketBinding, NativeError> {
+        let bucket_name =
+            BucketName::new(summary.name.clone()).map_err(|_| NativeError::InvalidResponse)?;
         Ok(BucketBinding {
             bucket_id: summary.bucket_id.clone(),
             bucket_name,
@@ -319,8 +334,8 @@ impl<T: TokenSource> NativeControl<T> {
         let ns = owner.owner_namespace.as_str();
         let api_prefix = format!("/api/buckets/{ns}");
         // Namespace charset is validated upstream (no URL metacharacters).
-        let url =
-            reqwest::Url::parse(&format!("{}/api/buckets/{}", self.api.endpoint(), ns)).map_err(|_| NativeError::InvalidResponse)?;
+        let url = reqwest::Url::parse(&format!("{}/api/buckets/{}", self.api.endpoint(), ns))
+            .map_err(|_| NativeError::InvalidResponse)?;
 
         let mut out = Vec::new();
         let mut next = Some(url);
@@ -330,7 +345,10 @@ impl<T: TokenSource> NativeControl<T> {
             if pages > 4096 {
                 return Err(NativeError::TooManyEntries);
             }
-            let (body, next_url) = self.api.get_page(lease, page_url, &api_prefix, cancel).await?;
+            let (body, next_url) = self
+                .api
+                .get_page(lease, page_url, &api_prefix, cancel)
+                .await?;
             next = next_url;
             let values: Vec<serde_json::Value> =
                 serde_json::from_slice(&body).map_err(|_| NativeError::InvalidResponse)?;
@@ -369,7 +387,8 @@ impl<T: TokenSource> NativeControl<T> {
         let Some(body) = self.api.get_optional(lease, url, cancel).await? else {
             return Ok(None);
         };
-        let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| NativeError::InvalidResponse)?;
+        let value: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|_| NativeError::InvalidResponse)?;
         let summary = BucketSummaryWire::parse(&value, ns, Some(name.as_str()))?;
         if let Some(expected) = expected
             && summary.bucket_id != *expected
@@ -413,7 +432,9 @@ impl<T: TokenSource> NativeControl<T> {
         if let Some(description) = &options.description
             && description.chars().count() > 500
         {
-            return Err(NativeError::InvalidRequest { detail: "description exceeds 500 characters".to_owned() });
+            return Err(NativeError::InvalidRequest {
+                detail: "description exceeds 500 characters".to_owned(),
+            });
         }
         // Pre-mutation identity gate: reject mismatched locators BEFORE POST.
         let resolved = self.verify_owner(lease, &owner.locator(), cancel).await?;
@@ -431,14 +452,19 @@ impl<T: TokenSource> NativeControl<T> {
         }
         let ns = resolved.owner_namespace.as_str();
         let url = http::bucket_api_url(self.api.endpoint(), ns, name.as_str(), &[])?;
-        let bytes = Bytes::from(serde_json::to_vec(&body).map_err(|_| NativeError::InvalidResponse)?);
-        self.api.post_bytes(lease, url, "application/json", bytes, cancel).await?;
+        let bytes =
+            Bytes::from(serde_json::to_vec(&body).map_err(|_| NativeError::InvalidResponse)?);
+        self.api
+            .post_bytes(lease, url, "application/json", bytes, cancel)
+            .await?;
 
         // The create response carries no stable identity; verify the fresh
         // bucket record before reporting it.
         self.resolve_bucket(lease, &resolved.owner_ref(), name, None, cancel)
             .await?
-            .ok_or(NativeError::InvalidRequest { detail: "created bucket is not yet readable".to_owned() })
+            .ok_or(NativeError::InvalidRequest {
+                detail: "created bucket is not yet readable".to_owned(),
+            })
     }
 
     /// Object metadata for one key (`Ok(None)` when the object is absent).
@@ -520,7 +546,13 @@ impl<T: TokenSource> NativeControl<T> {
         };
         // Identity pin: the live stable id must still match the selected one.
         match self
-            .resolve_bucket(lease, &owner, &bucket.bucket_name, Some(&bucket.bucket_id), cancel)
+            .resolve_bucket(
+                lease,
+                &owner,
+                &bucket.bucket_name,
+                Some(&bucket.bucket_id),
+                cancel,
+            )
             .await?
         {
             None => {
@@ -588,7 +620,11 @@ impl<T: TokenSource> NativeControl<T> {
         let ns = bucket.owner_namespace.as_str();
         let name = bucket.bucket_name.as_str();
         let head_key = prefix.head_key();
-        let Some((size, _)) = self.api.hf_file_metadata(lease, ns, name, head_key.as_str(), cancel).await? else {
+        let Some((size, _)) = self
+            .api
+            .hf_file_metadata(lease, ns, name, head_key.as_str(), cancel)
+            .await?
+        else {
             return Ok(HeadRead::Missing);
         };
         if size > self.config.max_head_bytes as u64 {
@@ -614,6 +650,9 @@ impl<T: TokenSource> NativeControl<T> {
         cursor: Option<PageCursor>,
         cancel: &CancellationToken,
     ) -> Result<TreePage, NativeError> {
-        store::tree_page(&self.api, lease, bucket, prefix, recursive, limit, cursor, cancel).await
+        store::tree_page(
+            &self.api, lease, bucket, prefix, recursive, limit, cursor, cancel,
+        )
+        .await
     }
 }

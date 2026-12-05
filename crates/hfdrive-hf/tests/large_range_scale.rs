@@ -18,8 +18,13 @@ fn full_four_gib_stream_respects_range_cache_bound() {
         .expect("set HFDRIVE_LARGE_FIXTURE to the authorized owned 4-GiB file");
     let path = PathBuf::from(path);
     let result = std::panic::catch_unwind(|| {
-        let mut file = OpenOptions::new().create(true).truncate(true).write(true).read(true)
-            .open(&path).expect("create owned large fixture");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .read(true)
+            .open(&path)
+            .expect("create owned large fixture");
         file.set_len(4 * GIB).expect("size fixture to 4 GiB");
         write_pattern(&mut file, 0, 0x11);
         write_pattern(&mut file, 2 * GIB, 0x22);
@@ -39,26 +44,51 @@ fn full_four_gib_stream_respects_range_cache_bound() {
         while offset < 4 * GIB {
             let read = file.read(&mut buffer).expect("read full fixture");
             assert!(read > 0, "unexpected EOF at {offset}");
-            cache.insert(&object, offset, bytes::Bytes::copy_from_slice(&buffer[..read]));
-            assert!(cache.used_bytes() <= 4 * CHUNK as u64, "cache exceeded budget at {offset}");
+            cache.insert(
+                &object,
+                offset,
+                bytes::Bytes::copy_from_slice(&buffer[..read]),
+            );
+            assert!(
+                cache.used_bytes() <= 4 * CHUNK as u64,
+                "cache exceeded budget at {offset}"
+            );
             offset += read as u64;
         }
         assert_eq!(offset, 4 * GIB);
         assert_eq!(cache.used_bytes(), 4 * CHUNK as u64);
-        assert!(cache.lookup(&object, ByteRange::new(0, CHUNK as u64, 4 * GIB).unwrap()).is_none(),
-            "the oldest chunk was evicted under the hard bound");
+        assert!(
+            cache
+                .lookup(&object, ByteRange::new(0, CHUNK as u64, 4 * GIB).unwrap())
+                .is_none(),
+            "the oldest chunk was evicted under the hard bound"
+        );
 
-        assert!(cache.lookup(&object, ByteRange::new(2 * GIB, 2 * GIB + CHUNK as u64, 4 * GIB).unwrap()).is_none(),
-            "the middle chunk was also evicted by the rolling 4-MiB window");
+        assert!(
+            cache
+                .lookup(
+                    &object,
+                    ByteRange::new(2 * GIB, 2 * GIB + CHUNK as u64, 4 * GIB).unwrap()
+                )
+                .is_none(),
+            "the middle chunk was also evicted by the rolling 4-MiB window"
+        );
         for (offset, expected) in [(4 * GIB - CHUNK as u64, 0x33)] {
-            let hit = cache.lookup(&object, ByteRange::new(offset, offset + CHUNK as u64, 4 * GIB).unwrap())
+            let hit = cache
+                .lookup(
+                    &object,
+                    ByteRange::new(offset, offset + CHUNK as u64, 4 * GIB).unwrap(),
+                )
                 .expect("final chunk remains available");
             let mut parts = Vec::new();
             for segment in hit {
                 parts.extend_from_slice(segment.as_ref());
             }
             assert_eq!(parts.len(), CHUNK);
-            assert!(parts.iter().all(|byte| *byte == expected), "pattern mismatch at {offset}");
+            assert!(
+                parts.iter().all(|byte| *byte == expected),
+                "pattern mismatch at {offset}"
+            );
         }
     });
     let _ = std::fs::remove_file(&path);

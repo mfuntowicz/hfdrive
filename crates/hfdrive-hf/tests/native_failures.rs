@@ -7,14 +7,18 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use hfdrive_auth::{AuthorizationAuthority, AuthorizationError, AuthorizationLease, SecretAccessToken, TokenSource};
+use hfdrive_auth::{
+    AuthorizationAuthority, AuthorizationError, AuthorizationLease, SecretAccessToken, TokenSource,
+};
 use hfdrive_core::ids::{AccountKey, UploadId, WorkspaceId};
 use hfdrive_core::storage::{
-    ByteRange, BucketBinding, BucketId, BucketName, DriveBinding, ImmutableKey, Namespace, ObjectRef, OwnerId,
-    OwnerKind, PayloadKey, RelativeKey, RemotePrefix, Sha256Digest, StableSnapshot, XetFileId,
+    BucketBinding, BucketId, BucketName, ByteRange, DriveBinding, ImmutableKey, Namespace,
+    ObjectRef, OwnerId, OwnerKind, PayloadKey, RelativeKey, RemotePrefix, Sha256Digest,
+    StableSnapshot, XetFileId,
 };
 use hfdrive_hf::{
-    BatchAdd, BatchOp, HeadRead, NativeApi, NativeBucketStore, NativeConfig, NativeControl, NativeError, NativeRawStore, OwnerRef,
+    BatchAdd, BatchOp, HeadRead, NativeApi, NativeBucketStore, NativeConfig, NativeControl,
+    NativeError, NativeRawStore, OwnerRef,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -96,7 +100,12 @@ async fn fixture(route: Route) -> Fixture {
             }
         }
     });
-    Fixture { addr, requests, bodies, _task: task }
+    Fixture {
+        addr,
+        requests,
+        bodies,
+        _task: task,
+    }
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -104,7 +113,9 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 fn response(status: &str, headers: &[(&str, &str)], body: &str) -> String {
-    let has_length = headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+    let has_length = headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-length"));
     let mut out = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
     if !has_length {
         out.push_str(&format!("Content-Length: {}\r\n", body.len()));
@@ -158,7 +169,10 @@ impl TokenSource for Stub {
         }
     }
 
-    fn authorization_lease(&self, _account: AccountKey) -> Result<AuthorizationLease, AuthorizationError> {
+    fn authorization_lease(
+        &self,
+        _account: AccountKey,
+    ) -> Result<AuthorizationLease, AuthorizationError> {
         Ok(self.lease.clone())
     }
 }
@@ -166,7 +180,11 @@ impl TokenSource for Stub {
 fn stub(api_account: AccountKey, lease_account: AccountKey) -> Arc<Stub> {
     let authority = AuthorizationAuthority::new(lease_account, 1);
     let lease = authority.activate().expect("fresh authority activates");
-    Arc::new(Stub { lease, account: api_account, refreshes: Arc::new(AtomicUsize::new(0)) })
+    Arc::new(Stub {
+        lease,
+        account: api_account,
+        refreshes: Arc::new(AtomicUsize::new(0)),
+    })
 }
 
 fn account(name: &str) -> AccountKey {
@@ -195,7 +213,7 @@ fn drive(account_key: AccountKey) -> DriveBinding {
     DriveBinding {
         account_key,
         bucket: bucket_binding("64b000000000000000000001", "ns", "b"),
-        prefix: RemotePrefix::new(String::new()).unwrap(),
+        prefix: RemotePrefix::workspace(),
         workspace_id: WorkspaceId::new(),
     }
 }
@@ -220,7 +238,10 @@ fn bucket_record(id: &str, name: &str) -> String {
 async fn pagination_is_confined_to_the_api_origin() {
     // Relative same-origin continuation links are accepted and walked.
     let route: Route = Arc::new(|method: &str, path: &str, index: usize, _lines: usize| {
-        if method == "GET" && path.starts_with("/api/buckets/ns") && !path.starts_with("/api/buckets/ns/") {
+        if method == "GET"
+            && path.starts_with("/api/buckets/ns")
+            && !path.starts_with("/api/buckets/ns/")
+        {
             if index == 1 {
                 return response(
                     "200 OK",
@@ -240,9 +261,15 @@ async fn pagination_is_confined_to_the_api_origin() {
     let lease = control.capture_lease().unwrap();
     let cancel = CancellationToken::new();
 
-    let buckets = control.list_buckets(&lease, &owner("ns"), &cancel).await.unwrap();
+    let buckets = control
+        .list_buckets(&lease, &owner("ns"), &cancel)
+        .await
+        .unwrap();
     assert_eq!(buckets.len(), 1);
-    assert_eq!(buckets[0].binding.bucket_id.as_str(), "64b000000000000000000001");
+    assert_eq!(
+        buckets[0].binding.bucket_id.as_str(),
+        "64b000000000000000000001"
+    );
     assert_eq!(server.requests.load(Ordering::SeqCst), 2);
 
     // A cross-origin next link must be refused and never followed.
@@ -250,7 +277,10 @@ async fn pagination_is_confined_to_the_api_origin() {
         if method == "GET" && path.starts_with("/api/buckets/ns") {
             return response(
                 "200 OK",
-                &[("Link", "<https://evil.invalid/api/buckets/ns?cursor=2>; rel=\"next\"")],
+                &[(
+                    "Link",
+                    "<https://evil.invalid/api/buckets/ns?cursor=2>; rel=\"next\"",
+                )],
                 "[]",
             );
         }
@@ -261,7 +291,10 @@ async fn pagination_is_confined_to_the_api_origin() {
     let api = NativeApi::new(tokens, api_account, format!("http://{}", server.addr)).unwrap();
     let control = NativeControl::new(api, config(format!("http://{}", server.addr)));
     let lease = control.capture_lease().unwrap();
-    let error = control.list_buckets(&lease, &owner("ns"), &cancel).await.unwrap_err();
+    let error = control
+        .list_buckets(&lease, &owner("ns"), &cancel)
+        .await
+        .unwrap_err();
     assert!(matches!(error, NativeError::InvalidResponse));
 }
 
@@ -280,8 +313,18 @@ async fn batch_reports_partial_results_per_operation() {
     let server = fixture(route).await;
     let api_account = account("a");
     let tokens = stub(api_account, api_account);
-    let api = NativeApi::new(tokens.clone(), api_account, format!("http://{}", server.addr)).unwrap();
-    let store = NativeBucketStore::new(api, drive(api_account), config(format!("http://{}", server.addr))).unwrap();
+    let api = NativeApi::new(
+        tokens.clone(),
+        api_account,
+        format!("http://{}", server.addr),
+    )
+    .unwrap();
+    let store = NativeBucketStore::new(
+        api,
+        drive(api_account),
+        config(format!("http://{}", server.addr)),
+    )
+    .unwrap();
     let lease = store.capture_lease().unwrap();
     let cancel = CancellationToken::new();
 
@@ -312,18 +355,29 @@ async fn batch_reports_partial_results_per_operation() {
     // violation, never a silent partial success.
     let lying: Route = Arc::new(|method, path, _index, _lines| {
         if method == "POST" && path.ends_with("/batch") {
-            return response("200 OK", &[], r#"{"success":true,"processed":3,"succeeded":3,"failed":[]}"#);
+            return response(
+                "200 OK",
+                &[],
+                r#"{"success":true,"processed":3,"succeeded":3,"failed":[]}"#,
+            );
         }
         response("404 Not Found", &[], "{}")
     });
     let server = fixture(lying).await;
     let api = NativeApi::new(tokens, api_account, format!("http://{}", server.addr)).unwrap();
-    let store = NativeBucketStore::new(api, drive(api_account), config(format!("http://{}", server.addr))).unwrap();
+    let store = NativeBucketStore::new(
+        api,
+        drive(api_account),
+        config(format!("http://{}", server.addr)),
+    )
+    .unwrap();
     let lease = store.capture_lease().unwrap();
     let error = store
         .apply_batch(
             &lease,
-            vec![BatchOp::Delete(RelativeKey::new("objects/z".to_owned()).unwrap())],
+            vec![BatchOp::Delete(
+                RelativeKey::new("objects/z".to_owned()).unwrap(),
+            )],
             &cancel,
         )
         .await
@@ -338,7 +392,9 @@ async fn batches_are_chunked_at_one_thousand_operations() {
             return response(
                 "200 OK",
                 &[],
-                &format!(r#"{{"success":true,"processed":{lines},"succeeded":{lines},"failed":[]}}"#),
+                &format!(
+                    r#"{{"success":true,"processed":{lines},"succeeded":{lines},"failed":[]}}"#
+                ),
             );
         }
         response("404 Not Found", &[], "{}")
@@ -347,7 +403,12 @@ async fn batches_are_chunked_at_one_thousand_operations() {
     let api_account = account("a");
     let tokens = stub(api_account, api_account);
     let api = NativeApi::new(tokens, api_account, format!("http://{}", server.addr)).unwrap();
-    let store = NativeBucketStore::new(api, drive(api_account), config(format!("http://{}", server.addr))).unwrap();
+    let store = NativeBucketStore::new(
+        api,
+        drive(api_account),
+        config(format!("http://{}", server.addr)),
+    )
+    .unwrap();
     let lease = store.capture_lease().unwrap();
     let cancel = CancellationToken::new();
 
@@ -369,12 +430,18 @@ async fn batches_are_chunked_at_one_thousand_operations() {
 
 #[tokio::test]
 async fn empty_and_out_of_bounds_ranges_fail_without_sdk_work() {
-    let route: Route = Arc::new(|_method, _path, _index, _lines| response("404 Not Found", &[], "{}"));
+    let route: Route =
+        Arc::new(|_method, _path, _index, _lines| response("404 Not Found", &[], "{}"));
     let server = fixture(route).await;
     let api_account = account("a");
     let tokens = stub(api_account, api_account);
     let api = NativeApi::new(tokens, api_account, format!("http://{}", server.addr)).unwrap();
-    let store = NativeBucketStore::new(api, drive(api_account), config(format!("http://{}", server.addr))).unwrap();
+    let store = NativeBucketStore::new(
+        api,
+        drive(api_account),
+        config(format!("http://{}", server.addr)),
+    )
+    .unwrap();
     let lease = store.capture_lease().unwrap();
     let cancel = CancellationToken::new();
 
@@ -387,7 +454,10 @@ async fn empty_and_out_of_bounds_ranges_fail_without_sdk_work() {
 
     // An empty range completes immediately without any SDK or network work.
     let empty = ByteRange::new(4, 4, 10).unwrap();
-    let mut reader = store.open_range(&lease, &object, empty, &cancel).await.unwrap();
+    let mut reader = store
+        .open_range(&lease, &object, empty, &cancel)
+        .await
+        .unwrap();
     assert!(reader.next_chunk(&cancel).await.unwrap().is_none());
     assert_eq!(server.requests.load(Ordering::SeqCst), 0);
 
@@ -409,33 +479,54 @@ async fn unauthorized_requests_perform_one_controlled_refresh() {
             if index == 1 {
                 return response("401 Unauthorized", &[], "{}");
             }
-            return response("200 OK", &[], &bucket_record("64b000000000000000000001", "b"));
+            return response(
+                "200 OK",
+                &[],
+                &bucket_record("64b000000000000000000001", "b"),
+            );
         }
         response("404 Not Found", &[], "{}")
     });
     let server = fixture(route).await;
     let api_account = account("a");
     let tokens = stub(api_account, api_account);
-    let api = NativeApi::new(tokens.clone(), api_account, format!("http://{}", server.addr)).unwrap();
+    let api = NativeApi::new(
+        tokens.clone(),
+        api_account,
+        format!("http://{}", server.addr),
+    )
+    .unwrap();
     let control = NativeControl::new(api, config(format!("http://{}", server.addr)));
     let lease = control.capture_lease().unwrap();
     let cancel = CancellationToken::new();
 
     let name = BucketName::new("b".to_owned()).unwrap();
-    let resolved = control.resolve_bucket(&lease, &owner("ns"), &name, None, &cancel).await.unwrap();
+    let resolved = control
+        .resolve_bucket(&lease, &owner("ns"), &name, None, &cancel)
+        .await
+        .unwrap();
     assert!(resolved.is_some());
     assert_eq!(tokens.refreshes.load(Ordering::SeqCst), 1);
     assert_eq!(server.requests.load(Ordering::SeqCst), 2);
 
     // A persistent 401 must stop after the single controlled refresh and must
     // never leak the marker secret into errors.
-    let route: Route = Arc::new(|_method, _path, _index, _lines| response("401 Unauthorized", &[], "{}"));
+    let route: Route =
+        Arc::new(|_method, _path, _index, _lines| response("401 Unauthorized", &[], "{}"));
     let server = fixture(route).await;
     let tokens = stub(api_account, api_account);
-    let api = NativeApi::new(tokens.clone(), api_account, format!("http://{}", server.addr)).unwrap();
+    let api = NativeApi::new(
+        tokens.clone(),
+        api_account,
+        format!("http://{}", server.addr),
+    )
+    .unwrap();
     let control = NativeControl::new(api, config(format!("http://{}", server.addr)));
     let lease = control.capture_lease().unwrap();
-    let error = control.resolve_bucket(&lease, &owner("ns"), &name, None, &cancel).await.unwrap_err();
+    let error = control
+        .resolve_bucket(&lease, &owner("ns"), &name, None, &cancel)
+        .await
+        .unwrap_err();
     assert!(matches!(error, NativeError::NeedsSignIn));
     assert_eq!(tokens.refreshes.load(Ordering::SeqCst), 1);
     assert_eq!(server.requests.load(Ordering::SeqCst), 2);
@@ -451,14 +542,21 @@ async fn lease_account_substitution_is_refused_before_dispatch() {
     let other_account = account("someone-else");
     let tokens = stub(api_account, other_account);
     let api = NativeApi::new(tokens, api_account, format!("http://{}", server.addr)).unwrap();
-    let store = NativeBucketStore::new(api, drive(api_account), config(format!("http://{}", server.addr))).unwrap();
+    let store = NativeBucketStore::new(
+        api,
+        drive(api_account),
+        config(format!("http://{}", server.addr)),
+    )
+    .unwrap();
     let lease = store.capture_lease().unwrap();
     let cancel = CancellationToken::new();
 
     let error = store
         .apply_batch(
             &lease,
-            vec![BatchOp::Delete(RelativeKey::new("objects/z".to_owned()).unwrap())],
+            vec![BatchOp::Delete(
+                RelativeKey::new("objects/z".to_owned()).unwrap(),
+            )],
             &cancel,
         )
         .await
@@ -469,36 +567,57 @@ async fn lease_account_substitution_is_refused_before_dispatch() {
 
 #[tokio::test]
 async fn head_reads_distinguish_absent_unsupported_and_records() {
-    const HEAD_BODY: &str = r#"{"format":"hfdrive","schema_version":1,"workspace_id":"1f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f","root_item_id":"2f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f","commit_id":"3f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f","generation":"4f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f","required_features":[]}"#;
+    const HEAD_BODY: &str = r#"{"format":"hfdrive","schema_version":1,"workspace_id":"1f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f","root_item_id":"2f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f","commit_id":"3f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f","generation":"4f0d5b2c-6a41-4c2b-9a1a-1b1f1b1f1b1f","required_features":["bucket-tree-v1"]}"#;
 
     // Absent: metadata HEAD 404 -> Missing (the only "empty" signal).
-    let route: Route = Arc::new(|_method, _path, _index, _lines| response("404 Not Found", &[], ""));
+    let route: Route =
+        Arc::new(|_method, _path, _index, _lines| response("404 Not Found", &[], ""));
     let server = fixture(route).await;
     let api_account = account("a");
     let tokens = stub(api_account, api_account);
-    let api = NativeApi::new(tokens.clone(), api_account, format!("http://{}", server.addr)).unwrap();
+    let api = NativeApi::new(
+        tokens.clone(),
+        api_account,
+        format!("http://{}", server.addr),
+    )
+    .unwrap();
     let control = NativeControl::new(api, config(format!("http://{}", server.addr)));
     let lease = control.capture_lease().unwrap();
     let cancel = CancellationToken::new();
     let bucket = bucket_binding("64b000000000000000000001", "ns", "b");
-    let prefix = RemotePrefix::new("hfdrive/demo".to_owned()).unwrap();
+    let prefix = RemotePrefix::workspace();
 
-    let read = control.read_head_record(&lease, &bucket, &prefix, &cancel).await.unwrap();
+    let read = control
+        .read_head_record(&lease, &bucket, &prefix, &cancel)
+        .await
+        .unwrap();
     assert!(matches!(read, HeadRead::Missing));
 
     // Unsupported: a HEAD record beyond the bound is never read and never
     // reported as empty.
     let route: Route = Arc::new(|method, _path, _index, _lines| {
         if method == "HEAD" {
-            return response("200 OK", &[("Content-Length", "4096"), ("x-xet-hash", "")], "");
+            return response(
+                "200 OK",
+                &[("Content-Length", "4096"), ("x-xet-hash", "")],
+                "",
+            );
         }
         response("200 OK", &[], "over-large")
     });
     let server = fixture(route).await;
-    let api = NativeApi::new(tokens.clone(), api_account, format!("http://{}", server.addr)).unwrap();
+    let api = NativeApi::new(
+        tokens.clone(),
+        api_account,
+        format!("http://{}", server.addr),
+    )
+    .unwrap();
     let control = NativeControl::new(api, config(format!("http://{}", server.addr)));
     let lease = control.capture_lease().unwrap();
-    let read = control.read_head_record(&lease, &bucket, &prefix, &cancel).await.unwrap();
+    let read = control
+        .read_head_record(&lease, &bucket, &prefix, &cancel)
+        .await
+        .unwrap();
     assert!(matches!(read, HeadRead::TooLarge { size: 4096 }));
     assert_eq!(server.requests.load(Ordering::SeqCst), 1);
 
@@ -507,7 +626,10 @@ async fn head_reads_distinguish_absent_unsupported_and_records() {
         if method == "HEAD" {
             return response(
                 "200 OK",
-                &[("Content-Length", &HEAD_BODY.len().to_string()), ("x-xet-hash", "")],
+                &[
+                    ("Content-Length", &HEAD_BODY.len().to_string()),
+                    ("x-xet-hash", ""),
+                ],
                 "",
             );
         }
@@ -517,7 +639,10 @@ async fn head_reads_distinguish_absent_unsupported_and_records() {
     let api = NativeApi::new(tokens, api_account, format!("http://{}", server.addr)).unwrap();
     let control = NativeControl::new(api, config(format!("http://{}", server.addr)));
     let lease = control.capture_lease().unwrap();
-    let read = control.read_head_record(&lease, &bucket, &prefix, &cancel).await.unwrap();
+    let read = control
+        .read_head_record(&lease, &bucket, &prefix, &cancel)
+        .await
+        .unwrap();
     match read {
         HeadRead::Record(record) => match record.format {
             hfdrive_hf::HeadFormat::V1 { workspace_id } => {
@@ -549,7 +674,12 @@ async fn vanished_snapshot_source_demands_recapture() {
     let api_account = account("a");
     let tokens = stub(api_account, api_account);
     let api = NativeApi::new(tokens, api_account, format!("http://{}", server.addr)).unwrap();
-    let store = NativeBucketStore::new(api, drive(api_account), config(format!("http://{}", server.addr))).unwrap();
+    let store = NativeBucketStore::new(
+        api,
+        drive(api_account),
+        config(format!("http://{}", server.addr)),
+    )
+    .unwrap();
     let lease = store.capture_lease().unwrap();
     let error = store
         .begin_upload(
@@ -566,7 +696,11 @@ async fn vanished_snapshot_source_demands_recapture() {
 async fn committed_checkpoint_binds_without_reingesting_snapshot() {
     let route: Route = Arc::new(|method, path, _index, lines| {
         if method == "POST" && path.ends_with("/batch") && lines == 1 {
-            response("200 OK", &[], r#"{"success":true,"processed":1,"succeeded":1,"failed":[]}"#)
+            response(
+                "200 OK",
+                &[],
+                r#"{"success":true,"processed":1,"succeeded":1,"failed":[]}"#,
+            )
         } else {
             response("404 Not Found", &[], "{}")
         }
@@ -574,8 +708,7 @@ async fn committed_checkpoint_binds_without_reingesting_snapshot() {
     let server = fixture(route).await;
     let key = account("checkpoint-resume");
     let api = NativeApi::new(stub(key, key), key, format!("http://{}", server.addr)).unwrap();
-    let mut binding = drive(key);
-    binding.prefix = RemotePrefix::new(format!("hfdrive/{}", binding.workspace_id)).unwrap();
+    let binding = drive(key);
     let upload_id = UploadId::new();
     let snapshot = StableSnapshot {
         snapshot_id: hfdrive_core::ids::SnapshotId::new(),
@@ -584,8 +717,13 @@ async fn committed_checkpoint_binds_without_reingesting_snapshot() {
         size: 7,
         sha256: Sha256Digest::of(b"fixture"),
     };
-    assert!(!snapshot.path.exists(), "binding must not require the staged file after CAS commitment");
-    let target = binding.prefix.immutable_key(ImmutableKey::Payload(snapshot.upload_id));
+    assert!(
+        !snapshot.path.exists(),
+        "binding must not require the staged file after CAS commitment"
+    );
+    let target = binding
+        .prefix
+        .immutable_key(ImmutableKey::Payload(snapshot.upload_id));
     let checkpoint = hfdrive_hf::CasCommitCheckpoint {
         target_key: target.to_string(),
         xet_file_id: XetFileId::new("aa".repeat(32)).unwrap(),
@@ -593,22 +731,37 @@ async fn committed_checkpoint_binds_without_reingesting_snapshot() {
         sha256: snapshot.sha256,
         sdk_task_id: 1,
     };
-    let store = NativeBucketStore::new(api, binding, config(format!("http://{}", server.addr))).unwrap();
+    let store =
+        NativeBucketStore::new(api, binding, config(format!("http://{}", server.addr))).unwrap();
     let lease = store.capture_lease().unwrap();
-    let bound = store.resume_committed(&lease, &snapshot, &checkpoint).unwrap()
-        .bind(&CancellationToken::new()).await.unwrap();
+    let bound = store
+        .resume_committed(&lease, &snapshot, &checkpoint)
+        .unwrap()
+        .bind(&CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(bound.key, target);
     let object = bound.payload_ref(&store.binding().prefix).unwrap();
     assert_eq!(object.key, PayloadKey::new(upload_id));
     let mut wrong_prefix = bound.clone();
-    wrong_prefix.key = RelativeKey::new(format!("{}-other/objects/{upload_id}", store.binding().prefix.as_str())).unwrap();
-    assert!(matches!(wrong_prefix.payload_ref(&store.binding().prefix), Err(NativeError::InvalidResponse)));
+    wrong_prefix.key = RelativeKey::new(format!(
+        "{}-other/objects/{upload_id}",
+        store.binding().prefix.as_str()
+    ))
+    .unwrap();
+    assert!(matches!(
+        wrong_prefix.payload_ref(&store.binding().prefix),
+        Err(NativeError::InvalidResponse)
+    ));
     assert_eq!(object.sha256, snapshot.sha256);
     assert_eq!(object.size, snapshot.size);
     assert_eq!(object.xet_file_id, checkpoint.xet_file_id);
     let mut foreign = checkpoint;
     foreign.target_key = "other-workspace/payload".to_owned();
-    assert!(matches!(store.resume_committed(&lease, &snapshot, &foreign), Err(NativeError::SourceChanged)));
+    assert!(matches!(
+        store.resume_committed(&lease, &snapshot, &foreign),
+        Err(NativeError::SourceChanged)
+    ));
     assert_eq!(server.requests.load(Ordering::SeqCst), 1);
 }
 
@@ -616,7 +769,11 @@ async fn committed_checkpoint_binds_without_reingesting_snapshot() {
 async fn raw_store_resumes_exact_import_key_without_workspace_or_reingestion() {
     let route: Route = Arc::new(|method, path, _index, lines| {
         if method == "POST" && path.ends_with("/batch") && lines == 1 {
-            response("200 OK", &[], r#"{"success":true,"processed":1,"succeeded":1,"failed":[]}"#)
+            response(
+                "200 OK",
+                &[],
+                r#"{"success":true,"processed":1,"succeeded":1,"failed":[]}"#,
+            )
         } else {
             response("404 Not Found", &[], "{}")
         }
@@ -625,7 +782,8 @@ async fn raw_store_resumes_exact_import_key_without_workspace_or_reingestion() {
     let key = account("raw-checkpoint-resume");
     let api = NativeApi::new(stub(key, key), key, format!("http://{}", server.addr)).unwrap();
     let bucket = bucket_binding("64b0000000000000000000ff", "ns", "imports");
-    let store = NativeRawStore::new(api, key, bucket, config(format!("http://{}", server.addr))).unwrap();
+    let store =
+        NativeRawStore::new(api, key, bucket, config(format!("http://{}", server.addr))).unwrap();
     let upload_id = UploadId::new();
     let snapshot = StableSnapshot {
         snapshot_id: hfdrive_core::ids::SnapshotId::new(),
@@ -643,8 +801,12 @@ async fn raw_store_resumes_exact_import_key_without_workspace_or_reingestion() {
         sdk_task_id: 1,
     };
     let lease = store.capture_lease().unwrap();
-    let bound = store.resume_raw_committed(&lease, &target, &checkpoint).unwrap()
-        .bind(&CancellationToken::new()).await.unwrap();
+    let bound = store
+        .resume_raw_committed(&lease, &target, &checkpoint)
+        .unwrap()
+        .bind(&CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(bound.key, target);
     assert_eq!(bound.size, 7);
     assert_eq!(bound.xet_file_id, checkpoint.xet_file_id);
@@ -659,7 +821,8 @@ async fn raw_begin_upload_rechecks_snapshot_without_network() {
     let key = account("raw-missing-source");
     let api = NativeApi::new(stub(key, key), key, format!("http://{}", server.addr)).unwrap();
     let bucket = bucket_binding("64b0000000000000000000fe", "ns", "imports");
-    let store = NativeRawStore::new(api, key, bucket, config(format!("http://{}", server.addr))).unwrap();
+    let store =
+        NativeRawStore::new(api, key, bucket, config(format!("http://{}", server.addr))).unwrap();
     let upload_id = UploadId::new();
     let snapshot = StableSnapshot {
         snapshot_id: hfdrive_core::ids::SnapshotId::new(),
@@ -670,8 +833,10 @@ async fn raw_begin_upload_rechecks_snapshot_without_network() {
     };
     let lease = store.capture_lease().unwrap();
     let target = RelativeKey::new(format!("hfdrive-imports/{upload_id}/empty.bin")).unwrap();
-    let error = store.begin_raw_upload(&lease, target, hfdrive_hf::UploadSource::Snapshot(snapshot))
-        .err().expect("missing raw source must be refused");
+    let error = store
+        .begin_raw_upload(&lease, target, hfdrive_hf::UploadSource::Snapshot(snapshot))
+        .err()
+        .expect("missing raw source must be refused");
     assert!(matches!(error, NativeError::SourceChanged));
     assert_eq!(server.requests.load(Ordering::SeqCst), 0);
 }
@@ -694,33 +859,39 @@ async fn ordinary_staged_upload_ingests_once_through_one_live_session() {
     let route: Route = {
         let token_hits = token_hits.clone();
         let cas_url = cas_url.clone();
-        Arc::new(move |method: &str, path: &str, _index: usize, _lines: usize| {
-            if method == "GET" && path == "/api/buckets/ns/b/xet-write-token" {
-                token_hits.fetch_add(1, Ordering::SeqCst);
-                return response(
-                    "200 OK",
-                    &[],
-                    &serde_json::json!({
-                        "casUrl": cas_url,
-                        "exp": 4_000_000_000u64,
-                        "accessToken": SECRET_MARKER,
-                    })
-                    .to_string(),
-                );
-            }
-            if method == "POST" && path.ends_with("/batch") {
-                return response("200 OK", &[], r#"{"success":true,"processed":1,"succeeded":1,"failed":[]}"#);
-            }
-            response("404 Not Found", &[], "{}")
-        })
+        Arc::new(
+            move |method: &str, path: &str, _index: usize, _lines: usize| {
+                if method == "GET" && path == "/api/buckets/ns/b/xet-write-token" {
+                    token_hits.fetch_add(1, Ordering::SeqCst);
+                    return response(
+                        "200 OK",
+                        &[],
+                        &serde_json::json!({
+                            "casUrl": cas_url,
+                            "exp": 4_000_000_000u64,
+                            "accessToken": SECRET_MARKER,
+                        })
+                        .to_string(),
+                    );
+                }
+                if method == "POST" && path.ends_with("/batch") {
+                    return response(
+                        "200 OK",
+                        &[],
+                        r#"{"success":true,"processed":1,"succeeded":1,"failed":[]}"#,
+                    );
+                }
+                response("404 Not Found", &[], "{}")
+            },
+        )
     };
     let server = fixture(route).await;
     let key = account("single-ingest");
     let api = NativeApi::new(stub(key, key), key, format!("http://{}", server.addr)).unwrap();
-    let mut binding = drive(key);
-    let prefix = format!("hfdrive/{}", binding.workspace_id);
-    binding.prefix = RemotePrefix::new(prefix.clone()).unwrap();
-    let store = NativeBucketStore::new(api, binding, config(format!("http://{}", server.addr))).unwrap();
+    let binding = drive(key);
+    let prefix = binding.prefix.to_string();
+    let store =
+        NativeBucketStore::new(api, binding, config(format!("http://{}", server.addr))).unwrap();
     let lease = store.capture_lease().unwrap();
     let cancel = CancellationToken::new();
     let snapshot = StableSnapshot {
@@ -733,22 +904,41 @@ async fn ordinary_staged_upload_ingests_once_through_one_live_session() {
 
     // Stage 1: ingestion. One live session, one durable checkpoint.
     let staged = store
-        .begin_upload(&lease, ImmutableKey::Payload(upload_id), hfdrive_hf::UploadSource::Snapshot(snapshot.clone()))
+        .begin_upload(
+            &lease,
+            ImmutableKey::Payload(upload_id),
+            hfdrive_hf::UploadSource::Snapshot(snapshot.clone()),
+        )
         .unwrap();
     let (ingested, checkpoint) = staged.ingest(&cancel).await.unwrap();
-    assert_eq!(checkpoint.target_key, format!("{prefix}/objects/{upload_id}"), "the exact managed payload key");
+    assert_eq!(
+        checkpoint.target_key,
+        format!("{prefix}/objects/{upload_id}"),
+        "the exact managed payload key"
+    );
     assert_eq!(checkpoint.size, snapshot.size);
     assert_eq!(checkpoint.sha256, snapshot.sha256);
-    assert_eq!(token_hits.load(Ordering::SeqCst), 1, "ingestion crosses the boundary exactly once");
+    assert_eq!(
+        token_hits.load(Ordering::SeqCst),
+        1,
+        "ingestion crosses the boundary exactly once"
+    );
 
     // Stage 2: CAS commit on the same live session. Never a second ingestion.
     let (committed, cas) = ingested.commit_cas(&cancel).await.unwrap();
-    assert_eq!(token_hits.load(Ordering::SeqCst), 1, "the CAS commit reuses the live session and never re-ingests");
+    assert_eq!(
+        token_hits.load(Ordering::SeqCst),
+        1,
+        "the CAS commit reuses the live session and never re-ingests"
+    );
     assert_eq!(cas.target_key, checkpoint.target_key);
     assert_eq!(cas.xet_file_id, checkpoint.xet_file_id);
     assert_eq!(cas.size, checkpoint.size);
     assert_eq!(cas.sha256, checkpoint.sha256);
-    assert_eq!(cas.sdk_task_id, checkpoint.sdk_task_id, "the commit rides the same SDK session");
+    assert_eq!(
+        cas.sdk_task_id, checkpoint.sdk_task_id,
+        "the commit rides the same SDK session"
+    );
 
     // Stage 3: exact key binding.
     let bound = committed.bind(&cancel).await.unwrap();

@@ -10,7 +10,6 @@ use crate::wire_budget::WireBudget;
 use bytes::Bytes;
 use hfdrive_auth::{AuthorizationError, AuthorizationLease, SecretAccessToken, TokenSource};
 use hfdrive_core::ids::AccountKey;
-use hf_hub::{HFClient, HFError};
 use reqwest::header::HeaderMap;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -28,40 +27,11 @@ pub(crate) fn map_auth_error(error: AuthorizationError) -> NativeError {
     }
 }
 
-/// Map hf-hub failures to the sanitized native surface. Never forwards SDK
-/// strings (they can carry request URLs and response bodies).
-pub(crate) fn map_hf_error(error: HFError) -> NativeError {
-    match &error {
-        HFError::AuthRequired { .. } => NativeError::NeedsSignIn,
-        HFError::Forbidden { .. } => NativeError::PermissionDenied,
-        HFError::BucketNotFound { .. } | HFError::EntryNotFound { .. } | HFError::RepoNotFound { .. } => {
-            NativeError::RemoteContentUnavailable
-        }
-        HFError::RevisionNotFound { .. } | HFError::LocalEntryNotFound { .. } => NativeError::RemoteContentUnavailable,
-        HFError::RateLimited { retry_after, .. } => NativeError::RateLimited {
-            retry_after_seconds: retry_after.map(|d| d.as_secs()),
-        },
-        HFError::Conflict { .. } => NativeError::AlreadyExists,
-        HFError::Http { context } => http::status_error(context.status.as_u16(), None),
-        HFError::Request { .. } | HFError::Io(_) => NativeError::Transport,
-        _ => NativeError::InvalidResponse,
-    }
-}
-
-pub(crate) fn is_unauthorized(error: &HFError) -> bool {
-    match error {
-        HFError::AuthRequired { .. } => true,
-        HFError::Http { context, .. } => context.status.as_u16() == 401,
-        _ => false,
-    }
-}
-
-/// One immutable client generation: the hf-hub client plus the raw bearer
-/// header built from a single credential generation. Rebuilt after rotation.
+/// One immutable client generation with the raw bearer header built from a
+/// single credential generation. Rebuilt after rotation.
 pub(crate) struct ClientState {
     pub(crate) generation: u64,
     pub(crate) bearer: HeaderMap,
-    pub(crate) hf: HFClient,
 }
 
 struct ApiInner<T: TokenSource> {
@@ -81,7 +51,9 @@ pub struct NativeApi<T: TokenSource> {
 
 impl<T: TokenSource> Clone for NativeApi<T> {
     fn clone(&self) -> Self {
-        Self { inner: self.inner.clone() }
+        Self {
+            inner: self.inner.clone(),
+        }
     }
 }
 
@@ -144,7 +116,8 @@ impl<T: TokenSource> NativeApi<T> {
                     && url.password().is_none() => {}
             _ => {
                 return Err(NativeError::InvalidRequest {
-                    detail: "endpoint must be an absolute HTTP(S) URL without credentials".to_owned(),
+                    detail: "endpoint must be an absolute HTTP(S) URL without credentials"
+                        .to_owned(),
                 });
             }
         }
@@ -181,8 +154,15 @@ impl<T: TokenSource> NativeApi<T> {
     /// Capture the operation lease. Thread it through every dispatch of one
     /// durable operation.
     pub fn capture_lease(&self) -> Result<NativeLease, NativeError> {
-        let lease = self.inner.tokens.authorization_lease(self.inner.account).map_err(map_auth_error)?;
-        Ok(NativeLease { lease, account: self.inner.account })
+        let lease = self
+            .inner
+            .tokens
+            .authorization_lease(self.inner.account)
+            .map_err(map_auth_error)?;
+        Ok(NativeLease {
+            lease,
+            account: self.inner.account,
+        })
     }
 
     /// Check the captured lease (epoch + account identity) before dispatch.
@@ -196,24 +176,16 @@ impl<T: TokenSource> NativeApi<T> {
 
     fn build_state(&self, token: &Arc<SecretAccessToken>) -> Result<ClientState, NativeError> {
         let mut bearer = HeaderMap::new();
-        let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token.as_str()))
-            .map_err(|_| NativeError::InvalidResponse)?;
+        let mut value =
+            reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token.as_str()))
+                .map_err(|_| NativeError::InvalidResponse)?;
         value.set_sensitive(true);
         bearer.insert(reqwest::header::AUTHORIZATION, value);
 
-        let hf = HFClient::builder()
-            .endpoint(&self.inner.endpoint)
-            .token(token.as_str())
-            .client(self.inner.http.clone())
-            // Bucket payloads never use the repository whole-file cache.
-            .cache_enabled(false)
-            // Exactly one attempt per dispatch; retry/backoff policy belongs
-            // to the provider scheduler, not to blind in-SDK loops.
-            .retry_max_attempts(0)
-            .build()
-            .map_err(map_hf_error)?;
-
-        Ok(ClientState { generation: token.generation(), bearer, hf })
+        Ok(ClientState {
+            generation: token.generation(),
+            bearer,
+        })
     }
 
     fn store_state(&self, token: &Arc<SecretAccessToken>) -> Result<Arc<ClientState>, NativeError> {
@@ -242,7 +214,10 @@ impl<T: TokenSource> NativeApi<T> {
     /// One controlled refresh after a rejected generation. The immutable
     /// client is rebuilt from the returned secret even if the generation did
     /// not move. Never invoked twice for one request.
-    async fn refreshed_state(&self, rejected_generation: u64) -> Result<Arc<ClientState>, NativeError> {
+    async fn refreshed_state(
+        &self,
+        rejected_generation: u64,
+    ) -> Result<Arc<ClientState>, NativeError> {
         let token = self
             .inner
             .tokens
@@ -307,7 +282,16 @@ impl<T: TokenSource> NativeApi<T> {
     ) -> Result<Bytes, NativeError> {
         self.check_lease(lease)?;
         let state = self.client_state().await?;
-        match http::post_body(&state, self, url.clone(), content_type, body.clone(), cancel).await {
+        match http::post_body(
+            &state,
+            self,
+            url.clone(),
+            content_type,
+            body.clone(),
+            cancel,
+        )
+        .await
+        {
             Err(NativeError::NeedsSignIn) => {
                 let state = self.refreshed_state(state.generation).await?;
                 self.check_lease(lease)?;
@@ -376,9 +360,9 @@ impl<T: TokenSource> NativeApi<T> {
         }
     }
 
-    /// Native HEAD metadata through the pinned SDK's `get_file_metadata`
-    /// (manual same-origin relative redirect handling). `Ok(None)` on a real
-    /// 404 only.
+    /// Native HEAD metadata through the bucket resolve route. A Hub redirect
+    /// must carry `X-Linked-Size`; it is not followed, so the bearer never
+    /// leaves the Hub origin. `Ok(None)` only on a real 404/410.
     pub(crate) async fn hf_file_metadata(
         &self,
         lease: &NativeLease,
@@ -391,7 +375,7 @@ impl<T: TokenSource> NativeApi<T> {
         let state = self.client_state().await?;
         let first = tokio::select! {
             _ = cancel.cancelled() => return Err(NativeError::Cancelled),
-            result = hf_meta_once(&state, namespace, name, key) => result,
+            result = hf_meta_once(&state, self, namespace, name, key) => result,
         };
         match first {
             Err(NativeError::NeedsSignIn) => {
@@ -399,7 +383,7 @@ impl<T: TokenSource> NativeApi<T> {
                 self.check_lease(lease)?;
                 tokio::select! {
                     _ = cancel.cancelled() => Err(NativeError::Cancelled),
-                    result = hf_meta_once(&state, namespace, name, key) => result,
+                    result = hf_meta_once(&state, self, namespace, name, key) => result,
                 }
             }
             other => other,
@@ -466,12 +450,49 @@ async fn event_once<T: TokenSource>(
     Ok(response)
 }
 
-async fn hf_meta_once(state: &ClientState, namespace: &str, name: &str, key: &str) -> Result<Option<(u64, String)>, NativeError> {
-    let bucket = state.hf.bucket(namespace, name);
-    match bucket.get_file_metadata().remote_path(key).send().await {
-        Ok(meta) => Ok(Some((meta.size, meta.xet_hash))),
-        Err(HFError::EntryNotFound { .. }) => Ok(None),
-        Err(error) if is_unauthorized(&error) => Err(NativeError::NeedsSignIn),
-        Err(error) => Err(map_hf_error(error)),
+async fn hf_meta_once<T: TokenSource>(
+    state: &ClientState,
+    api: &NativeApi<T>,
+    namespace: &str,
+    name: &str,
+    key: &str,
+) -> Result<Option<(u64, String)>, NativeError> {
+    let url = http::resolve_url(api.endpoint(), namespace, name, key)?;
+    let response = api
+        .http()
+        .head(url)
+        .headers(state.bearer.clone())
+        .send()
+        .await
+        .map_err(|_| NativeError::Transport)?;
+    let status = response.status();
+    if status.as_u16() == 404 || status.as_u16() == 410 {
+        return Ok(None);
     }
+    if status.as_u16() == 401 {
+        return Err(NativeError::NeedsSignIn);
+    }
+    if !status.is_success() && !status.is_redirection() {
+        return Err(http::error_from_response(&response));
+    }
+    let headers = response.headers();
+    let linked_size = headers
+        .get("x-linked-size")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    let size = match (linked_size, status.is_redirection()) {
+        (Some(size), _) => size,
+        (None, false) => headers
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or(NativeError::InvalidResponse)?,
+        (None, true) => return Err(NativeError::InvalidResponse),
+    };
+    let xet_hash = headers
+        .get("x-xet-hash")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    Ok(Some((size, xet_hash)))
 }

@@ -8,11 +8,9 @@ use common::*;
 use hfdrive_core::format::{self, CommitV1, SCHEMA_VERSION};
 use hfdrive_core::ids::{CommitId, DeviceId, OperationId, WorkspaceId};
 use hfdrive_core::storage::ImmutableKey;
-use hfdrive_publication::coordinator::{
-    InitOutcome, PublicationCoordinator, PublishResult,
-};
-use hfdrive_publication::transport::MetadataRecord;
 use hfdrive_publication::PublicationError;
+use hfdrive_publication::coordinator::{InitOutcome, PublicationCoordinator, PublishResult};
+use hfdrive_publication::transport::MetadataRecord;
 use tokio_util::sync::CancellationToken;
 
 /// Commits `candidate` and returns its commit id.
@@ -24,13 +22,25 @@ async fn commit_one(
     let cancel = CancellationToken::new();
     let bind = binding();
     let candidate = next_candidate(&bind, base, root);
-    let ids = (candidate.commit.commit_id, candidate.commit.operation_ids[0]);
-    fixture.coordinator.publish_if_match(base, candidate, &cancel).await.unwrap().unwrap_ish();
+    let ids = (
+        candidate.commit.commit_id,
+        candidate.commit.operation_ids[0],
+    );
+    fixture
+        .coordinator
+        .publish_if_match(base, candidate, &cancel)
+        .await
+        .unwrap()
+        .unwrap_ish();
     ids
 }
 
 fn commit_key(commit: CommitId) -> String {
-    binding().prefix().immutable_key(ImmutableKey::Commit(commit)).as_str().to_owned()
+    binding()
+        .prefix()
+        .immutable_key(ImmutableKey::Commit(commit))
+        .as_str()
+        .to_owned()
 }
 
 #[tokio::test]
@@ -42,13 +52,19 @@ async fn missing_referenced_commit_is_retryable_remote_content_unavailable() {
 
     fixture.remote.lock().unwrap().delete(&commit_key(commit));
     assert!(matches!(
-        fixture.coordinator.find_committed_operation(commit, operation, &cancel).await,
+        fixture
+            .coordinator
+            .find_committed_operation(commit, operation, &cancel)
+            .await,
         Err(PublicationError::RemoteContentUnavailable)
     ));
 
     // A direct read of a missing referenced record maps identically.
     assert!(matches!(
-        fixture.coordinator.read_metadata(MetadataRecord::Commit(CommitId::new()), &cancel).await,
+        fixture
+            .coordinator
+            .read_metadata(MetadataRecord::Commit(CommitId::new()), &cancel)
+            .await,
         Err(PublicationError::RemoteContentUnavailable)
     ));
 }
@@ -60,9 +76,16 @@ async fn corrupt_commit_record_is_a_violated_contract_not_an_absence() {
     let (commit, operation) = commit_one(&fixture, &base, root).await;
     let cancel = CancellationToken::new();
 
-    fixture.remote.lock().unwrap().seed(&commit_key(commit), b"this is not canonical JSON".to_vec());
+    fixture
+        .remote
+        .lock()
+        .unwrap()
+        .seed(&commit_key(commit), b"this is not canonical JSON".to_vec());
     assert!(matches!(
-        fixture.coordinator.find_committed_operation(commit, operation, &cancel).await,
+        fixture
+            .coordinator
+            .find_committed_operation(commit, operation, &cancel)
+            .await,
         Err(PublicationError::InvalidResponse)
     ));
 }
@@ -77,7 +100,12 @@ async fn newer_schema_record_is_unsupported_format() {
     let operation = candidate.commit.operation_ids[0];
     let device = candidate.commit.device_id;
     let cancel = CancellationToken::new();
-    fixture.coordinator.publish_if_match(&base, candidate, &cancel).await.unwrap().unwrap_ish();
+    fixture
+        .coordinator
+        .publish_if_match(&base, candidate, &cancel)
+        .await
+        .unwrap()
+        .unwrap_ish();
 
     // Canonical JSON naming schema 2: the same record shape with a schema this
     // build cannot read. It must be refused as unsupported, never rewritten
@@ -95,9 +123,16 @@ async fn newer_schema_record_is_unsupported_format() {
         parent = base.head.commit_id,
         workspace = bind.workspace_id(),
     );
-    fixture.remote.lock().unwrap().seed(&commit_key(commit), body.into_bytes());
+    fixture
+        .remote
+        .lock()
+        .unwrap()
+        .seed(&commit_key(commit), body.into_bytes());
     assert!(matches!(
-        fixture.coordinator.find_committed_operation(commit, operation, &cancel).await,
+        fixture
+            .coordinator
+            .find_committed_operation(commit, operation, &cancel)
+            .await,
         Err(PublicationError::UnsupportedFormat)
     ));
 }
@@ -112,7 +147,10 @@ async fn cross_binding_state_is_refused_at_construction_and_in_ancestry() {
     let (issuer, subject) = identity();
     let other_binding = hfdrive_publication::binding::PublicationBinding::new(
         &other_drive,
-        &hfdrive_publication::binding::AccountIdentity { issuer: &issuer, subject: &subject },
+        &hfdrive_publication::binding::AccountIdentity {
+            issuer: &issuer,
+            subject: &subject,
+        },
     )
     .unwrap();
     assert!(matches!(
@@ -143,7 +181,10 @@ async fn cross_binding_state_is_refused_at_construction_and_in_ancestry() {
     candidate.commit.workspace_id = candidate.head.workspace_id;
     let cancel = CancellationToken::new();
     assert!(matches!(
-        fixture.coordinator.publish_if_match(&base, candidate, &cancel).await,
+        fixture
+            .coordinator
+            .publish_if_match(&base, candidate, &cancel)
+            .await,
         Err(PublicationError::BindingMismatch)
     ));
 
@@ -163,9 +204,16 @@ async fn cross_binding_state_is_refused_at_construction_and_in_ancestry() {
         created_at: "1970-01-01T00:00:00Z".to_owned(),
     };
     let bytes = format::to_commit_bytes(&foreign_commit).unwrap();
-    fixture.remote.lock().unwrap().seed(&commit_key(commit), bytes);
+    fixture
+        .remote
+        .lock()
+        .unwrap()
+        .seed(&commit_key(commit), bytes);
     assert!(matches!(
-        fixture.coordinator.find_committed_operation(commit, operation, &cancel).await,
+        fixture
+            .coordinator
+            .find_committed_operation(commit, operation, &cancel)
+            .await,
         Err(PublicationError::BindingMismatch)
     ));
 }
@@ -179,8 +227,18 @@ async fn a_reused_commit_id_never_overwrites_the_immutable_record() {
 
     let candidate = next_candidate(&bind, &base, root);
     let commit = candidate.commit.commit_id;
-    fixture.coordinator.publish_if_match(&base, candidate, &cancel).await.unwrap().unwrap_ish();
-    let stored = fixture.remote.lock().unwrap().bytes(&commit_key(commit)).unwrap();
+    fixture
+        .coordinator
+        .publish_if_match(&base, candidate, &cancel)
+        .await
+        .unwrap()
+        .unwrap_ish();
+    let stored = fixture
+        .remote
+        .lock()
+        .unwrap()
+        .bytes(&commit_key(commit))
+        .unwrap();
 
     // Same commit id, different operation set: the immutable record must be
     // refused and left byte-identical.
@@ -189,11 +247,19 @@ async fn a_reused_commit_id_never_overwrites_the_immutable_record() {
     reused.head.commit_id = commit;
     reused.commit.operation_ids = vec![OperationId::new()];
     assert!(matches!(
-        fixture.coordinator.publish_if_match(&base, reused, &cancel).await,
+        fixture
+            .coordinator
+            .publish_if_match(&base, reused, &cancel)
+            .await,
         Err(PublicationError::ImmutableRecordConflict)
     ));
     assert_eq!(
-        fixture.remote.lock().unwrap().bytes(&commit_key(commit)).unwrap(),
+        fixture
+            .remote
+            .lock()
+            .unwrap()
+            .bytes(&commit_key(commit))
+            .unwrap(),
         stored,
         "the committed immutable record must remain byte-identical"
     );
@@ -212,7 +278,10 @@ async fn a_rebased_candidate_requires_fresh_commit_and_generation_identities() {
     let mut lazy = next_candidate(&bind, &base, root);
     lazy.head.generation = base.head.generation;
     assert!(matches!(
-        fixture.coordinator.publish_if_match(&base, lazy, &cancel).await,
+        fixture
+            .coordinator
+            .publish_if_match(&base, lazy, &cancel)
+            .await,
         Err(PublicationError::ImmutableRecordConflict)
     ));
 
@@ -220,12 +289,20 @@ async fn a_rebased_candidate_requires_fresh_commit_and_generation_identities() {
     lazier.head.commit_id = base.head.commit_id;
     lazier.commit.commit_id = base.head.commit_id;
     assert!(matches!(
-        fixture.coordinator.publish_if_match(&base, lazier, &cancel).await,
+        fixture
+            .coordinator
+            .publish_if_match(&base, lazier, &cancel)
+            .await,
         Err(PublicationError::ImmutableRecordConflict)
     ));
 
     // The untouched candidate still commits normally.
-    fixture.coordinator.publish_if_match(&base, candidate, &cancel).await.unwrap().unwrap_ish();
+    fixture
+        .coordinator
+        .publish_if_match(&base, candidate, &cancel)
+        .await
+        .unwrap()
+        .unwrap_ish();
 }
 
 trait UnwrapIsh {
@@ -234,12 +311,18 @@ trait UnwrapIsh {
 
 impl UnwrapIsh for PublishResult {
     fn unwrap_ish(&self) {
-        assert!(matches!(self, PublishResult::Committed(_)), "expected Committed: {self:?}");
+        assert!(
+            matches!(self, PublishResult::Committed(_)),
+            "expected Committed: {self:?}"
+        );
     }
 }
 
 impl UnwrapIsh for InitOutcome {
     fn unwrap_ish(&self) {
-        assert!(matches!(self, InitOutcome::Committed(_)), "expected Committed: {self:?}");
+        assert!(
+            matches!(self, InitOutcome::Committed(_)),
+            "expected Committed: {self:?}"
+        );
     }
 }

@@ -35,9 +35,9 @@ use hfdrive_core::ids::{CommitId, OperationId, WorkspaceId};
 use hfdrive_hf::NativeLease;
 use tokio_util::sync::CancellationToken;
 
+use crate::PublicationError;
 use crate::coordinator::decode_commit;
 use crate::transport::BoundedRecord;
-use crate::PublicationError;
 
 /// Bounds for one ancestry call. The defaults cover an uncertain-write
 /// resolution in a single call while keeping the fetch set finite; callers may
@@ -52,7 +52,10 @@ pub struct AncestryBounds {
 
 impl Default for AncestryBounds {
     fn default() -> Self {
-        Self { max_commits: 256, max_bytes: 32 * 1024 * 1024 }
+        Self {
+            max_commits: 256,
+            max_bytes: 32 * 1024 * 1024,
+        }
     }
 }
 
@@ -62,8 +65,7 @@ impl Default for AncestryBounds {
 /// where a bounded call stopped. `next` is the next commit id to load (`None`
 /// after the chain was fully consumed). The counters only bound progress;
 /// they are not evidence of completeness.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AncestryCursor {
     /// Next commit to load; `None` once the initial commit was consumed.
     pub next: Option<CommitId>,
@@ -76,7 +78,11 @@ pub struct AncestryCursor {
 impl AncestryCursor {
     /// A fresh walk starting at `from` (usually the committed `HEAD` commit).
     pub fn begin(from: CommitId) -> Self {
-        Self { next: Some(from), scanned: 0, bytes: 0 }
+        Self {
+            next: Some(from),
+            scanned: 0,
+            bytes: 0,
+        }
     }
 }
 
@@ -145,9 +151,9 @@ impl AncestryProgress {
     /// Goal locations found so far.
     pub fn matches(&self) -> &[AncestryMatch] {
         match self {
-            Self::Candidate { matches, .. } | Self::Complete { matches } | Self::Paused { matches, .. } => {
-                matches
-            }
+            Self::Candidate { matches, .. }
+            | Self::Complete { matches }
+            | Self::Paused { matches, .. } => matches,
         }
     }
 }
@@ -213,12 +219,15 @@ pub async fn walk_ancestry<R: AncestrySource + ?Sized>(
             // A repeated commit id on one chain is corruption; never loop.
             return Err(PublicationError::InvalidResponse);
         }
-        let record = source.read_commit(lease, next, cancel).await.map_err(|err| match err {
-            // A referenced record we cannot fetch is retryable transport
-            // evidence, never evidence that the commit is absent.
-            PublicationError::Absent => PublicationError::RemoteContentUnavailable,
-            other => other,
-        })?;
+        let record = source
+            .read_commit(lease, next, cancel)
+            .await
+            .map_err(|err| match err {
+                // A referenced record we cannot fetch is retryable transport
+                // evidence, never evidence that the commit is absent.
+                PublicationError::Absent => PublicationError::RemoteContentUnavailable,
+                other => other,
+            })?;
         if record.len() > format::MAX_COMMIT_BYTES {
             return Err(PublicationError::RecordTooLarge);
         }
@@ -234,9 +243,16 @@ pub async fn walk_ancestry<R: AncestrySource + ?Sized>(
             .collect();
         let is_candidate = goal.candidate == Some(next);
         if is_candidate || !hit.is_empty() {
-            matches.push(AncestryMatch { commit_id: next, is_candidate, operations: hit });
+            matches.push(AncestryMatch {
+                commit_id: next,
+                is_candidate,
+                operations: hit,
+            });
             if is_candidate {
-                return Ok(AncestryProgress::Candidate { commit_id: next, matches });
+                return Ok(AncestryProgress::Candidate {
+                    commit_id: next,
+                    matches,
+                });
             }
             if stop == AncestryStop::FirstMatch {
                 return Ok(AncestryProgress::Complete { matches });
@@ -262,10 +278,13 @@ pub async fn load_commit<R: AncestrySource + ?Sized>(
     commit: CommitId,
     cancel: &CancellationToken,
 ) -> Result<CommitV1, PublicationError> {
-    let record = source.read_commit(lease, commit, cancel).await.map_err(|err| match err {
-        PublicationError::Absent => PublicationError::RemoteContentUnavailable,
-        other => other,
-    })?;
+    let record = source
+        .read_commit(lease, commit, cancel)
+        .await
+        .map_err(|err| match err {
+            PublicationError::Absent => PublicationError::RemoteContentUnavailable,
+            other => other,
+        })?;
     if record.len() > format::MAX_COMMIT_BYTES {
         return Err(PublicationError::RecordTooLarge);
     }

@@ -6,8 +6,8 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use hfdrive_core::ids::AccountKey;
 use hfdrive_core::storage::{
-    BucketBinding, ByteRange, DriveBinding, ImmutableKey, ObjectRef, PayloadKey, RelativeKey, RemotePrefix, Sha256Digest,
-    StableSnapshot, XetFileId,
+    BucketBinding, ByteRange, DriveBinding, ImmutableKey, ObjectRef, OrdinaryPath, PayloadKey,
+    RelativeKey, RemotePrefix, Sha256Digest, StableSnapshot, XetFileId,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -19,7 +19,7 @@ use crate::auth::NativeLease;
 use crate::http;
 use crate::wire::{self, BatchResponseWire, TreeEntryWire};
 use crate::wire_budget::WireBudget;
-use crate::xet::{map_xet_error, XetStore};
+use crate::xet::{XetStore, map_xet_error};
 use crate::{NativeApi, NativeConfig, NativeError};
 use hfdrive_auth::TokenSource;
 
@@ -56,7 +56,11 @@ impl NativeTreeEntry {
     fn from_wire(entry: TreeEntryWire, mtime_nanos: Option<u64>) -> Self {
         Self {
             key: entry.path,
-            kind: if entry.is_file { PathKind::File } else { PathKind::Directory },
+            kind: if entry.is_file {
+                PathKind::File
+            } else {
+                PathKind::Directory
+            },
             size: entry.size,
             xet_file_id: entry.xet_hash,
             mtime: entry.mtime,
@@ -72,6 +76,22 @@ impl NativeTreeEntry {
 pub struct PageCursor(String);
 
 impl PageCursor {
+    /// Wraps an opaque continuation token for tests and callers that already
+    /// know its bucket. Every use still enforces the same-origin,
+    /// bucket-contained next-URL rule; construction is not proof of scope.
+    pub fn new(value: String) -> Result<Self, NativeError> {
+        if value.is_empty()
+            || value.len() > 4096
+            || value.bytes().any(|byte| byte.is_ascii_control())
+        {
+            return Err(NativeError::InvalidRequest {
+                detail: "page cursor must be non-empty, bounded, and free of control characters"
+                    .to_owned(),
+            });
+        }
+        Ok(Self(value))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -96,6 +116,16 @@ pub struct TreePage {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ObjectMetadata {
     pub key: RelativeKey,
+    pub size: u64,
+    pub xet_file_id: Option<XetFileId>,
+}
+
+/// Native HEAD metadata for one exact ordinary user path. Its key retains the
+/// ordinary grammar: literal `%` and `#` never pass through the managed
+/// [`RelativeKey`] grammar or lose their spelling.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OrdinaryObjectMetadata {
+    pub key: OrdinaryPath,
     pub size: u64,
     pub xet_file_id: Option<XetFileId>,
 }
@@ -170,7 +200,12 @@ pub struct BatchReport {
 
 impl Default for BatchReport {
     fn default() -> Self {
-        Self { submitted: 0, succeeded: 0, failures: Vec::new(), success: true }
+        Self {
+            submitted: 0,
+            succeeded: 0,
+            failures: Vec::new(),
+            success: true,
+        }
     }
 }
 
@@ -217,13 +252,12 @@ pub struct BoundObject {
 impl BoundObject {
     /// Rebuild a workspace-relative payload reference from its exact bucket key.
     pub fn payload_ref(&self, prefix: &RemotePrefix) -> Result<ObjectRef, NativeError> {
-        let suffix = if prefix.as_str().is_empty() {
-            self.key.as_str()
-        } else {
-            self.key.as_str().strip_prefix(prefix.as_str())
-                .and_then(|suffix| suffix.strip_prefix('/'))
-                .ok_or(NativeError::InvalidResponse)?
-        };
+        let suffix = self
+            .key
+            .as_str()
+            .strip_prefix(prefix.as_str())
+            .and_then(|suffix| suffix.strip_prefix('/'))
+            .ok_or(NativeError::InvalidResponse)?;
         let key: PayloadKey = suffix.parse().map_err(|_| NativeError::InvalidResponse)?;
         Ok(ObjectRef {
             key,
@@ -259,7 +293,8 @@ impl EventCursor {
     pub fn new(value: String) -> Result<Self, NativeError> {
         if value.is_empty() || value.len() > 512 || value.bytes().any(|b| b.is_ascii_control()) {
             return Err(NativeError::InvalidRequest {
-                detail: "event cursor must be non-empty, bounded, and free of control characters".to_owned(),
+                detail: "event cursor must be non-empty, bounded, and free of control characters"
+                    .to_owned(),
             });
         }
         Ok(Self(value))
@@ -292,10 +327,19 @@ pub struct NativeChange {
 /// is a deletion decision.
 #[derive(Clone, Debug)]
 pub enum NativeEvent {
-    Ready { cursor: Option<EventCursor> },
-    Changes { cursor: Option<EventCursor>, changes: Vec<NativeChange> },
-    Reset { reason: String },
-    Reconnect { cursor: Option<EventCursor> },
+    Ready {
+        cursor: Option<EventCursor>,
+    },
+    Changes {
+        cursor: Option<EventCursor>,
+        changes: Vec<NativeChange>,
+    },
+    Reset {
+        reason: String,
+    },
+    Reconnect {
+        cursor: Option<EventCursor>,
+    },
 }
 
 /// Raw SSE source for the later scheduler: typed events plus the last observed
@@ -304,7 +348,9 @@ pub enum NativeEvent {
 /// reports silence at the encoded-body level (heartbeats included) for the
 /// watch loop's reconnect fallback.
 pub struct NativeEventStream {
-    events: std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<wire::SseEvent, wire::SseError>> + Send>>,
+    events: std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = Result<wire::SseEvent, wire::SseError>> + Send>,
+    >,
     activity: std::sync::Arc<std::sync::Mutex<std::time::Instant>>,
     cursor: Option<EventCursor>,
     ended: bool,
@@ -318,10 +364,16 @@ impl NativeEventStream {
     /// Time since the last encoded body byte of the feed, heartbeat comments
     /// included.
     pub fn idle_for(&self) -> std::time::Duration {
-        self.activity.lock().unwrap_or_else(|e| e.into_inner()).elapsed()
+        self.activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
     }
 
-    pub async fn next_event(&mut self, cancel: &CancellationToken) -> Result<Option<NativeEvent>, NativeError> {
+    pub async fn next_event(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<NativeEvent>, NativeError> {
         loop {
             if self.ended {
                 return Ok(None);
@@ -346,7 +398,8 @@ impl NativeEventStream {
             }
             match event.event.as_str() {
                 "ready" | "reconnect" => {
-                    let cursor = wire::event_cursor(&event.data).map_err(|_| NativeError::InvalidResponse)?;
+                    let cursor = wire::event_cursor(&event.data)
+                        .map_err(|_| NativeError::InvalidResponse)?;
                     self.track(&cursor);
                     if event.event == "reconnect" {
                         self.ended = true;
@@ -355,13 +408,14 @@ impl NativeEventStream {
                     return Ok(Some(NativeEvent::Ready { cursor }));
                 }
                 "changes" => {
-                    let (cursor, changes) =
-                        wire::event_changes(&event.data).map_err(|_| NativeError::InvalidResponse)?;
+                    let (cursor, changes) = wire::event_changes(&event.data)
+                        .map_err(|_| NativeError::InvalidResponse)?;
                     self.track(&cursor);
                     return Ok(Some(NativeEvent::Changes { cursor, changes }));
                 }
                 "reset" => {
-                    let reason = wire::event_reset_reason(&event.data).map_err(|_| NativeError::InvalidResponse)?;
+                    let reason = wire::event_reset_reason(&event.data)
+                        .map_err(|_| NativeError::InvalidResponse)?;
                     self.ended = true;
                     return Ok(Some(NativeEvent::Reset { reason }));
                 }
@@ -459,7 +513,10 @@ impl RangeReader {
 
     /// Next ordered chunk, `Ok(None)` at end of the validated range. An empty
     /// range completes immediately without SDK work.
-    pub async fn next_chunk(&mut self, cancel: &CancellationToken) -> Result<Option<Bytes>, NativeError> {
+    pub async fn next_chunk(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Bytes>, NativeError> {
         if cancel.is_cancelled() {
             self.cancel();
             return Err(NativeError::Cancelled);
@@ -480,7 +537,11 @@ impl RangeReader {
                 }
                 None => {
                     self.done = true;
-                    return if self.remaining == 0 { Ok(None) } else { Err(NativeError::InvalidResponse) };
+                    return if self.remaining == 0 {
+                        Ok(None)
+                    } else {
+                        Err(NativeError::InvalidResponse)
+                    };
                 }
             }
         }
@@ -538,7 +599,8 @@ impl RangeReader {
             budget.note_logical_read(chunk.len() as u64);
         }
         if let Some(fill) = &mut self.fill {
-            fill.cache.insert(&fill.object, fill.next_offset, chunk.clone());
+            fill.cache
+                .insert(&fill.object, fill.next_offset, chunk.clone());
             fill.next_offset += chunk.len() as u64;
         }
         chunk
@@ -616,7 +678,9 @@ pub struct NativeBucketStore<T: TokenSource> {
 
 impl<T: TokenSource> Clone for NativeBucketStore<T> {
     fn clone(&self) -> Self {
-        Self { inner: self.inner.clone() }
+        Self {
+            inner: self.inner.clone(),
+        }
     }
 }
 
@@ -624,19 +688,31 @@ impl<T: TokenSource> NativeBucketStore<T> {
     /// The binding's `account_key` must equal the [`NativeApi`] account; a
     /// mismatch is [`NativeError::IdentityMismatch`] at construction, so a
     /// cross-account lease can never reach a dispatch from this store.
-    pub fn new(api: NativeApi<T>, binding: DriveBinding, config: NativeConfig) -> Result<Self, NativeError> {
+    pub fn new(
+        api: NativeApi<T>,
+        binding: DriveBinding,
+        config: NativeConfig,
+    ) -> Result<Self, NativeError> {
         if binding.account_key != api.account() {
             return Err(NativeError::IdentityMismatch);
         }
         Ok(Self {
-            inner: Arc::new(StoreInner { api, binding: StoreBinding::Managed(binding), config, xet: std::sync::Mutex::new(None) }),
+            inner: Arc::new(StoreInner {
+                api,
+                binding: StoreBinding::Managed(binding),
+                config,
+                xet: std::sync::Mutex::new(None),
+            }),
         })
     }
 
     /// Managed drive binding. Raw import stores deliberately have no workspace;
     /// callers through [`NativeRawStore`] never receive this accessor.
     pub fn binding(&self) -> &DriveBinding {
-        self.inner.binding.managed().expect("managed drive binding required")
+        self.inner
+            .binding
+            .managed()
+            .expect("managed drive binding required")
     }
 
     fn bucket(&self) -> &BucketBinding {
@@ -644,7 +720,11 @@ impl<T: TokenSource> NativeBucketStore<T> {
     }
 
     fn managed_prefix(&self) -> Result<&RemotePrefix, NativeError> {
-        self.inner.binding.managed().map(|binding| &binding.prefix).ok_or(NativeError::IdentityMismatch)
+        self.inner
+            .binding
+            .managed()
+            .map(|binding| &binding.prefix)
+            .ok_or(NativeError::IdentityMismatch)
     }
 
     /// Capture the operation lease; thread it through every dispatch of one
@@ -658,8 +738,11 @@ impl<T: TokenSource> NativeBucketStore<T> {
         if let Some(store) = guard.as_ref() {
             return Ok(store.clone());
         }
-        let store =
-            XetStore::new(&self.inner.config.xet_cache_dir, self.inner.config.xet_limits, self.inner.api.budget())?;
+        let store = XetStore::new(
+            &self.inner.config.xet_cache_dir,
+            self.inner.config.xet_limits,
+            self.inner.api.budget(),
+        )?;
         *guard = Some(store.clone());
         Ok(store)
     }
@@ -738,13 +821,22 @@ impl<T: TokenSource> NativeBucketStore<T> {
                 if index > 0 {
                     body.push(',');
                 }
-                body.push_str(&serde_json::to_string(key.as_str()).map_err(|_| NativeError::InvalidResponse)?);
+                body.push_str(
+                    &serde_json::to_string(key.as_str())
+                        .map_err(|_| NativeError::InvalidResponse)?,
+                );
             }
             body.push_str("]}");
             let response = self
                 .inner
                 .api
-                .post_bytes(lease, url.clone(), "application/json", Bytes::from(body), cancel)
+                .post_bytes(
+                    lease,
+                    url.clone(),
+                    "application/json",
+                    Bytes::from(body),
+                    cancel,
+                )
                 .await?;
             let values: Vec<serde_json::Value> =
                 serde_json::from_slice(&response).map_err(|_| NativeError::InvalidResponse)?;
@@ -759,7 +851,11 @@ impl<T: TokenSource> NativeBucketStore<T> {
                 let key = wire::wire_key(&entry.path)?;
                 report.found.push(PathInfo {
                     key,
-                    kind: if entry.is_file { PathKind::File } else { PathKind::Directory },
+                    kind: if entry.is_file {
+                        PathKind::File
+                    } else {
+                        PathKind::Directory
+                    },
                     size: entry.size,
                     xet_file_id: entry.xet_hash,
                 });
@@ -796,6 +892,32 @@ impl<T: TokenSource> NativeBucketStore<T> {
         }))
     }
 
+    /// Native HEAD metadata for one exact ordinary path (`Ok(None)` when the
+    /// object is absent). The typed ordinary key goes directly to the native
+    /// request, so literal `%` and `#` are encoded exactly once by the HTTP
+    /// layer rather than rejected by the internal managed-key grammar.
+    pub async fn ordinary_file_metadata(
+        &self,
+        lease: &NativeLease,
+        path: &OrdinaryPath,
+        cancel: &CancellationToken,
+    ) -> Result<Option<OrdinaryObjectMetadata>, NativeError> {
+        let (ns, name) = self.bucket_ns_name();
+        let Some((size, xet_hash)) = self
+            .inner
+            .api
+            .hf_file_metadata(lease, ns, name, path.as_str(), cancel)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(OrdinaryObjectMetadata {
+            key: path.clone(),
+            size,
+            xet_file_id: XetFileId::new(xet_hash).ok(),
+        }))
+    }
+
     /// Read one bounded managed metadata record through the native resolve path.
     /// A size gate rejects oversized records instead of truncating them; this is
     /// never a generic payload HTTP/Xet fallback.
@@ -807,21 +929,35 @@ impl<T: TokenSource> NativeBucketStore<T> {
         cancel: &CancellationToken,
     ) -> Result<Option<bytes::Bytes>, NativeError> {
         if max_bytes == 0 {
-            return Err(NativeError::InvalidRequest { detail: "record bound must be positive".to_owned() });
+            return Err(NativeError::InvalidRequest {
+                detail: "record bound must be positive".to_owned(),
+            });
         }
-        let Some(metadata) = self.file_metadata(lease, key, cancel).await? else { return Ok(None); };
+        let Some(metadata) = self.file_metadata(lease, key, cancel).await? else {
+            return Ok(None);
+        };
         if metadata.size > max_bytes as u64 {
-            return Err(NativeError::InvalidRequest { detail: "managed record exceeds its size bound".to_owned() });
+            return Err(NativeError::InvalidRequest {
+                detail: "managed record exceeds its size bound".to_owned(),
+            });
         }
         let (ns, name) = self.bucket_ns_name();
         let url = http::resolve_url(self.inner.api.endpoint(), ns, name, key.as_str())?;
-        self.inner.api.resolve_record(lease, url, max_bytes, cancel).await.map(Some)
+        self.inner
+            .api
+            .resolve_record(lease, url, max_bytes, cancel)
+            .await
+            .map(Some)
     }
 
     // ---- capability probes (usable before every publication transaction) ----
 
     /// Real native read-authorization check against the selected bucket.
-    pub async fn check_native_read(&self, lease: &NativeLease, cancel: &CancellationToken) -> Result<(), NativeError> {
+    pub async fn check_native_read(
+        &self,
+        lease: &NativeLease,
+        cancel: &CancellationToken,
+    ) -> Result<(), NativeError> {
         let (ns, name) = self.bucket_ns_name();
         let url = http::bucket_api_url(self.inner.api.endpoint(), ns, name, &[])?;
         self.inner.api.probe(lease, url, cancel).await
@@ -830,7 +966,11 @@ impl<T: TokenSource> NativeBucketStore<T> {
     /// Real native write-authorization check against the selected bucket
     /// (the write-token route requires write permission). The token body is
     /// never read.
-    pub async fn check_native_write(&self, lease: &NativeLease, cancel: &CancellationToken) -> Result<(), NativeError> {
+    pub async fn check_native_write(
+        &self,
+        lease: &NativeLease,
+        cancel: &CancellationToken,
+    ) -> Result<(), NativeError> {
         let (ns, name) = self.bucket_ns_name();
         let url = http::bucket_api_url(self.inner.api.endpoint(), ns, name, &["xet-write-token"])?;
         self.inner.api.probe(lease, url, cancel).await
@@ -880,7 +1020,10 @@ impl<T: TokenSource> NativeBucketStore<T> {
                 match op {
                     BatchOp::Add(add) => {
                         body.push_str("{\"type\":\"addFile\",\"path\":");
-                        body.push_str(&serde_json::to_string(add.key.as_str()).map_err(|_| NativeError::InvalidResponse)?);
+                        body.push_str(
+                            &serde_json::to_string(add.key.as_str())
+                                .map_err(|_| NativeError::InvalidResponse)?,
+                        );
                         body.push_str(",\"xetHash\":\"");
                         body.push_str(add.xet_file_id.as_str());
                         body.push_str("\",\"size\":");
@@ -889,7 +1032,10 @@ impl<T: TokenSource> NativeBucketStore<T> {
                     }
                     BatchOp::Delete(key) => {
                         body.push_str("{\"type\":\"deleteFile\",\"path\":");
-                        body.push_str(&serde_json::to_string(key.as_str()).map_err(|_| NativeError::InvalidResponse)?);
+                        body.push_str(
+                            &serde_json::to_string(key.as_str())
+                                .map_err(|_| NativeError::InvalidResponse)?,
+                        );
                         body.push('}');
                     }
                 }
@@ -898,9 +1044,16 @@ impl<T: TokenSource> NativeBucketStore<T> {
             let response = self
                 .inner
                 .api
-                .post_bytes(lease, url.clone(), "application/x-ndjson", Bytes::from(body), cancel)
+                .post_bytes(
+                    lease,
+                    url.clone(),
+                    "application/x-ndjson",
+                    Bytes::from(body),
+                    cancel,
+                )
                 .await?;
-            let value: serde_json::Value = serde_json::from_slice(&response).map_err(|_| NativeError::InvalidResponse)?;
+            let value: serde_json::Value =
+                serde_json::from_slice(&response).map_err(|_| NativeError::InvalidResponse)?;
             let chunk_report = BatchResponseWire::parse(value, chunk.len())?;
             report.submitted += chunk.len();
             report.succeeded += chunk_report.succeeded as usize;
@@ -927,7 +1080,9 @@ impl<T: TokenSource> NativeBucketStore<T> {
         checkpoint: &CasCommitCheckpoint,
     ) -> Result<StagedCommitted<T>, NativeError> {
         self.inner.api.check_lease(lease)?;
-        let target_key = self.managed_prefix()?.immutable_key(ImmutableKey::Payload(snapshot.upload_id));
+        let target_key = self
+            .managed_prefix()?
+            .immutable_key(ImmutableKey::Payload(snapshot.upload_id));
         if checkpoint.target_key != target_key.as_str()
             || checkpoint.size != snapshot.size
             || checkpoint.sha256 != snapshot.sha256
@@ -935,9 +1090,12 @@ impl<T: TokenSource> NativeBucketStore<T> {
             return Err(NativeError::SourceChanged);
         }
         Ok(StagedCommitted {
-            store: self.clone(), lease: lease.clone(), target_key,
+            store: self.clone(),
+            lease: lease.clone(),
+            target_key,
             xet_file_id: checkpoint.xet_file_id.clone(),
-            size: checkpoint.size, sha256: checkpoint.sha256,
+            size: checkpoint.size,
+            sha256: checkpoint.sha256,
         })
     }
 
@@ -964,7 +1122,9 @@ impl<T: TokenSource> NativeBucketStore<T> {
         self.inner.api.check_lease(lease)?;
         let (expected_size, expected_sha256) = match &source {
             UploadSource::Snapshot(snapshot) => {
-                let size = std::fs::metadata(&snapshot.path).map_err(|_| NativeError::SourceChanged)?.len();
+                let size = std::fs::metadata(&snapshot.path)
+                    .map_err(|_| NativeError::SourceChanged)?
+                    .len();
                 if size != snapshot.size {
                     return Err(NativeError::SourceChanged);
                 }
@@ -975,7 +1135,9 @@ impl<T: TokenSource> NativeBucketStore<T> {
         if let UploadSource::Record(bytes) = &source
             && bytes.len() > MAX_METADATA_BYTES
         {
-            return Err(NativeError::InvalidRequest { detail: "metadata record exceeds 1 MiB".to_owned() });
+            return Err(NativeError::InvalidRequest {
+                detail: "metadata record exceeds 1 MiB".to_owned(),
+            });
         }
         Ok(StagedUpload {
             store: self.clone(),
@@ -997,7 +1159,11 @@ impl<T: TokenSource> NativeBucketStore<T> {
         cancel: &CancellationToken,
     ) -> Result<ObjectRef, NativeError> {
         let upload_id = snapshot.upload_id;
-        let staged = self.begin_upload(lease, ImmutableKey::Payload(upload_id), UploadSource::Snapshot(snapshot))?;
+        let staged = self.begin_upload(
+            lease,
+            ImmutableKey::Payload(upload_id),
+            UploadSource::Snapshot(snapshot),
+        )?;
         let (ingested, _checkpoint) = staged.ingest(cancel).await?;
         let (committed, _checkpoint) = ingested.commit_cas(cancel).await?;
         let bound = committed.bind(cancel).await?;
@@ -1037,7 +1203,8 @@ impl<T: TokenSource> NativeBucketStore<T> {
         range: ByteRange,
         cancel: &CancellationToken,
     ) -> Result<RangeReader, NativeError> {
-        self.open_range_inner(lease, object, range, None, cancel).await
+        self.open_range_inner(lease, object, range, None, cancel)
+            .await
     }
 
     /// Same as [`NativeBucketStore::open_range`], served through a shared
@@ -1053,7 +1220,8 @@ impl<T: TokenSource> NativeBucketStore<T> {
         cache: &RangeCache,
         cancel: &CancellationToken,
     ) -> Result<RangeReader, NativeError> {
-        self.open_range_inner(lease, object, range, Some(cache), cancel).await
+        self.open_range_inner(lease, object, range, Some(cache), cancel)
+            .await
     }
 
     async fn open_range_inner(
@@ -1065,18 +1233,30 @@ impl<T: TokenSource> NativeBucketStore<T> {
         cancel: &CancellationToken,
     ) -> Result<RangeReader, NativeError> {
         self.inner.api.check_lease(lease)?;
-        range.validate_for(object.size).map_err(|_| NativeError::InvalidRange)?;
+        range
+            .validate_for(object.size)
+            .map_err(|_| NativeError::InvalidRange)?;
         if range.is_empty() {
             return Ok(RangeReader::empty());
         }
         if let Some(pieces) = cache.and_then(|cache| cache.lookup(object, range)) {
-            return Ok(RangeReader::cached(pieces, range.len(), self.inner.api.budget().clone(), self.inner.config.range_chunk_bytes));
+            return Ok(RangeReader::cached(
+                pieces,
+                range.len(),
+                self.inner.api.budget().clone(),
+                self.inner.config.range_chunk_bytes,
+            ));
         }
         let state = self.inner.api.client_state().await?;
         let refresh_url = XetStore::read_token_url(self.inner.api.endpoint(), self.bucket())?;
         let group = self
             .xet()?
-            .read_group(self.bucket(), &refresh_url, state.bearer.clone(), state.generation)
+            .read_group(
+                self.bucket(),
+                &refresh_url,
+                state.bearer.clone(),
+                state.generation,
+            )
             .await?;
         let info = crate::xet::file_info(object.xet_file_id.as_str(), object.size);
         let stream = tokio::select! {
@@ -1120,7 +1300,10 @@ impl<T: TokenSource> NativeBucketStore<T> {
                     query.append_pair("cursor", cursor.as_str());
                 }
                 Some(EventResume::Since(since)) => {
-                    if since.is_empty() || since.len() > 64 || since.bytes().any(|b| b.is_ascii_control()) {
+                    if since.is_empty()
+                        || since.len() > 64
+                        || since.bytes().any(|b| b.is_ascii_control())
+                    {
                         return Err(NativeError::InvalidRequest {
                             detail: "event resume instant must be bounded and free of control characters".to_owned(),
                         });
@@ -1153,7 +1336,9 @@ pub struct NativeRawStore<T: TokenSource> {
 
 impl<T: TokenSource> Clone for NativeRawStore<T> {
     fn clone(&self) -> Self {
-        Self { store: self.store.clone() }
+        Self {
+            store: self.store.clone(),
+        }
     }
 }
 
@@ -1196,14 +1381,22 @@ impl<T: TokenSource> NativeRawStore<T> {
     }
 
     /// Real native read-authorization check against the selected bucket.
-    pub async fn check_native_read(&self, lease: &NativeLease, cancel: &CancellationToken) -> Result<(), NativeError> {
+    pub async fn check_native_read(
+        &self,
+        lease: &NativeLease,
+        cancel: &CancellationToken,
+    ) -> Result<(), NativeError> {
         self.store.check_native_read(lease, cancel).await
     }
 
     /// Real native write-authorization check against the selected bucket.
     /// Callers run this at invocation and again before resumed uploads: a
     /// target listing or cached selection is never authorization.
-    pub async fn check_native_write(&self, lease: &NativeLease, cancel: &CancellationToken) -> Result<(), NativeError> {
+    pub async fn check_native_write(
+        &self,
+        lease: &NativeLease,
+        cancel: &CancellationToken,
+    ) -> Result<(), NativeError> {
         self.store.check_native_write(lease, cancel).await
     }
 
@@ -1270,7 +1463,8 @@ impl<T: TokenSource> NativeRawStore<T> {
         if checkpoint.target_key != key.as_str() {
             return Err(NativeError::SourceChanged);
         }
-        let checkpoint_key = RelativeKey::new(checkpoint.target_key.clone()).map_err(|_| NativeError::SourceChanged)?;
+        let checkpoint_key = RelativeKey::new(checkpoint.target_key.clone())
+            .map_err(|_| NativeError::SourceChanged)?;
         Ok(StagedCommitted {
             store: self.store.clone(),
             lease: lease.clone(),
@@ -1296,7 +1490,9 @@ pub(crate) async fn tree_page<T: TokenSource>(
     cancel: &CancellationToken,
 ) -> Result<TreePage, NativeError> {
     if !(1..=5000).contains(&limit) {
-        return Err(NativeError::InvalidRequest { detail: "tree page limit must be 1..=5000".to_owned() });
+        return Err(NativeError::InvalidRequest {
+            detail: "tree page limit must be 1..=5000".to_owned(),
+        });
     }
     let ns = bucket.owner_namespace.as_str();
     let name = bucket.bucket_name.as_str();
@@ -1310,7 +1506,7 @@ pub(crate) async fn tree_page<T: TokenSource>(
         None => {
             let mut tail = vec!["tree".to_owned()];
             if let Some(prefix) = prefix.filter(|p| !p.is_empty()) {
-                for part in wire::encode_key_path(prefix).split('/').filter(|s| !s.is_empty()) {
+                for part in prefix.split('/').filter(|s| !s.is_empty()) {
                     tail.push(part.to_owned());
                 }
             }
@@ -1324,7 +1520,8 @@ pub(crate) async fn tree_page<T: TokenSource>(
     };
 
     let (body, next) = api.get_page(lease, url, &api_prefix, cancel).await?;
-    let values: Vec<serde_json::Value> = serde_json::from_slice(&body).map_err(|_| NativeError::InvalidResponse)?;
+    let values: Vec<serde_json::Value> =
+        serde_json::from_slice(&body).map_err(|_| NativeError::InvalidResponse)?;
     let mut entries = Vec::with_capacity(values.len());
     for value in &values {
         let entry = TreeEntryWire::parse(value)?;
@@ -1335,6 +1532,26 @@ pub(crate) async fn tree_page<T: TokenSource>(
         entries,
         next: next.map(|url| PageCursor(url.into())),
     })
+}
+
+fn ingestion_sha256_matches(
+    expected_size: u64,
+    expected: Sha256Digest,
+    reported: Option<&str>,
+) -> bool {
+    let Some(reported) = reported else {
+        return true;
+    };
+    if reported.eq_ignore_ascii_case(&expected.to_string()) {
+        return true;
+    }
+    // hf-xet 1.8.1 emits the all-zero sentinel for an empty path upload.
+    // Zero size proves the source bytes are empty; every nonempty capture or
+    // different reported digest remains a source-integrity failure.
+    expected_size == 0
+        && expected == Sha256Digest::of(&[])
+        && reported.len() == 64
+        && reported.bytes().all(|byte| byte == b'0')
 }
 
 /// Staged upload: ingestion boundary not yet crossed.
@@ -1356,18 +1573,28 @@ impl<T: TokenSource> StagedUpload<T> {
     /// capture record; a mismatch is [`NativeError::SourceChanged`] and the
     /// upload must be recaptured, never bound. Returns the durable
     /// [`IngestionCheckpoint`] to persist before continuing.
-    pub async fn ingest(self, cancel: &CancellationToken) -> Result<(StagedIngested<T>, IngestionCheckpoint), NativeError> {
+    pub async fn ingest(
+        self,
+        cancel: &CancellationToken,
+    ) -> Result<(StagedIngested<T>, IngestionCheckpoint), NativeError> {
         self.store.inner.api.check_lease(&self.lease)?;
         if cancel.is_cancelled() {
             return Err(NativeError::Cancelled);
         }
-        let write_url = XetStore::write_token_url(self.store.inner.api.endpoint(), self.store.bucket())?;
+        let write_url =
+            XetStore::write_token_url(self.store.inner.api.endpoint(), self.store.bucket())?;
         let state = self.store.inner.api.client_state().await?;
-        let commit = self.store.xet()?.write_commit(&write_url, state.bearer.clone()).await?;
+        let commit = self
+            .store
+            .xet()?
+            .write_commit(&write_url, state.bearer.clone())
+            .await?;
 
         let handle = match self.source {
             UploadSource::Snapshot(snapshot) => {
-                let size = std::fs::metadata(&snapshot.path).map_err(|_| NativeError::SourceChanged)?.len();
+                let size = std::fs::metadata(&snapshot.path)
+                    .map_err(|_| NativeError::SourceChanged)?
+                    .len();
                 if size != self.expected_size {
                     return Err(NativeError::SourceChanged);
                 }
@@ -1405,12 +1632,15 @@ impl<T: TokenSource> StagedUpload<T> {
         if metadata.xet_info.file_size != Some(self.expected_size) {
             return Err(NativeError::SourceChanged);
         }
-        if let Some(reported) = metadata.xet_info.sha256.as_deref()
-            && !reported.eq_ignore_ascii_case(&self.expected_sha256.to_string())
-        {
+        if !ingestion_sha256_matches(
+            self.expected_size,
+            self.expected_sha256,
+            metadata.xet_info.sha256.as_deref(),
+        ) {
             return Err(NativeError::SourceChanged);
         }
-        let xet_file_id = XetFileId::new(metadata.xet_info.hash.clone()).map_err(|_| NativeError::InvalidResponse)?;
+        let xet_file_id = XetFileId::new(metadata.xet_info.hash.clone())
+            .map_err(|_| NativeError::InvalidResponse)?;
         let checkpoint = IngestionCheckpoint {
             target_key: self.target_key.to_string(),
             xet_file_id: xet_file_id.clone(),
@@ -1485,7 +1715,8 @@ impl<T: TokenSource> StagedIngested<T> {
             .uploads
             .get(&UniqueId(self.task_id))
             .ok_or(NativeError::InvalidResponse)?;
-        let hash = XetFileId::new(entry.xet_info.hash.clone()).map_err(|_| NativeError::InvalidResponse)?;
+        let hash = XetFileId::new(entry.xet_info.hash.clone())
+            .map_err(|_| NativeError::InvalidResponse)?;
         if hash != self.xet_file_id || entry.xet_info.file_size != Some(self.expected_size) {
             return Err(NativeError::InvalidResponse);
         }
@@ -1609,7 +1840,10 @@ impl RangeCache {
     pub fn new(max_bytes: u64) -> Self {
         Self {
             inner: Arc::new(RangeCacheInner {
-                state: std::sync::Mutex::new(RangeCacheState { max_bytes, ..RangeCacheState::default() }),
+                state: std::sync::Mutex::new(RangeCacheState {
+                    max_bytes,
+                    ..RangeCacheState::default()
+                }),
             }),
         }
     }
@@ -1624,12 +1858,20 @@ impl RangeCache {
 
     /// The current budget in bytes.
     pub fn max_bytes(&self) -> u64 {
-        self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).max_bytes
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .max_bytes
     }
 
     /// Currently cached bytes.
     pub fn used_bytes(&self) -> u64 {
-        self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).used_bytes
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .used_bytes
     }
 
     /// Number of cached segments (diagnostics).
@@ -1673,7 +1915,8 @@ impl RangeCache {
                 break;
             }
             let from = (cursor - segment.start) as usize;
-            let to = ((range.end_exclusive() - segment.start).min(segment.end_exclusive - segment.start)) as usize;
+            let to = ((range.end_exclusive() - segment.start)
+                .min(segment.end_exclusive - segment.start)) as usize;
             pieces.push(segment.bytes.slice(from..to));
             touched.push(index);
             cursor = segment.start + to as u64;
@@ -1755,7 +1998,12 @@ impl RangeCache {
                     });
                 }
             }
-            survivors.push(CacheSegment { start, end_exclusive: clipped_end, bytes, used_at: stamp });
+            survivors.push(CacheSegment {
+                start,
+                end_exclusive: clipped_end,
+                bytes,
+                used_at: stamp,
+            });
             survivors.sort_by_key(|segment| segment.start);
             *segments = survivors;
         }
@@ -1815,13 +2063,45 @@ mod tests {
     }
 
     #[test]
+    fn empty_ingestion_digest_sentinel_is_narrowly_accepted() {
+        let empty = Sha256Digest::of(&[]);
+        let zeros = "0".repeat(64);
+        assert!(ingestion_sha256_matches(0, empty, Some(&zeros)));
+        assert!(ingestion_sha256_matches(0, empty, Some(&empty.to_string())));
+        assert!(ingestion_sha256_matches(0, empty, None));
+        assert!(!ingestion_sha256_matches(1, empty, Some(&zeros)));
+        assert!(!ingestion_sha256_matches(
+            0,
+            Sha256Digest::of(b"not empty"),
+            Some(&zeros)
+        ));
+        assert!(!ingestion_sha256_matches(0, empty, Some(&"ab".repeat(32))));
+    }
+
+    #[test]
+    fn page_cursor_constructor_bounds_opaque_tokens_without_claiming_scope() {
+        let cursor = PageCursor::new(
+            "https://huggingface.co/api/buckets/alice/demo/tree?cursor=next".to_owned(),
+        )
+        .unwrap();
+        assert!(cursor.as_str().ends_with("cursor=next"));
+        assert!(PageCursor::new(String::new()).is_err());
+        assert!(PageCursor::new("next\nurl".to_owned()).is_err());
+        assert!(PageCursor::new("x".repeat(4097)).is_err());
+    }
+
+    #[test]
     fn lookup_hits_exactly_on_complete_coverage_and_clips_edges() {
         let cache = RangeCache::new(1024);
         let object = object(100, "aa");
         cache.insert(&object, 10, Bytes::from_static(b"0123456789"));
         let window = cache.lookup(&object, range(12, 18, 100)).unwrap();
         assert_eq!(concat(&window), b"234567");
-        assert_eq!(cache.lookup(&object, range(8, 12, 100)), None, "partial coverage is a miss");
+        assert_eq!(
+            cache.lookup(&object, range(8, 12, 100)),
+            None,
+            "partial coverage is a miss"
+        );
         assert_eq!(cache.lookup(&object, range(0, 100, 100)), None);
     }
 
@@ -1839,10 +2119,16 @@ mod tests {
     fn version_identity_pins_cached_bytes() {
         let cache = RangeCache::new(1024);
         let first = object(100, "cc");
-        let same_key_other_version = ObjectRef { xet_file_id: XetFileId::new("dd".repeat(32)).unwrap(), ..first.clone() };
+        let same_key_other_version = ObjectRef {
+            xet_file_id: XetFileId::new("dd".repeat(32)).unwrap(),
+            ..first.clone()
+        };
         cache.insert(&first, 0, Bytes::from_static(b"data"));
         assert!(cache.lookup(&first, range(0, 4, 100)).is_some());
-        assert_eq!(cache.lookup(&same_key_other_version, range(0, 4, 100)), None);
+        assert_eq!(
+            cache.lookup(&same_key_other_version, range(0, 4, 100)),
+            None
+        );
     }
 
     #[test]
@@ -1851,7 +2137,10 @@ mod tests {
         let object = object(100, "ee");
         cache.insert(&object, 0, Bytes::from_static(b"aaaa"));
         cache.insert(&object, 2, Bytes::from_static(b"bbbb"));
-        assert_eq!(concat(&cache.lookup(&object, range(0, 6, 100)).unwrap()), b"aabbbb");
+        assert_eq!(
+            concat(&cache.lookup(&object, range(0, 6, 100)).unwrap()),
+            b"aabbbb"
+        );
         assert_eq!(cache.used_bytes(), 6);
     }
 
@@ -1865,12 +2154,21 @@ mod tests {
         assert!(cache.lookup(&object, range(0, 4, 100)).is_some());
         cache.insert(&object, 8, Bytes::from_static(b"2222"));
         assert_eq!(cache.used_bytes(), 8);
-        assert!(cache.lookup(&object, range(4, 8, 100)).is_none(), "the untouched segment was evicted");
+        assert!(
+            cache.lookup(&object, range(4, 8, 100)).is_none(),
+            "the untouched segment was evicted"
+        );
         assert!(cache.lookup(&object, range(0, 4, 100)).is_some());
         cache.set_max_bytes(4);
         assert_eq!(cache.used_bytes(), 4);
-        assert!(cache.lookup(&object, range(0, 4, 100)).is_some(), "the most recently touched segment remains");
-        assert!(cache.lookup(&object, range(8, 12, 100)).is_none(), "the least recently used segment is evicted");
+        assert!(
+            cache.lookup(&object, range(0, 4, 100)).is_some(),
+            "the most recently touched segment remains"
+        );
+        assert!(
+            cache.lookup(&object, range(8, 12, 100)).is_none(),
+            "the least recently used segment is evicted"
+        );
     }
 
     #[test]
@@ -1879,9 +2177,17 @@ mod tests {
         let object = object(10, "ab");
         cache.insert(&object, 8, Bytes::from_static(b"0123456789"));
         let window = cache.lookup(&object, range(8, 10, 10)).unwrap();
-        assert_eq!(concat(&window), b"01", "inserts clip the segment's leading bytes to the validated object size");
+        assert_eq!(
+            concat(&window),
+            b"01",
+            "inserts clip the segment's leading bytes to the validated object size"
+        );
         cache.insert(&object, 0, Bytes::from_static(b"0123456789"));
-        assert_eq!(cache.used_bytes(), 2, "a segment larger than the whole budget is not cached");
+        assert_eq!(
+            cache.used_bytes(),
+            2,
+            "a segment larger than the whole budget is not cached"
+        );
     }
 
     #[test]

@@ -6,17 +6,19 @@
 //! through). Wire and logical counters are asserted separately. No external
 //! network, no live HF proof.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
-use hfdrive_auth::{AuthorizationAuthority, AuthorizationError, AuthorizationLease, SecretAccessToken, TokenSource};
+use hfdrive_auth::{
+    AuthorizationAuthority, AuthorizationError, AuthorizationLease, SecretAccessToken, TokenSource,
+};
 use hfdrive_core::ids::{AccountKey, UploadId, WorkspaceId};
 use hfdrive_core::storage::{
-    ByteRange, BucketBinding, BucketId, BucketName, DriveBinding, Namespace, ObjectRef, OwnerId, OwnerKind,
-    PayloadKey, RelativeKey, RemotePrefix, Sha256Digest, XetFileId,
+    BucketBinding, BucketId, BucketName, ByteRange, DriveBinding, Namespace, ObjectRef, OwnerId,
+    OwnerKind, PayloadKey, RelativeKey, RemotePrefix, Sha256Digest, XetFileId,
 };
 use hfdrive_hf::wire_budget::{BudgetConfig, Direction, WireBudget};
 use hfdrive_hf::{NativeApi, NativeConfig, NativeControl, NativeEvent, OwnerRef, RangeCache};
@@ -91,7 +93,11 @@ async fn fixture(responses: Arc<dyn Fn(&str, &str) -> Vec<u8> + Send + Sync>) ->
             }
         }
     });
-    Fixture { addr, requests, _task: task }
+    Fixture {
+        addr,
+        requests,
+        _task: task,
+    }
 }
 
 fn raw_response(body: &[u8]) -> Vec<u8> {
@@ -143,7 +149,10 @@ impl TokenSource for Stub {
         }
     }
 
-    fn authorization_lease(&self, _account: AccountKey) -> Result<AuthorizationLease, AuthorizationError> {
+    fn authorization_lease(
+        &self,
+        _account: AccountKey,
+    ) -> Result<AuthorizationLease, AuthorizationError> {
         Ok(self.lease.clone())
     }
 }
@@ -168,7 +177,7 @@ fn drive(account_key: AccountKey) -> DriveBinding {
             owner_kind: OwnerKind::Personal,
             owner_namespace: Namespace::new("ns".to_owned()).unwrap(),
         },
-        prefix: RemotePrefix::new(String::new()).unwrap(),
+        prefix: RemotePrefix::workspace(),
         workspace_id: WorkspaceId::new(),
     }
 }
@@ -186,7 +195,11 @@ fn owner_ref() -> OwnerRef {
 struct Hook(WireBudget);
 
 impl transport_budget::TransportBudgetHook for Hook {
-    fn gate(&self, direction: transport_budget::Direction, bytes: u64) -> transport_budget::GateFuture {
+    fn gate(
+        &self,
+        direction: transport_budget::Direction,
+        bytes: u64,
+    ) -> transport_budget::GateFuture {
         let direction = match direction {
             transport_budget::Direction::Upload => Direction::Upload,
             transport_budget::Direction::Download => Direction::Download,
@@ -216,13 +229,31 @@ async fn sdk_transport_path_meters_real_streaming_bodies_and_honors_drop() {
 
     // 1) Exact accounting over a real streaming response body.
     let client = reqwest::Client::new();
-    let response = client.get(format!("http://{}/stream", fixture.addr)).send().await.unwrap();
-    let collected = transport_budget::collect_gated(response, transport_budget::Direction::Download).await.unwrap();
-    assert_eq!(collected.as_ref(), body.as_slice(), "bytes pass unchanged through the gate");
+    let response = client
+        .get(format!("http://{}/stream", fixture.addr))
+        .send()
+        .await
+        .unwrap();
+    let collected =
+        transport_budget::collect_gated(response, transport_budget::Direction::Download)
+            .await
+            .unwrap();
+    assert_eq!(
+        collected.as_ref(),
+        body.as_slice(),
+        "bytes pass unchanged through the gate"
+    );
     assert!(fixture.requests.load(Ordering::SeqCst) >= 1);
     let counters = budget.counters();
-    assert_eq!(counters.wire_read_bytes, body.len() as u64, "every encoded body byte is counted exactly once");
-    assert_eq!(counters.logical_read_bytes, 0, "wire bytes are never reported as logical bytes");
+    assert_eq!(
+        counters.wire_read_bytes,
+        body.len() as u64,
+        "every encoded body byte is counted exactly once"
+    );
+    assert_eq!(
+        counters.logical_read_bytes, 0,
+        "wire bytes are never reported as logical bytes"
+    );
 
     // 2) A stalled gate does not deliver; dropping it mid-wait (what request
     //    cancellation does at every boundary) leaves accounting consistent and
@@ -232,13 +263,23 @@ async fn sdk_transport_path_meters_real_streaming_bodies_and_honors_drop() {
     let before = budget.counters().wire_read_bytes;
     let doomed = budget.gate(Direction::Download, 1024);
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), doomed).await.is_err(),
+        tokio::time::timeout(Duration::from_millis(300), doomed)
+            .await
+            .is_err(),
         "an exhausted 1 B/s bucket must not complete promptly"
     );
-    assert_eq!(budget.counters().wire_read_bytes, before + 1024, "dropped gates count at admission and leak no tokens");
+    assert_eq!(
+        budget.counters().wire_read_bytes,
+        before + 1024,
+        "dropped gates count at admission and leak no tokens"
+    );
     budget.set_rates(0, 0);
     budget.gate(Direction::Download, 8).await;
-    assert_eq!(budget.counters().wire_read_bytes, before + 1024 + 8, "the budget stays usable after a dropped gate");
+    assert_eq!(
+        budget.counters().wire_read_bytes,
+        before + 1024 + 8,
+        "the budget stays usable after a dropped gate"
+    );
 }
 
 /// Pacing is enforced at the encoded-body boundary (not after the fact and not
@@ -256,17 +297,27 @@ async fn pacing_blocks_delivery_until_a_live_rate_change_releases_it() {
         Ok(Bytes::from_static(b"abcdefgh")),
     ]);
     let mut gated = budget.gate_stream(Direction::Download, source);
-    let first = tokio::time::timeout(Duration::from_secs(2), gated.next()).await.expect("burst is immediate").unwrap().unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(2), gated.next())
+        .await
+        .expect("burst is immediate")
+        .unwrap()
+        .unwrap();
     assert_eq!(first, Bytes::from_static(b"12345678"));
     // Second chunk needs a full token refill at 8 B/s: it must NOT deliver
     // within the burst window. The pending chunk stays inside the stream.
     assert!(
-        tokio::time::timeout(Duration::from_millis(400), gated.next()).await.is_err(),
+        tokio::time::timeout(Duration::from_millis(400), gated.next())
+            .await
+            .is_err(),
         "pacing holds the chunk at the boundary instead of delivering early"
     );
     // A live budget change releases it at once.
     budget.set_rates(0, 0);
-    let second = tokio::time::timeout(Duration::from_secs(2), gated.next()).await.unwrap().unwrap().unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(2), gated.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(second, Bytes::from_static(b"abcdefgh"));
     assert_eq!(budget.counters().wire_read_bytes, 16);
 }
@@ -278,18 +329,40 @@ async fn native_api_request_and_response_bodies_are_metered_exactly() {
     let fixture = fixture(Arc::new(|_method, _path| raw_response(b"[]"))).await;
     let budget = WireBudget::new(BudgetConfig::default());
     let endpoint = format!("http://{}", fixture.addr);
-    let api = NativeApi::new_with_budget(stub(account()), account(), endpoint.clone(), budget.clone()).unwrap();
-    let control = NativeControl::new(api.clone(), NativeConfig { endpoint, ..NativeConfig::default() });
+    let api =
+        NativeApi::new_with_budget(stub(account()), account(), endpoint.clone(), budget.clone())
+            .unwrap();
+    let control = NativeControl::new(
+        api.clone(),
+        NativeConfig {
+            endpoint,
+            ..NativeConfig::default()
+        },
+    );
     let lease = api.capture_lease().unwrap();
     let cancel = CancellationToken::new();
 
     // GET: one bounded JSON response body.
-    control.list_buckets(&lease, &owner_ref(), &cancel).await.unwrap();
-    assert_eq!(budget.counters().wire_read_bytes, 2, "the exact encoded response body is counted");
+    control
+        .list_buckets(&lease, &owner_ref(), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        budget.counters().wire_read_bytes,
+        2,
+        "the exact encoded response body is counted"
+    );
 
     // POST: request body and response body both cross the boundary.
     let store = control.open_store(drive(account())).unwrap();
-    let report = store.paths_info(&lease, &[RelativeKey::new("a".to_owned()).unwrap()], &cancel).await.unwrap();
+    let report = store
+        .paths_info(
+            &lease,
+            &[RelativeKey::new("a".to_owned()).unwrap()],
+            &cancel,
+        )
+        .await
+        .unwrap();
     assert!(report.found.is_empty());
     let counters = budget.counters();
     assert_eq!(
@@ -297,7 +370,11 @@ async fn native_api_request_and_response_bodies_are_metered_exactly() {
         "{\"paths\":[\"a\"]}".len() as u64,
         "the exact encoded request body is counted"
     );
-    assert_eq!(counters.wire_read_bytes, 2 + 2, "response bodies accumulate exactly");
+    assert_eq!(
+        counters.wire_read_bytes,
+        2 + 2,
+        "response bodies accumulate exactly"
+    );
 }
 
 /// SSE feed bytes (heartbeats included) are wire-metered and observable at the
@@ -309,19 +386,36 @@ async fn sse_feed_bytes_are_metered_including_heartbeats() {
     let fixture = fixture(Arc::new(move |_method, _path| raw_response(&served))).await;
     let budget = WireBudget::new(BudgetConfig::default());
     let endpoint = format!("http://{}", fixture.addr);
-    let api = NativeApi::new_with_budget(stub(account()), account(), endpoint.clone(), budget.clone()).unwrap();
-    let control = NativeControl::new(api.clone(), NativeConfig { endpoint, ..NativeConfig::default() });
+    let api =
+        NativeApi::new_with_budget(stub(account()), account(), endpoint.clone(), budget.clone())
+            .unwrap();
+    let control = NativeControl::new(
+        api.clone(),
+        NativeConfig {
+            endpoint,
+            ..NativeConfig::default()
+        },
+    );
     let store = control.open_store(drive(account())).unwrap();
     let lease = api.capture_lease().unwrap();
     let cancel = CancellationToken::new();
 
     let mut stream = store.events(&lease, None, &cancel).await.unwrap();
     match stream.next_event(&cancel).await.unwrap() {
-        Some(NativeEvent::Ready { cursor }) => assert_eq!(cursor.as_ref().map(|cursor| cursor.as_str()), Some("c1")),
+        Some(NativeEvent::Ready { cursor }) => {
+            assert_eq!(cursor.as_ref().map(|cursor| cursor.as_str()), Some("c1"))
+        }
         other => panic!("unexpected event: {other:?}"),
     }
-    assert_eq!(budget.counters().wire_read_bytes, feed.len() as u64, "heartbeat bytes count as wire bytes");
-    assert!(stream.idle_for() < Duration::from_secs(30), "activity tracking sees feed bytes");
+    assert_eq!(
+        budget.counters().wire_read_bytes,
+        feed.len() as u64,
+        "heartbeat bytes count as wire bytes"
+    );
+    assert!(
+        stream.idle_for() < Duration::from_secs(30),
+        "activity tracking sees feed bytes"
+    );
 }
 
 /// A cached range read delivers reconstructed content (logical counters) with
@@ -329,7 +423,13 @@ async fn sse_feed_bytes_are_metered_including_heartbeats() {
 #[tokio::test]
 async fn cached_range_reads_count_logical_bytes_and_zero_wire_bytes() {
     let budget = WireBudget::new(BudgetConfig::default());
-    let api = NativeApi::new_with_budget(stub(account()), account(), "http://127.0.0.1:1".to_owned(), budget.clone()).unwrap();
+    let api = NativeApi::new_with_budget(
+        stub(account()),
+        account(),
+        "http://127.0.0.1:1".to_owned(),
+        budget.clone(),
+    )
+    .unwrap();
     let control = NativeControl::new(api.clone(), NativeConfig::default());
     let store = control.open_store(drive(account())).unwrap();
     let lease = api.capture_lease().unwrap();
@@ -344,7 +444,13 @@ async fn cached_range_reads_count_logical_bytes_and_zero_wire_bytes() {
     let cache = RangeCache::new(1024);
     cache.insert(&object, 0, Bytes::from_static(b"0123456789abcdef"));
     let mut reader = store
-        .open_range_cached(&lease, &object, ByteRange::new(4, 12, 16).unwrap(), &cache, &cancel)
+        .open_range_cached(
+            &lease,
+            &object,
+            ByteRange::new(4, 12, 16).unwrap(),
+            &cache,
+            &cancel,
+        )
         .await
         .unwrap();
     let mut delivered = Vec::new();
@@ -353,6 +459,12 @@ async fn cached_range_reads_count_logical_bytes_and_zero_wire_bytes() {
     }
     assert_eq!(delivered, b"456789ab");
     let counters = budget.counters();
-    assert_eq!(counters.logical_read_bytes, 8, "reconstructed content is counted as logical bytes");
-    assert_eq!(counters.wire_read_bytes, 0, "a cache hit moves no wire bytes");
+    assert_eq!(
+        counters.logical_read_bytes, 8,
+        "reconstructed content is counted as logical bytes"
+    );
+    assert_eq!(
+        counters.wire_read_bytes, 0,
+        "a cache hit moves no wire bytes"
+    );
 }

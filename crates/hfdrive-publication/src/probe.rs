@@ -2,7 +2,7 @@
 //!
 //! One probe run is an explicit setup/CLI action against a dedicated
 //! connection. It never touches the live managed workspace: every external
-//! create happens under the isolated owned prefix `hfdrive-probe/<run-id>/`,
+//! create happens under the isolated owned prefix `.hfdrive/probes/<run-id>/`,
 //! and every key is journaled (reserved) in durable state **before** its
 //! effect. Cleanup deletes exactly the keys this run provably created —
 //! there is no listing, prefix delete, or general garbage collection.
@@ -24,9 +24,10 @@
 //! nothing is silently skipped or reported as success.
 //!
 //! Interrupted runs resume: the journal preserves exact created keys and
-//! ambiguous effects are reconciled against remote existence before the run
-//! converges. Wall-clock-free deterministic payload bytes keep the fixture
-//! tests and the live probe measuring identical data.
+//! ambiguous effects are reconciled against owner-specific remote bytes before
+//! the run converges. Absence alone leaves an unanswered create unresolved.
+//! Wall-clock-free deterministic payload bytes keep the fixture tests and the
+//! live probe measuring identical data.
 #![forbid(unsafe_code)]
 
 use std::future::Future;
@@ -49,9 +50,11 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::ancestry::{self, AncestryCursor, AncestryGoal, AncestryProgress, AncestrySource, AncestryStop};
+use crate::ancestry::{
+    self, AncestryCursor, AncestryGoal, AncestryProgress, AncestrySource, AncestryStop,
+};
 use crate::coordinator::{
-    decode_head, map_native_error, to_head_bytes, PublicationNative, PayloadPlacement, RangeSource,
+    PayloadPlacement, PublicationNative, RangeSource, decode_head, map_native_error, to_head_bytes,
 };
 use crate::transport::{BoundedRecord, ProbeKey, ProbeNamespace, ProbeRecord};
 use crate::{OpaqueEtag, PublicationError, PublishOutcome};
@@ -151,10 +154,11 @@ pub struct ProbeRequest {
 }
 
 impl ProbeRequest {
-    /// The owned bucket-relative namespace shared by native uploads and S3.
+    /// The owned bucket-relative namespace shared by native uploads and S3:
+    /// `.hfdrive/probes/<run-id>`, from the same grammar as every probe key.
     pub fn prefix(&self) -> RemotePrefix {
-        RemotePrefix::new(format!("hfdrive-probe/{}", self.run_id.as_uuid()))
-            .expect("a nonzero run UUID forms a valid probe prefix")
+        ProbeKey::prefix(*self.run_id.as_uuid())
+            .expect("a non-nil run UUID forms a valid probe prefix")
     }
 }
 
@@ -358,7 +362,9 @@ pub struct WireBytes {
 pub struct ProbeCleanupReport {
     /// Keys deleted in this run.
     pub deleted: Vec<String>,
-    /// Keys that could not be deleted (retained; retried on resume).
+    /// Keys retained because deletion failed or their create effect remains
+    /// unresolved. The exact journal keys are reported for a later resume;
+    /// unresolved keys are never cleanup candidates merely because they exist.
     pub retained: Vec<String>,
 }
 
@@ -395,7 +401,9 @@ impl ProbeReport {
     /// Whether every measured dimension passed. `NotRun` dimensions do not
     /// pass; the caller reports them as named gates.
     pub fn all_passed(&self) -> bool {
-        self.checks.iter().all(|check| check.outcome == ProbeOutcome::Passed)
+        self.checks
+            .iter()
+            .all(|check| check.outcome == ProbeOutcome::Passed)
     }
 }
 
@@ -420,6 +428,11 @@ const ALL_CHECKS: [ProbeCheckKind; 8] = [
     ProbeCheckKind::StaleOverwriteRejected,
     ProbeCheckKind::AmbiguousCasRecovery,
 ];
+
+struct ReconciliationOutcome {
+    cleanup: ProbeCleanupReport,
+    unresolved: bool,
+}
 
 #[derive(Default)]
 struct CheckLog {
@@ -452,11 +465,23 @@ impl CheckLog {
     }
 
     fn failed(&mut self, kind: ProbeCheckKind, expected: &str, observed: &str, detail: &str) {
-        self.record(kind, expected, observed, ProbeOutcome::Failed, Some(detail.to_owned()));
+        self.record(
+            kind,
+            expected,
+            observed,
+            ProbeOutcome::Failed,
+            Some(detail.to_owned()),
+        );
     }
 
     fn not_run(&mut self, kind: ProbeCheckKind, reason: &str) {
-        self.record(kind, "dimension executed", "not executed", ProbeOutcome::NotRun, Some(reason.to_owned()));
+        self.record(
+            kind,
+            "dimension executed",
+            "not executed",
+            ProbeOutcome::NotRun,
+            Some(reason.to_owned()),
+        );
     }
 
     /// Fills every dimension not yet recorded as `NotRun`, in canonical order.
@@ -466,7 +491,12 @@ impl CheckLog {
                 self.not_run(kind, reason);
             }
         }
-        self.entries.sort_by_key(|(kind, _)| ALL_CHECKS.iter().position(|k| k == kind).unwrap_or(usize::MAX));
+        self.entries.sort_by_key(|(kind, _)| {
+            ALL_CHECKS
+                .iter()
+                .position(|k| k == kind)
+                .unwrap_or(usize::MAX)
+        });
     }
 
     fn into_checks(self) -> Vec<ProbeCheck> {
@@ -515,8 +545,16 @@ impl<T: ProbeTransport> AncestrySource for MiniSource<'_, T> {
     ) -> impl Future<Output = Result<BoundedRecord, PublicationError>> + Send {
         async move {
             let name = format!("commits/{commit}.json");
-            let key = ProbeKey::new(self.run_id, &name).map_err(|_| PublicationError::KeyOutOfScope)?;
-            read_with_absence_retry(self.transport, lease, &key, format::MAX_COMMIT_BYTES, cancel).await
+            let key =
+                ProbeKey::new(self.run_id, &name).map_err(|_| PublicationError::KeyOutOfScope)?;
+            read_with_absence_retry(
+                self.transport,
+                lease,
+                &key,
+                format::MAX_COMMIT_BYTES,
+                cancel,
+            )
+            .await
         }
     }
 }
@@ -531,7 +569,12 @@ where
     /// wire-budget handle the adapters meter with; it is used only to report
     /// measured wire-byte deltas.
     pub fn new(journal: J, native: N, transport: T, budget: WireBudget) -> Self {
-        Self { journal, native, transport, budget }
+        Self {
+            journal,
+            native,
+            transport,
+            budget,
+        }
     }
 
     /// Executes one probe run (or resumes an interrupted one with the same
@@ -559,13 +602,36 @@ where
         let wire_before = self.budget.counters();
         let mut created_keys: Vec<String> = Vec::new();
 
-        // Reconcile an interrupted run first: ambiguous create effects become
-        // `Created`/`NotCreated` against observed remote existence, then every
-        // provably-owned key of the old run is deleted idempotently.
-        let prior = self.journal.keys(request.connection_id, request.run_id).await?;
+        // Reconcile an interrupted run first. Owner-specific bytes resolve an
+        // ambiguous create; absence leaves it pending because its PUT may land
+        // later. Every positively owned old key must be deleted before a fixed
+        // probe key can be armed again.
+        let prior = self
+            .journal
+            .keys(request.connection_id, request.run_id)
+            .await?;
         let resumed = !prior.is_empty();
         if resumed {
-            self.reconcile_and_clean(request, run_id, &prior, cancel).await?;
+            let recovery = self
+                .reconcile_and_clean(request, run_id, &prior, cancel)
+                .await?;
+            if recovery.unresolved || !recovery.cleanup.retained.is_empty() {
+                log.finalize(
+                    "previous probe effects remain unresolved or retained; no fresh measurement was attempted",
+                );
+                return Ok(ProbeReport {
+                    run_id,
+                    connection_id: request.connection_id,
+                    mode: request.mode,
+                    resumed,
+                    checks: log.into_checks(),
+                    capabilities,
+                    created_keys,
+                    cleanup: recovery.cleanup,
+                    wire_bytes: Some(wire_delta(wire_before, self.budget.counters())),
+                    staging_kept: false,
+                });
+            }
         }
 
         let mut cleanup = ProbeCleanupReport::default();
@@ -609,7 +675,7 @@ where
 
         // ---- deterministic payload capture (local, journaled key later) ----
         let upload_id = UploadId::new();
-        let staging_path = request.staging_dir.join(format!("hfdrive-probe-{run_id}.bin"));
+        let staging_path = request.staging_dir.join(format!("probes-{run_id}.bin"));
         let (size, sha256) = write_probe_capture(&staging_path, cancel).await?;
         let snapshot = StableSnapshot {
             snapshot_id: hfdrive_core::ids::SnapshotId::new(),
@@ -622,10 +688,12 @@ where
         // ---- native Xet upload with journal-before-effect ----
         let payload_name = format!("objects/{upload_id}");
         let payload_key = self.reserve(request, &payload_name).await?;
-        self.mark(request, &payload_key, ProbeKeyState::CreateInFlight).await?;
+        self.mark(request, &payload_key, ProbeKeyState::CreateInFlight)
+            .await?;
         let placement = match self.native.upload_snapshot(&lease, snapshot, cancel).await {
             Ok(evidence) => {
-                self.mark(request, &payload_key, ProbeKeyState::Created).await?;
+                self.mark(request, &payload_key, ProbeKeyState::Created)
+                    .await?;
                 created_keys.push(payload_key.as_str().to_owned());
                 PayloadPlacement {
                     object: hfdrive_core::storage::ObjectRef {
@@ -640,21 +708,26 @@ where
             }
             Err(err) => {
                 // Ambiguous dispatches (cancelled/transport-class) leave the
-                // key `CreateInFlight`; a resume reconciles it against remote
-                // existence. Definite rejections become `NotCreated`.
+                // key `CreateInFlight`; a resume keeps that exact native key
+                // pending unless the journal already proves creation. Definite
+                // rejections become `NotCreated`.
                 if !native_effect_unknown(&err) {
-                    self.mark(request, &payload_key, ProbeKeyState::NotCreated).await?;
+                    self.mark(request, &payload_key, ProbeKeyState::NotCreated)
+                        .await?;
                 }
                 return Err(ProbeError::Native(err));
             }
         };
 
         // ---- native visibility ----
-        let payload_full = probe_key(self.native.drive().prefix.as_str(), &payload_name);
-        match self.native.paths_info(&lease, std::slice::from_ref(&payload_full), cancel).await {
+        match self
+            .native
+            .paths_info(&lease, std::slice::from_ref(payload_key.relative()), cancel)
+            .await
+        {
             Ok(report) => {
-                let key = payload_full;
-                let found = report.found.iter().find(|info| info.key == key);
+                let key = payload_key.relative();
+                let found = report.found.iter().find(|info| &info.key == key);
                 match found {
                     Some(info)
                         if info.size == size
@@ -693,16 +766,45 @@ where
         }
 
         // ---- ranged verification against known source bytes ----
-        self.verify_ranges(&lease, &placement, size, &mut log, &mut capabilities, cancel).await?;
+        self.verify_ranges(
+            &lease,
+            &placement,
+            size,
+            &mut log,
+            &mut capabilities,
+            cancel,
+        )
+        .await?;
 
         // ---- S3 visibility and body/ETag coherence ----
-        self.measure_s3(&lease, request, run_id, &placement, size, sha256, &mut log, &mut capabilities, &mut created_keys, cancel).await?;
+        self.measure_s3(
+            &lease,
+            request,
+            run_id,
+            &placement,
+            size,
+            sha256,
+            &mut log,
+            &mut capabilities,
+            &mut created_keys,
+            cancel,
+        )
+        .await?;
 
         // ---- conditional-publication measurements ----
-        self.measure_conditional(&lease, request, &mut log, &mut capabilities, &mut created_keys, cancel).await?;
+        self.measure_conditional(
+            &lease,
+            request,
+            &mut log,
+            &mut capabilities,
+            &mut created_keys,
+            cancel,
+        )
+        .await?;
 
         // ---- discarded-response recovery through committed ancestry ----
-        self.measure_recovery(&lease, request, run_id, &mut log, &mut created_keys, cancel).await?;
+        self.measure_recovery(&lease, request, run_id, &mut log, &mut created_keys, cancel)
+            .await?;
 
         // ---- owned cleanup of everything this run created ----
         cleanup = self.cleanup(request, cancel).await?;
@@ -734,16 +836,24 @@ where
         cancel: &CancellationToken,
     ) -> Result<ProbeCleanupReport, ProbeError> {
         let run_id = *request.run_id.as_uuid();
-        let candidates = self.journal.cleanup_candidates(request.connection_id, request.run_id).await?;
+        let candidates = self
+            .journal
+            .cleanup_candidates(request.connection_id, request.run_id)
+            .await?;
         let mut keys = Vec::with_capacity(candidates.len());
         for record in &candidates {
-            let name = owned_name(run_id, &record.key).ok_or(PublicationError::KeyOutOfScope)?;
-            keys.push(ProbeKey::new(run_id, &name).map_err(|_| PublicationError::KeyOutOfScope)?);
+            let name =
+                ProbeKey::owned_name(run_id, &record.key).ok_or(PublicationError::KeyOutOfScope)?;
+            keys.push(ProbeKey::new(run_id, name).map_err(|_| PublicationError::KeyOutOfScope)?);
         }
         let mut report = ProbeCleanupReport::default();
         let lease = self.native.capture_lease()?;
         for (record, key) in candidates.iter().zip(&keys) {
-            match self.transport.delete_owned(&lease, std::slice::from_ref(key), cancel).await {
+            match self
+                .transport
+                .delete_owned(&lease, std::slice::from_ref(key), cancel)
+                .await
+            {
                 Ok(_) => {
                     self.mark(request, key, ProbeKeyState::Deleted).await?;
                     report.deleted.push(record.key.clone());
@@ -765,7 +875,10 @@ where
     async fn reserve(&self, request: &ProbeRequest, name: &str) -> Result<ProbeKey, ProbeError> {
         let run_id = *request.run_id.as_uuid();
         let key = ProbeKey::new(run_id, name).map_err(|_| PublicationError::KeyOutOfScope)?;
-        let known = self.journal.keys(request.connection_id, request.run_id).await?;
+        let known = self
+            .journal
+            .keys(request.connection_id, request.run_id)
+            .await?;
         if !known.iter().any(|record| record.key == key.as_str()) {
             self.journal
                 .reserve(ProbeKeyRecord::reserved(
@@ -785,46 +898,103 @@ where
         key: &ProbeKey,
         state: ProbeKeyState,
     ) -> Result<(), ProbeError> {
-        self.journal.set_state(request.connection_id, request.run_id, key.as_str(), state).await?;
+        self.journal
+            .set_state(request.connection_id, request.run_id, key.as_str(), state)
+            .await?;
         Ok(())
     }
 
+    /// Resolves an ambiguous create only from owner-specific destination
+    /// bytes. Absence is not proof that an unanswered PUT did not create the
+    /// key: the PUT may land after this GET. Absent and failed observations
+    /// therefore leave the journaled effect in flight so resume must reconcile
+    /// and clean it before another create.
+    async fn ambiguous_create_state(
+        &self,
+        lease: &NativeLease,
+        request: &ProbeRequest,
+        key: &ProbeKey,
+        name: &str,
+        max_bytes: usize,
+        cancel: &CancellationToken,
+    ) -> Result<ProbeKeyState, ProbeError> {
+        match self.transport.read(lease, key, max_bytes, cancel).await {
+            Ok(current) => Ok(create_state(
+                PublishOutcome::Ambiguous,
+                *request.run_id.as_uuid(),
+                *request.connection_id.as_uuid(),
+                name,
+                Some(current.body()),
+            )),
+            Err(PublicationError::Absent) => Ok(ProbeKeyState::CreateInFlight),
+            Err(PublicationError::Cancelled) => Err(PublicationError::Cancelled.into()),
+            Err(_) => Ok(ProbeKeyState::CreateInFlight),
+        }
+    }
+
     /// Reconciles ambiguous create effects of an interrupted run against
-    /// observed remote existence, then deletes every confirmed key of the old
-    /// run so the resumed run starts from a known-empty owned namespace.
+    /// owner-specific remote bytes, then deletes every confirmed key of the
+    /// old run. An absent destination stays unresolved: its unanswered PUT may
+    /// still land, so the caller must not arm the fixed key again yet.
     async fn reconcile_and_clean(
         &self,
         request: &ProbeRequest,
         run_id: Uuid,
         prior: &[ProbeKeyRecord],
         cancel: &CancellationToken,
-    ) -> Result<(), ProbeError> {
+    ) -> Result<ReconciliationOutcome, ProbeError> {
         let lease = self.native.capture_lease()?;
+        let fixture_id = *request.connection_id.as_uuid();
+        let mut unresolved = false;
+        let mut unresolved_keys = Vec::new();
         for record in prior {
             if record.state != ProbeKeyState::CreateInFlight {
                 continue;
             }
-            let name = owned_name(run_id, &record.key).ok_or(PublicationError::KeyOutOfScope)?;
-            let key = ProbeKey::new(run_id, &name).map_err(|_| PublicationError::KeyOutOfScope)?;
-            let exists = if name.starts_with("objects/") {
-                let full = probe_key(self.native.drive().prefix.as_str(), &name);
-                self.native
-                    .object_metadata(&lease, &full, cancel)
-                    .await
-                    .map_err(map_native_error)?
-                    .is_some()
+            let name =
+                ProbeKey::owned_name(run_id, &record.key).ok_or(PublicationError::KeyOutOfScope)?;
+            let key = ProbeKey::new(run_id, name).map_err(|_| PublicationError::KeyOutOfScope)?;
+            let state = if name.starts_with("objects/") || name.starts_with("catalog/") {
+                // A native payload/catalog bind has no run-specific bytes
+                // that can establish ownership after its response is lost.
+                // In particular, existence (or absence) is not permission to
+                // settle this journal row: a committed bind may still be
+                // visible, and a late bind may follow an absent observation.
+                // Keep the exact key pending instead of allocating another
+                // upload ID or silently orphaning the 16 MiB fixture. Only a
+                // successful native response, journaled as Created, grants
+                // cleanup rights for these effects.
+                ProbeKeyState::CreateInFlight
             } else {
-                match self.transport.read(&lease, &key, format::MAX_COMMIT_BYTES, cancel).await {
-                    Ok(_) => true,
-                    Err(PublicationError::Absent) => false,
+                match self
+                    .transport
+                    .read(&lease, &key, format::MAX_COMMIT_BYTES, cancel)
+                    .await
+                {
+                    Ok(current) if run_owns_record(run_id, fixture_id, name, current.body()) => {
+                        ProbeKeyState::Created
+                    }
+                    Ok(_) => ProbeKeyState::NotCreated,
+                    Err(PublicationError::Absent) => ProbeKeyState::CreateInFlight,
                     Err(err) => return Err(ProbeError::Publication(err)),
                 }
             };
-            let state = if exists { ProbeKeyState::Created } else { ProbeKeyState::NotCreated };
-            self.mark(request, &key, state).await?;
+            if state == ProbeKeyState::CreateInFlight {
+                unresolved = true;
+                unresolved_keys.push(record.key.clone());
+            } else {
+                self.mark(request, &key, state).await?;
+            }
         }
-        self.cleanup(request, cancel).await?;
-        Ok(())
+        let mut cleanup = self.cleanup(request, cancel).await?;
+        // The report must name unresolved effects as well as failed deletes;
+        // otherwise a committed native bind whose response was lost would be
+        // invisible to the caller even though its exact key remains pending.
+        cleanup.retained.extend(unresolved_keys);
+        Ok(ReconciliationOutcome {
+            cleanup,
+            unresolved,
+        })
     }
 
     // ---- measurement steps ----
@@ -842,7 +1012,15 @@ where
     ) -> Result<(), ProbeError> {
         let expected = probe_payload_sha256();
         // Whole-object read: digest and length must match the capture.
-        match self.read_range(lease, placement, ByteRange::new(0, size, size).unwrap(), cancel).await {
+        match self
+            .read_range(
+                lease,
+                placement,
+                ByteRange::new(0, size, size).unwrap(),
+                cancel,
+            )
+            .await
+        {
             Ok(bytes) if bytes.len() as u64 == size && Sha256Digest::of(&bytes) == expected => {}
             Ok(_) => {
                 log.failed(
@@ -865,8 +1043,13 @@ where
             }
         }
         // Boundary and EOF slices plus one empty range.
-        let slices: [(u64, u64); 5] =
-            [(0, 4096), (4095, 4097), (size / 2, size / 2 + 8192), (size - 1, size), (0, 0)];
+        let slices: [(u64, u64); 5] = [
+            (0, 4096),
+            (4095, 4097),
+            (size / 2, size / 2 + 8192),
+            (size - 1, size),
+            (0, 0),
+        ];
         let mut ok = true;
         let mut detail = String::new();
         for (start, end) in slices {
@@ -911,7 +1094,10 @@ where
         range: ByteRange,
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>, NativeError> {
-        let mut reader = self.native.open_range(lease, &placement.object, range, cancel).await?;
+        let mut reader = self
+            .native
+            .open_range(lease, &placement.object, range, cancel)
+            .await?;
         let mut out = Vec::with_capacity(range.len() as usize);
         while let Some(chunk) = reader.next_chunk(cancel).await? {
             out.extend_from_slice(&chunk);
@@ -936,8 +1122,17 @@ where
         cancel: &CancellationToken,
     ) -> Result<(), ProbeError> {
         let payload_name = placement.object.key.to_string();
-        let payload_key = ProbeKey::new(run_id, &payload_name).map_err(|_| PublicationError::KeyOutOfScope)?;
-        match read_with_absence_retry(&self.transport, lease, &payload_key, crate::transport::MAX_PROBE_READ_BYTES, cancel).await {
+        let payload_key =
+            ProbeKey::new(run_id, &payload_name).map_err(|_| PublicationError::KeyOutOfScope)?;
+        match read_with_absence_retry(
+            &self.transport,
+            lease,
+            &payload_key,
+            crate::transport::MAX_PROBE_READ_BYTES,
+            cancel,
+        )
+        .await
+        {
             Ok(record) => {
                 if record.len() as u64 == size && Sha256Digest::of(record.body()) == sha256 {
                     capabilities.s3_read = true;
@@ -975,21 +1170,42 @@ where
         // GET body/ETag coherence on a small owned record.
         let name = "records/coherence.json";
         let key = self.reserve(request, name).await?;
-        let body = ProbeRecord::new(br#"{"probe":"coherence"}"#.to_vec()).unwrap();
-        self.mark(request, &key, ProbeKeyState::CreateInFlight).await?;
-        match self.transport.create(&lease, &key, body.clone(), cancel).await {
+        let fixture_id = *request.connection_id.as_uuid();
+        let body = ProbeRecord::new(coherence_body(run_id, fixture_id)).unwrap();
+        self.mark(request, &key, ProbeKeyState::CreateInFlight)
+            .await?;
+        match self
+            .transport
+            .create(&lease, &key, body.clone(), cancel)
+            .await
+        {
             Ok(PublishOutcome::Committed) => {
                 self.mark(request, &key, ProbeKeyState::Created).await?;
                 created_keys.push(key.as_str().to_owned());
             }
-            Ok(_) => {
-                // The guard was lost to something already at the key; record
-                // observed existence honestly (the namespace is run-owned).
-                let exists = matches!(
-                    self.transport.read(&lease, &key, crate::transport::MAX_PROBE_RECORD_BYTES, cancel).await,
-                    Ok(_)
+            Ok(PublishOutcome::PreconditionFailed) => {
+                // A definitive lost guard proves this run did not create the
+                // destination. Never turn a subsequent GET into delete rights.
+                self.mark(request, &key, ProbeKeyState::NotCreated).await?;
+                log.failed(
+                    ProbeCheckKind::GetBodyEtagCoherence,
+                    "GET body and entity tag come from one coherent response",
+                    "owned record creation lost its guard",
+                    "the existing destination is not owned by this run",
                 );
-                let state = if exists { ProbeKeyState::Created } else { ProbeKeyState::NotCreated };
+                return Ok(());
+            }
+            Ok(PublishOutcome::Ambiguous) => {
+                let state = self
+                    .ambiguous_create_state(
+                        &lease,
+                        request,
+                        &key,
+                        name,
+                        crate::transport::MAX_PROBE_RECORD_BYTES,
+                        cancel,
+                    )
+                    .await?;
                 self.mark(request, &key, state).await?;
                 if state == ProbeKeyState::Created {
                     created_keys.push(key.as_str().to_owned());
@@ -998,13 +1214,27 @@ where
                     ProbeCheckKind::GetBodyEtagCoherence,
                     "GET body and entity tag come from one coherent response",
                     "owned record creation lost its guard",
-                    "If-None-Match: * did not guard the create",
+                    "only run-specific bytes prove cleanup ownership",
                 );
                 return Ok(());
             }
             Err(err) => {
-                if !publication_effect_unknown(&err) {
-                    self.mark(request, &key, ProbeKeyState::NotCreated).await?;
+                let state = if publication_effect_unknown(&err) {
+                    self.ambiguous_create_state(
+                        &lease,
+                        request,
+                        &key,
+                        name,
+                        crate::transport::MAX_PROBE_RECORD_BYTES,
+                        cancel,
+                    )
+                    .await?
+                } else {
+                    ProbeKeyState::NotCreated
+                };
+                self.mark(request, &key, state).await?;
+                if state == ProbeKeyState::Created {
+                    created_keys.push(key.as_str().to_owned());
                 }
                 let detail = format!("create failed: {}", err);
                 log.failed(
@@ -1016,11 +1246,28 @@ where
                 return Ok(());
             }
         }
-        let first = self.transport.read(&lease, &key, crate::transport::MAX_PROBE_RECORD_BYTES, cancel).await;
-        let second = self.transport.read(&lease, &key, crate::transport::MAX_PROBE_RECORD_BYTES, cancel).await;
+        let first = self
+            .transport
+            .read(
+                &lease,
+                &key,
+                crate::transport::MAX_PROBE_RECORD_BYTES,
+                cancel,
+            )
+            .await;
+        let second = self
+            .transport
+            .read(
+                &lease,
+                &key,
+                crate::transport::MAX_PROBE_RECORD_BYTES,
+                cancel,
+            )
+            .await;
         match (first, second) {
             (Ok(a), Ok(b)) => {
-                let strong = a.etag().as_str().starts_with('"') && !a.etag().as_str().starts_with("W/");
+                let strong =
+                    a.etag().as_str().starts_with('"') && !a.etag().as_str().starts_with("W/");
                 if a.body() == b.body()
                     && a.etag() == b.etag()
                     && a.body() == body.as_bytes()
@@ -1067,21 +1314,53 @@ where
     ) -> Result<(), ProbeError> {
         let name = "records/guarded.json";
         let key = self.reserve(request, name).await?;
-        let body = ProbeRecord::new(br#"{"probe":"guarded"}"#.to_vec()).unwrap();
+        let body = ProbeRecord::new(guarded_body(
+            *request.run_id.as_uuid(),
+            *request.connection_id.as_uuid(),
+        ))
+        .unwrap();
 
         // Guarded create: the second create must lose its guard.
-        self.mark(request, &key, ProbeKeyState::CreateInFlight).await?;
-        match self.transport.create(&lease, &key, body.clone(), cancel).await {
+        self.mark(request, &key, ProbeKeyState::CreateInFlight)
+            .await?;
+        match self
+            .transport
+            .create(&lease, &key, body.clone(), cancel)
+            .await
+        {
             Ok(PublishOutcome::Committed) => {
                 self.mark(request, &key, ProbeKeyState::Created).await?;
                 created_keys.push(key.as_str().to_owned());
             }
-            Ok(_) | Err(_) => {
-                let state = matches!(
-                    self.transport.read(&lease, &key, crate::transport::MAX_PROBE_RECORD_BYTES, cancel).await,
-                    Ok(_)
+            Ok(PublishOutcome::PreconditionFailed) => {
+                // A lost If-None-Match guard proves somebody else already
+                // owns the destination. Existence is not creation evidence:
+                // never journal that key for this run's cleanup.
+                self.mark(request, &key, ProbeKeyState::NotCreated).await?;
+                log.failed(
+                    ProbeCheckKind::GuardedCreate,
+                    "If-None-Match: * creates exactly once",
+                    "first guarded create did not commit",
+                    "the guarded destination already existed and is not owned by this run",
                 );
-                let observed_state = if state { ProbeKeyState::Created } else { ProbeKeyState::NotCreated };
+                return Ok(());
+            }
+            Ok(PublishOutcome::Ambiguous) => {
+                // An ambiguous dispatch may be our own earlier effect. Claim
+                // it only when the exact expected body is observed; a mere
+                // existing key is never sufficient cleanup ownership proof.
+                // A failed verification read leaves the effect in flight, so
+                // resume cannot issue another create over unresolved cleanup.
+                let observed_state = self
+                    .ambiguous_create_state(
+                        &lease,
+                        request,
+                        &key,
+                        name,
+                        crate::transport::MAX_PROBE_RECORD_BYTES,
+                        cancel,
+                    )
+                    .await?;
                 self.mark(request, &key, observed_state).await?;
                 if observed_state == ProbeKeyState::Created {
                     created_keys.push(key.as_str().to_owned());
@@ -1094,8 +1373,44 @@ where
                 );
                 return Ok(());
             }
+            Err(err) => {
+                // A permission denial (or another definitive rejection) is
+                // proof that this dispatch did not create the record. Only
+                // transport-class failures need unanswered-create recovery;
+                // treating a denial as pending would block every later retry
+                // even after the credentials were corrected.
+                let observed_state = if publication_effect_unknown(&err) {
+                    self.ambiguous_create_state(
+                        &lease,
+                        request,
+                        &key,
+                        name,
+                        crate::transport::MAX_PROBE_RECORD_BYTES,
+                        cancel,
+                    )
+                    .await?
+                } else {
+                    ProbeKeyState::NotCreated
+                };
+                self.mark(request, &key, observed_state).await?;
+                if observed_state == ProbeKeyState::Created {
+                    created_keys.push(key.as_str().to_owned());
+                }
+                let detail = format!("first guarded create failed: {err}");
+                log.failed(
+                    ProbeCheckKind::GuardedCreate,
+                    "If-None-Match: * creates exactly once",
+                    "first guarded create did not commit",
+                    &detail,
+                );
+                return Ok(());
+            }
         }
-        match self.transport.create(&lease, &key, body.clone(), cancel).await {
+        match self
+            .transport
+            .create(&lease, &key, body.clone(), cancel)
+            .await
+        {
             Ok(PublishOutcome::PreconditionFailed) => {
                 capabilities.conditional_create = true;
                 log.passed(
@@ -1122,7 +1437,15 @@ where
         }
 
         // Two simultaneous writers with the same preserved validator.
-        let current = self.transport.read(&lease, &key, crate::transport::MAX_PROBE_RECORD_BYTES, cancel).await?;
+        let current = self
+            .transport
+            .read(
+                &lease,
+                &key,
+                crate::transport::MAX_PROBE_RECORD_BYTES,
+                cancel,
+            )
+            .await?;
         let etag = current.etag().clone();
         let left = ProbeRecord::new(br#"{"probe":"writer-a"}"#.to_vec()).unwrap();
         let right = ProbeRecord::new(br#"{"probe":"writer-b"}"#.to_vec()).unwrap();
@@ -1158,7 +1481,11 @@ where
         // Stale validator: the record moved above `etag` in the previous step,
         // so the old validator must now be refused. An incorrectly spelled
         // validator is refused locally before any dispatch.
-        match self.transport.replace(&lease, &key, &etag, body.clone(), cancel).await {
+        match self
+            .transport
+            .replace(&lease, &key, &etag, body.clone(), cancel)
+            .await
+        {
             Ok(PublishOutcome::PreconditionFailed) => {
                 let wrong_rejected = OpaqueEtag::new("not-an-etag".to_owned()).is_err()
                     && OpaqueEtag::new("W/\"weak\"".to_owned()).is_err();
@@ -1210,18 +1537,29 @@ where
         created_keys: &mut Vec<String>,
         cancel: &CancellationToken,
     ) -> Result<(), ProbeError> {
-        let workspace = WorkspaceId::new();
-        let root_item_id = ItemId::new();
-        let device_id = DeviceId::new();
-        let op0 = OperationId::new();
+        let workspace = WorkspaceId::from_uuid(run_id).expect("probe run IDs are nonzero");
+        // The caller controls run_id, so it is not ownership evidence for an
+        // unguarded native binding. Fresh fixture identities keep any two
+        // journals with the same explicit run ID from sharing the initial
+        // catalog/commit. The stable journal partition remains the ownership
+        // evidence used when an interrupted native effect is reconciled.
+        let owner_id = *request.connection_id.as_uuid();
+        let fixture_id = *GenerationId::new().as_uuid();
+        let root_item_id = ItemId::from_uuid(fixture_id).expect("generation IDs are nonzero");
+        let device_id = DeviceId::from_uuid(owner_id).expect("connection IDs are nonzero");
+        let op0 = OperationId::from_uuid(fixture_id).expect("generation IDs are nonzero");
         let op1 = OperationId::new();
-        let c0 = CommitId::new();
+        let c0 = CommitId::from_uuid(fixture_id).expect("generation IDs are nonzero");
         let c1 = CommitId::new();
 
         let (catalog_root, publish_set) =
             catalog::initialize(root_item_id, op0).map_err(crate::coordinator::map_format_error)?;
         let (page_hash, page_bytes) = catalog::encode_and_hash(
-            &publish_set.pages.first().expect("initial catalog has exactly one page").1,
+            &publish_set
+                .pages
+                .first()
+                .expect("initial catalog has exactly one page")
+                .1,
         )
         .map_err(crate::coordinator::map_format_error)?;
 
@@ -1249,8 +1587,8 @@ where
             workspace_id: workspace,
             root_item_id,
             commit_id: c0,
-            generation: GenerationId::new(),
-            required_features: Vec::new(),
+            generation: GenerationId::from_uuid(owner_id).expect("connection IDs are nonzero"),
+            required_features: hfdrive_core::format::required_features(),
         };
         let head1 = HeadV1 {
             commit_id: c1,
@@ -1277,7 +1615,8 @@ where
             ),
         ] {
             let key = self.reserve(request, &name).await?;
-            self.mark(request, &key, ProbeKeyState::CreateInFlight).await?;
+            self.mark(request, &key, ProbeKeyState::CreateInFlight)
+                .await?;
             match self
                 .native
                 .upload_record(lease, target, bytes, cancel)
@@ -1291,7 +1630,10 @@ where
                     if !native_effect_unknown(&err) {
                         self.mark(request, &key, ProbeKeyState::NotCreated).await?;
                     }
-                    let detail = format!("mini publication record upload failed: {}", map_native_error(err));
+                    let detail = format!(
+                        "mini publication record upload failed: {}",
+                        map_native_error(err)
+                    );
                     log.not_run(ProbeCheckKind::AmbiguousCasRecovery, &detail);
                     return Ok(());
                 }
@@ -1302,41 +1644,106 @@ where
         let head_name = "HEAD";
         let head_key = self.reserve(request, head_name).await?;
         let head0_bytes = to_head_bytes(&head0)?;
-        self.mark(request, &head_key, ProbeKeyState::CreateInFlight).await?;
+        self.mark(request, &head_key, ProbeKeyState::CreateInFlight)
+            .await?;
         match self
             .transport
-            .create(&lease, &head_key, ProbeRecord::new(head0_bytes).unwrap(), cancel)
+            .create(
+                &lease,
+                &head_key,
+                ProbeRecord::new(head0_bytes).unwrap(),
+                cancel,
+            )
             .await
         {
             Ok(PublishOutcome::Committed) => {
-                self.mark(request, &head_key, ProbeKeyState::Created).await?;
+                self.mark(request, &head_key, ProbeKeyState::Created)
+                    .await?;
                 created_keys.push(head_key.as_str().to_owned());
             }
-            Ok(_) | Err(_) => {
-                let exists = matches!(
-                    self.transport.read(&lease, &head_key, format::MAX_HEAD_BYTES, cancel).await,
-                    Ok(_)
+            Ok(PublishOutcome::PreconditionFailed) => {
+                self.mark(request, &head_key, ProbeKeyState::NotCreated)
+                    .await?;
+                log.not_run(
+                    ProbeCheckKind::AmbiguousCasRecovery,
+                    "mini HEAD already existed and is not owned by this run",
                 );
-                let state = if exists { ProbeKeyState::Created } else { ProbeKeyState::NotCreated };
+                return Ok(());
+            }
+            Ok(PublishOutcome::Ambiguous) => {
+                let state = self
+                    .ambiguous_create_state(
+                        &lease,
+                        request,
+                        &head_key,
+                        head_name,
+                        format::MAX_HEAD_BYTES,
+                        cancel,
+                    )
+                    .await?;
                 self.mark(request, &head_key, state).await?;
                 if state == ProbeKeyState::Created {
                     created_keys.push(head_key.as_str().to_owned());
                 }
-                log.not_run(ProbeCheckKind::AmbiguousCasRecovery, "mini HEAD create did not commit cleanly");
+                log.not_run(
+                    ProbeCheckKind::AmbiguousCasRecovery,
+                    "mini HEAD create did not commit cleanly; only run-specific bytes prove ownership",
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                // A definitive denial cannot later produce a HEAD. Settle it
+                // as NotCreated so a same-run retry can proceed after the
+                // permission or credential correction; only an unanswered
+                // dispatch requires owner-specific recovery evidence.
+                let state = if publication_effect_unknown(&err) {
+                    self.ambiguous_create_state(
+                        &lease,
+                        request,
+                        &head_key,
+                        head_name,
+                        format::MAX_HEAD_BYTES,
+                        cancel,
+                    )
+                    .await?
+                } else {
+                    ProbeKeyState::NotCreated
+                };
+                self.mark(request, &head_key, state).await?;
+                if state == ProbeKeyState::Created {
+                    created_keys.push(head_key.as_str().to_owned());
+                }
+                let detail = format!(
+                    "mini HEAD create failed: {err}; only run-specific bytes prove ownership"
+                );
+                log.not_run(ProbeCheckKind::AmbiguousCasRecovery, &detail);
                 return Ok(());
             }
         }
-        let head_record = self.transport.read(&lease, &head_key, format::MAX_HEAD_BYTES, cancel).await?;
+        let head_record = self
+            .transport
+            .read(&lease, &head_key, format::MAX_HEAD_BYTES, cancel)
+            .await?;
         let etag = head_record.etag().clone();
 
         // The verdict of this replacement is deliberately discarded.
         let _ignored = self
             .transport
-            .replace(&lease, &head_key, &etag, ProbeRecord::new(to_head_bytes(&head1)?).unwrap(), cancel)
+            .replace(
+                &lease,
+                &head_key,
+                &etag,
+                ProbeRecord::new(to_head_bytes(&head1)?).unwrap(),
+                cancel,
+            )
             .await;
 
         // Recovery: resolve the candidate purely from committed ancestry.
-        let current = match self.transport.read(&lease, &head_key, format::MAX_HEAD_BYTES, cancel).await {
+        let current = match self
+            .transport
+            .read(&lease, &head_key, format::MAX_HEAD_BYTES, cancel)
+            .await
+        {
             Ok(record) => match decode_head(record.body()) {
                 Ok(head) => head,
                 Err(err) => {
@@ -1361,8 +1768,14 @@ where
                 return Ok(());
             }
         };
-        let source = MiniSource { transport: &self.transport, run_id };
-        let goal = AncestryGoal { candidate: Some(c1), operations: vec![op1] };
+        let source = MiniSource {
+            transport: &self.transport,
+            run_id,
+        };
+        let goal = AncestryGoal {
+            candidate: Some(c1),
+            operations: vec![op1],
+        };
         let outcome = ancestry::walk_ancestry(
             &source,
             lease,
@@ -1370,7 +1783,10 @@ where
             AncestryCursor::begin(current.commit_id),
             &goal,
             AncestryStop::CandidateOrComplete,
-            ancestry::AncestryBounds { max_commits: 8, max_bytes: 256 * 1024 },
+            ancestry::AncestryBounds {
+                max_commits: 8,
+                max_bytes: 256 * 1024,
+            },
             cancel,
         )
         .await;
@@ -1413,9 +1829,14 @@ where
 /// Writes the deterministic 16 MiB probe capture to `path`, streaming the
 /// digest while writing. An existing file at the right size is verified and
 /// reused (interrupted-run resume).
-async fn write_probe_capture(path: &std::path::Path, cancel: &CancellationToken) -> Result<(u64, Sha256Digest), ProbeError> {
+async fn write_probe_capture(
+    path: &std::path::Path,
+    cancel: &CancellationToken,
+) -> Result<(u64, Sha256Digest), ProbeError> {
     if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|_| ProbeError::Staging)?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|_| ProbeError::Staging)?;
     }
     if let Ok(metadata) = tokio::fs::metadata(path).await {
         if metadata.len() == probe_payload_len() {
@@ -1425,7 +1846,9 @@ async fn write_probe_capture(path: &std::path::Path, cancel: &CancellationToken)
             }
         }
     }
-    let mut file = tokio::fs::File::create(path).await.map_err(|_| ProbeError::Staging)?;
+    let mut file = tokio::fs::File::create(path)
+        .await
+        .map_err(|_| ProbeError::Staging)?;
     let mut hasher = Sha256::new();
     let mut block = [0u8; PROBE_BLOCK_BYTES];
     for index in 0..PROBE_BLOCKS {
@@ -1433,7 +1856,9 @@ async fn write_probe_capture(path: &std::path::Path, cancel: &CancellationToken)
             return Err(ProbeError::Publication(PublicationError::Cancelled));
         }
         probe_payload_block(index, &mut block);
-        file.write_all(&block).await.map_err(|_| ProbeError::Staging)?;
+        file.write_all(&block)
+            .await
+            .map_err(|_| ProbeError::Staging)?;
         hasher.update(block);
     }
     file.flush().await.map_err(|_| ProbeError::Staging)?;
@@ -1443,16 +1868,24 @@ async fn write_probe_capture(path: &std::path::Path, cancel: &CancellationToken)
     Ok((probe_payload_len(), Sha256Digest::from_bytes(out)))
 }
 
-async fn hash_file(path: &std::path::Path, cancel: &CancellationToken) -> Result<Sha256Digest, ProbeError> {
+async fn hash_file(
+    path: &std::path::Path,
+    cancel: &CancellationToken,
+) -> Result<Sha256Digest, ProbeError> {
     use tokio::io::AsyncReadExt;
-    let mut file = tokio::fs::File::open(path).await.map_err(|_| ProbeError::Staging)?;
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| ProbeError::Staging)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; PROBE_BLOCK_BYTES];
     loop {
         if cancel.is_cancelled() {
             return Err(ProbeError::Publication(PublicationError::Cancelled));
         }
-        let read = file.read(&mut buffer).await.map_err(|_| ProbeError::Staging)?;
+        let read = file
+            .read(&mut buffer)
+            .await
+            .map_err(|_| ProbeError::Staging)?;
         if read == 0 {
             break;
         }
@@ -1463,33 +1896,210 @@ async fn hash_file(path: &std::path::Path, cancel: &CancellationToken) -> Result
     Ok(Sha256Digest::from_bytes(out))
 }
 
-/// The full bucket-relative key of an owned probe record under this run's
-/// native handle prefix.
-fn probe_key(prefix: &str, name: &str) -> hfdrive_core::storage::RelativeKey {
-    let full = if prefix.is_empty() { name.to_owned() } else { format!("{prefix}/{name}") };
-    hfdrive_core::storage::RelativeKey::new(full).expect("probe keys are validated shapes")
+fn coherence_body(run_id: Uuid, fixture_id: Uuid) -> Vec<u8> {
+    format!(r#"{{"probe":"coherence","run_id":"{run_id}","fixture_id":"{fixture_id}"}}"#)
+        .into_bytes()
+}
+
+fn guarded_body(run_id: Uuid, fixture_id: Uuid) -> Vec<u8> {
+    format!(r#"{{"probe":"guarded","run_id":"{run_id}","fixture_id":"{fixture_id}"}}"#).into_bytes()
+}
+
+/// Existence is never ownership evidence for an explicit run namespace. Only
+/// content that carries both this run's identity and the creating journal's
+/// fixture identity can promote an ambiguous fixed-record or mini-publication
+/// create to cleanup-owned state. Payloads and catalog pages without such
+/// evidence are retained rather than risking another writer's bytes.
+fn run_owns_record(run_id: Uuid, fixture_id: Uuid, name: &str, body: &[u8]) -> bool {
+    match name {
+        "records/coherence.json" => body == coherence_body(run_id, fixture_id).as_slice(),
+        "records/guarded.json" => body == guarded_body(run_id, fixture_id).as_slice(),
+        "HEAD" => decode_head(body)
+            .ok()
+            .is_some_and(|head| *head.generation.as_uuid() == fixture_id),
+        _ if name.starts_with("commits/") => format::from_commit_bytes(body)
+            .ok()
+            .is_some_and(|commit| *commit.device_id.as_uuid() == fixture_id),
+        _ => false,
+    }
+}
+
+fn create_state(
+    outcome: PublishOutcome,
+    run_id: Uuid,
+    fixture_id: Uuid,
+    name: &str,
+    observed: Option<&[u8]>,
+) -> ProbeKeyState {
+    match outcome {
+        PublishOutcome::Committed => ProbeKeyState::Created,
+        PublishOutcome::PreconditionFailed => ProbeKeyState::NotCreated,
+        PublishOutcome::Ambiguous => match observed {
+            Some(body) if run_owns_record(run_id, fixture_id, name, body) => ProbeKeyState::Created,
+            Some(_) => ProbeKeyState::NotCreated,
+            None => ProbeKeyState::CreateInFlight,
+        },
+    }
 }
 
 /// Native effects whose dispatch outcome is unknown when they fail: the
 /// journal keeps the key `CreateInFlight` and a resume reconciles it.
 fn native_effect_unknown(err: &NativeError) -> bool {
-    matches!(err, NativeError::Cancelled | NativeError::Transport | NativeError::RateLimited { .. })
+    matches!(
+        err,
+        NativeError::Cancelled | NativeError::Transport | NativeError::RateLimited { .. }
+    )
 }
 
 /// S3 effects whose dispatch outcome is unknown when they fail.
 fn publication_effect_unknown(err: &PublicationError) -> bool {
-    matches!(err, PublicationError::Cancelled | PublicationError::Transport)
+    matches!(
+        err,
+        PublicationError::Cancelled | PublicationError::Transport
+    )
 }
 
-/// Verifies a journal key belongs to this run and returns its name segment.
-fn owned_name(run_id: Uuid, full: &str) -> Option<String> {
-    let prefix = format!("hfdrive-probe/{run_id}/");
-    full.strip_prefix(&prefix).map(str::to_owned).filter(|name| !name.is_empty())
-}
-
-fn wire_delta(before: hfdrive_hf::wire_budget::WireCounters, after: hfdrive_hf::wire_budget::WireCounters) -> WireBytes {
+fn wire_delta(
+    before: hfdrive_hf::wire_budget::WireCounters,
+    after: hfdrive_hf::wire_budget::WireCounters,
+) -> WireBytes {
     WireBytes {
-        wire_write_bytes: after.wire_write_bytes.saturating_sub(before.wire_write_bytes),
+        wire_write_bytes: after
+            .wire_write_bytes
+            .saturating_sub(before.wire_write_bytes),
         wire_read_bytes: after.wire_read_bytes.saturating_sub(before.wire_read_bytes),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mini_head(run_id: Uuid, generation: GenerationId) -> Vec<u8> {
+        to_head_bytes(&HeadV1 {
+            format: format::FORMAT_NAME.to_owned(),
+            schema_version: format::SCHEMA_VERSION,
+            workspace_id: WorkspaceId::from_uuid(run_id).unwrap(),
+            root_item_id: ItemId::from_uuid(run_id).unwrap(),
+            commit_id: CommitId::from_uuid(run_id).unwrap(),
+            generation,
+            required_features: format::required_features(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn preseeded_coherence_and_mini_head_survive_create_loss_and_restart() {
+        let run_id = *GenerationId::new().as_uuid();
+        let fixture_id = *ConnectionId::new().as_uuid();
+        let other_fixture_id = *ConnectionId::new().as_uuid();
+        let foreign_head = mini_head(run_id, GenerationId::new());
+        let own_head = mini_head(run_id, GenerationId::from_uuid(fixture_id).unwrap());
+
+        for (name, foreign, own) in [
+            (
+                "records/coherence.json",
+                coherence_body(run_id, other_fixture_id),
+                coherence_body(run_id, fixture_id),
+            ),
+            (
+                "records/guarded.json",
+                guarded_body(run_id, other_fixture_id),
+                guarded_body(run_id, fixture_id),
+            ),
+            ("HEAD", foreign_head.clone(), own_head.clone()),
+        ] {
+            // A definitive lost guard is NotCreated even when the existing
+            // bytes happen to equal ours. Cleanup only selects Created rows.
+            assert_eq!(
+                create_state(
+                    PublishOutcome::PreconditionFailed,
+                    run_id,
+                    fixture_id,
+                    name,
+                    Some(own.as_slice()),
+                ),
+                ProbeKeyState::NotCreated
+            );
+            assert_eq!(
+                create_state(
+                    PublishOutcome::Ambiguous,
+                    run_id,
+                    fixture_id,
+                    name,
+                    Some(foreign.as_slice())
+                ),
+                ProbeKeyState::NotCreated,
+                "existence never adopts another writer's {name}"
+            );
+            // Restart reconciliation uses the same journal-specific evidence.
+            assert_eq!(
+                create_state(
+                    PublishOutcome::Ambiguous,
+                    run_id,
+                    fixture_id,
+                    name,
+                    Some(foreign.as_slice())
+                ),
+                ProbeKeyState::NotCreated
+            );
+            assert_eq!(
+                create_state(
+                    PublishOutcome::Ambiguous,
+                    run_id,
+                    fixture_id,
+                    name,
+                    Some(own.as_slice())
+                ),
+                ProbeKeyState::Created
+            );
+            assert_eq!(
+                create_state(PublishOutcome::Ambiguous, run_id, fixture_id, name, None,),
+                ProbeKeyState::CreateInFlight,
+                "a failed verification read is not evidence of absence"
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_commit_recovery_requires_the_original_device_evidence() {
+        let run_id = *GenerationId::new().as_uuid();
+        let fixture_id = *ConnectionId::new().as_uuid();
+        let commit = CommitV1 {
+            format: format::FORMAT_NAME.to_owned(),
+            schema_version: format::SCHEMA_VERSION,
+            workspace_id: WorkspaceId::from_uuid(run_id).unwrap(),
+            commit_id: CommitId::from_uuid(run_id).unwrap(),
+            parent_commit_id: None,
+            catalog_root: Sha256Digest::from_bytes([7; 32]),
+            operation_ids: vec![OperationId::from_uuid(run_id).unwrap()],
+            changes: Vec::new(),
+            device_id: DeviceId::from_uuid(fixture_id).unwrap(),
+            created_at: "1970-01-01T00:00:00Z".to_owned(),
+        };
+        let own = format::to_commit_bytes(&commit).unwrap();
+        assert!(run_owns_record(
+            run_id,
+            fixture_id,
+            "commits/owned.json",
+            &own
+        ));
+        let foreign = format::to_commit_bytes(&CommitV1 {
+            device_id: DeviceId::new(),
+            ..commit
+        })
+        .unwrap();
+        assert!(!run_owns_record(
+            run_id,
+            fixture_id,
+            "commits/foreign.json",
+            &foreign
+        ));
+        assert!(!run_owns_record(
+            run_id,
+            fixture_id,
+            "objects/ambiguous",
+            b"readable but not run-specific"
+        ));
     }
 }

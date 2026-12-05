@@ -5,7 +5,7 @@
 //! provider-owned probe namespace. Immutable metadata and payload bytes are
 //! produced through the native Xet path (`hfdrive-hf`); this transport can only
 //! read them back for ancestry/coherence and can only write the managed `HEAD`
-//! or keys under an explicitly owned `hfdrive-probe/<run-id>/` namespace.
+//! or keys under an explicitly owned `.hfdrive/probes/<run-id>/` namespace.
 //!
 //! Authorization model: the supplemental S3 key pair is a separate
 //! authorization from native OAuth and is entered through the provider's DPAPI
@@ -25,8 +25,9 @@ pub mod transport;
 pub use binding::{AccountIdentity, EndpointAddress, PublicationBinding};
 pub use credentials::SupplementalCredentialRecord;
 pub use transport::{
-    BoundedRecord, HeadRecord, MetadataRecord, ProbeKey, ProbeNamespace, ProbeRecord,
-    S3Transport, MAX_HEAD_BYTES, MAX_PROBE_READ_BYTES, MAX_PROBE_RECORD_BYTES,
+    BoundedRecord, HeadRecord, MAX_HEAD_BYTES, MAX_PROBE_READ_BYTES, MAX_PROBE_RECORD_BYTES,
+    MetadataRecord, OrdinaryChunks, OrdinaryObservation, OrdinaryRead, OrdinaryTransport,
+    OrdinaryWrite, ProbeKey, ProbeNamespace, ProbeRecord, S3Transport, verify_ordinary,
 };
 
 /// A strong HTTP entity-tag exactly as returned or required on the wire.
@@ -40,24 +41,23 @@ pub struct OpaqueEtag(String);
 impl OpaqueEtag {
     /// Validates and wraps an entity-tag in its exact wire spelling.
     pub fn new(value: String) -> Result<Self, PublicationError> {
-        let inner = value
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-            .ok_or(PublicationError::InvalidResponse)?;
-        // Quotes are part of the validator: "*" is an opaque tag, never the wildcard *.
-        // Enforce etagc = %x21 / %x23-7E / obs-text without interpreting its contents.
-        if !inner.bytes().all(|b| b == 0x21 || (0x23..=0x7E).contains(&b) || b >= 0x80)
-        {
+        if !hfdrive_core::path_agreement::is_strong_validator(&value) {
             return Err(PublicationError::InvalidResponse);
         }
         Ok(Self(value))
     }
     /// The validator including its quotes, ready for `If-Match`.
-    pub fn as_str(&self) -> &str { &self.0 }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PublishOutcome { Committed, PreconditionFailed, Ambiguous }
+pub enum PublishOutcome {
+    Committed,
+    PreconditionFailed,
+    Ambiguous,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum PublicationError {
@@ -73,6 +73,8 @@ pub enum PublicationError {
     UnsupportedFormat,
     #[error("publication response violated the storage contract")]
     InvalidResponse,
+    #[error("stable snapshot changed before ordinary upload")]
+    SourceChanged,
     #[error("publication transport failed")]
     Transport,
     #[error("publication was cancelled; accepted mutations require recovery")]
@@ -108,7 +110,13 @@ mod tests {
 
     #[test]
     fn etag_accepts_strong_quoted_shapes() {
-        for value in ["\"0123456789abcdef\"", "\"1234567890abcdef-2\"", "\"\"", "\"*\"", "\"x-y_z.w!\""] {
+        for value in [
+            "\"0123456789abcdef\"",
+            "\"1234567890abcdef-2\"",
+            "\"\"",
+            "\"*\"",
+            "\"x-y_z.w!\"",
+        ] {
             let etag = OpaqueEtag::new(value.to_owned()).unwrap();
             assert_eq!(etag.as_str(), value);
         }
@@ -116,7 +124,16 @@ mod tests {
 
     #[test]
     fn etag_rejects_wildcard_weak_list_and_unquoted_inputs() {
-        for value in ["*", "W/\"abc\"", "\"a\", \"b\"", "abc", "", "\"abc", "abc\"", "\"a\" \"b\""] {
+        for value in [
+            "*",
+            "W/\"abc\"",
+            "\"a\", \"b\"",
+            "abc",
+            "",
+            "\"abc",
+            "abc\"",
+            "\"a\" \"b\"",
+        ] {
             assert!(
                 OpaqueEtag::new(value.to_owned()).is_err(),
                 "must reject {value:?}"
@@ -126,7 +143,13 @@ mod tests {
 
     #[test]
     fn etag_rejects_control_and_non_etagc_octets() {
-        for value in ["\"a\tb\"", "\"a b\"", "\"a\u{7f}b\"", "\"a\u{0}b\"", "\"a\nb\""] {
+        for value in [
+            "\"a\tb\"",
+            "\"a b\"",
+            "\"a\u{7f}b\"",
+            "\"a\u{0}b\"",
+            "\"a\nb\"",
+        ] {
             assert!(
                 OpaqueEtag::new(value.to_owned()).is_err(),
                 "must reject {value:?}"

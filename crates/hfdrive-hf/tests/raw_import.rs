@@ -7,13 +7,17 @@ use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use hfdrive_auth::{AuthorizationAuthority, AuthorizationError, AuthorizationLease, SecretAccessToken, TokenSource};
+use hfdrive_auth::{
+    AuthorizationAuthority, AuthorizationError, AuthorizationLease, SecretAccessToken, TokenSource,
+};
 use hfdrive_core::ids::AccountKey;
 use hfdrive_core::storage::{
-    BucketBinding, BucketId, BucketName, Namespace, OwnerId, OwnerKind, RelativeKey, Sha256Digest, XetFileId,
+    BucketBinding, BucketId, BucketName, Namespace, OwnerId, OwnerKind, RelativeKey, Sha256Digest,
+    XetFileId,
 };
 use hfdrive_hf::{
-    CasCommitCheckpoint, NativeApi, NativeConfig, NativeControl, NativeError, NativeRawStore, UploadSource,
+    CasCommitCheckpoint, NativeApi, NativeConfig, NativeControl, NativeError, NativeRawStore,
+    UploadSource,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -40,14 +44,22 @@ async fn fixture(route: Route) -> Fixture {
         let requests = requests.clone();
         async move {
             loop {
-                let Ok((mut socket, _)) = listener.accept().await else { return; };
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
                 let header_end = loop {
-                    let Ok(n) = socket.read(&mut chunk).await else { return; };
-                    if n == 0 { return; }
+                    let Ok(n) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
                     buf.extend_from_slice(&chunk[..n]);
-                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break pos; }
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
                 };
                 let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
                 let content_length = head
@@ -60,8 +72,12 @@ async fn fixture(route: Route) -> Fixture {
                     })
                     .unwrap_or(0);
                 while buf.len() < header_end + 4 + content_length {
-                    let Ok(n) = socket.read(&mut chunk).await else { break; };
-                    if n == 0 { break; }
+                    let Ok(n) = socket.read(&mut chunk).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
                     buf.extend_from_slice(&chunk[..n]);
                 }
                 let body = String::from_utf8_lossy(&buf[header_end + 4..]).to_string();
@@ -77,11 +93,17 @@ async fn fixture(route: Route) -> Fixture {
             }
         }
     });
-    Fixture { addr, requests, _task: task }
+    Fixture {
+        addr,
+        requests,
+        _task: task,
+    }
 }
 
 fn response(status: &str, headers: &[(&str, &str)], body: &str) -> String {
-    let has_length = headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+    let has_length = headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-length"));
     let mut out = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
     if !has_length {
         out.push_str(&format!("Content-Length: {}\r\n", body.len()));
@@ -125,7 +147,10 @@ impl TokenSource for Stub {
         self.access_token(_account)
     }
 
-    fn authorization_lease(&self, _account: AccountKey) -> Result<AuthorizationLease, AuthorizationError> {
+    fn authorization_lease(
+        &self,
+        _account: AccountKey,
+    ) -> Result<AuthorizationLease, AuthorizationError> {
         Ok(self.lease.clone())
     }
 }
@@ -186,10 +211,21 @@ async fn raw_store_requires_the_api_account_and_exposes_no_workspace() {
     let route: Route = Arc::new(|_m, _p, _i, _b| response("404 Not Found", &[], "{}"));
     let server = fixture(route).await;
     let api_account = account("a");
-    let api = NativeApi::new(stub(api_account), api_account, format!("http://{}", server.addr)).unwrap();
+    let api = NativeApi::new(
+        stub(api_account),
+        api_account,
+        format!("http://{}", server.addr),
+    )
+    .unwrap();
     let endpoint = format!("http://{}", server.addr);
     let cache = std::env::temp_dir().join("hfdrive-raw-cache-a");
-    let raw = NativeRawStore::new(api.clone(), api_account, bucket(), config(endpoint.clone(), cache.clone())).unwrap();
+    let raw = NativeRawStore::new(
+        api.clone(),
+        api_account,
+        bucket(),
+        config(endpoint.clone(), cache.clone()),
+    )
+    .unwrap();
     // Exact account+bucket binding; no workspace/prefix accessor exists on the
     // raw surface (compile-time guarantee: `binding()` belongs to the managed
     // store only).
@@ -199,7 +235,12 @@ async fn raw_store_requires_the_api_account_and_exposes_no_workspace() {
     // A foreign account is rejected at construction, so a cross-account lease
     // can never reach a dispatch.
     let foreign = account("b");
-    let api = NativeApi::new(stub(api_account), api_account, format!("http://{}", server.addr)).unwrap();
+    let api = NativeApi::new(
+        stub(api_account),
+        api_account,
+        format!("http://{}", server.addr),
+    )
+    .unwrap();
     assert!(matches!(
         NativeRawStore::new(api, foreign, bucket(), config(endpoint, cache)),
         Err(NativeError::IdentityMismatch)
@@ -211,12 +252,26 @@ async fn control_opens_raw_store_for_the_same_account_only() {
     let route: Route = Arc::new(|_m, _p, _i, _b| response("404 Not Found", &[], "{}"));
     let server = fixture(route).await;
     let api_account = account("a");
-    let api = NativeApi::new(stub(api_account), api_account, format!("http://{}", server.addr)).unwrap();
-    let control = NativeControl::new(api.clone(), config(format!("http://{}", server.addr), std::env::temp_dir().join("hfdrive-raw-cache-c")));
+    let api = NativeApi::new(
+        stub(api_account),
+        api_account,
+        format!("http://{}", server.addr),
+    )
+    .unwrap();
+    let control = NativeControl::new(
+        api.clone(),
+        config(
+            format!("http://{}", server.addr),
+            std::env::temp_dir().join("hfdrive-raw-cache-c"),
+        ),
+    );
     let raw = control.open_raw_store(api_account, bucket()).unwrap();
     assert_eq!(raw.bucket(), &bucket());
     let foreign = account("b");
-    assert!(matches!(control.open_raw_store(foreign, bucket()), Err(NativeError::IdentityMismatch)));
+    assert!(matches!(
+        control.open_raw_store(foreign, bucket()),
+        Err(NativeError::IdentityMismatch)
+    ));
 }
 
 #[tokio::test]
@@ -224,18 +279,30 @@ async fn exact_raw_keys_are_used_verbatim_and_resumes_reject_mismatched_checkpoi
     // Only a single binding dispatch is expected; anything else is a 404.
     let route: Route = Arc::new(|method, path, _index, _body| {
         if method == "POST" && path.ends_with("/batch") {
-            return response("200 OK", &[], r#"{"success":true,"processed":1,"succeeded":1,"failed":[]}"#);
+            return response(
+                "200 OK",
+                &[],
+                r#"{"success":true,"processed":1,"succeeded":1,"failed":[]}"#,
+            );
         }
         response("404 Not Found", &[], "{}")
     });
     let server = fixture(route).await;
     let api_account = account("raw-resume");
-    let api = NativeApi::new(stub(api_account), api_account, format!("http://{}", server.addr)).unwrap();
+    let api = NativeApi::new(
+        stub(api_account),
+        api_account,
+        format!("http://{}", server.addr),
+    )
+    .unwrap();
     let raw = NativeRawStore::new(
         api,
         api_account,
         bucket(),
-        config(format!("http://{}", server.addr), std::env::temp_dir().join("hfdrive-raw-cache-r")),
+        config(
+            format!("http://{}", server.addr),
+            std::env::temp_dir().join("hfdrive-raw-cache-r"),
+        ),
     )
     .unwrap();
     let lease = raw.capture_lease().unwrap();
@@ -246,8 +313,12 @@ async fn exact_raw_keys_are_used_verbatim_and_resumes_reject_mismatched_checkpoi
 
     // Exact-key CAS resume binds without re-ingesting or re-uploading.
     let checkpoint = cas_checkpoint(raw_key.as_str(), 7, sha256);
-    let bound = raw.resume_raw_committed(&lease, &raw_key, &checkpoint).unwrap()
-        .bind(&cancel).await.unwrap();
+    let bound = raw
+        .resume_raw_committed(&lease, &raw_key, &checkpoint)
+        .unwrap()
+        .bind(&cancel)
+        .await
+        .unwrap();
     assert_eq!(bound.key, raw_key);
     assert_eq!(bound.size, 7);
     assert_eq!(bound.sha256, sha256);
@@ -277,18 +348,30 @@ async fn resuming_before_the_key_is_bound_uses_the_exact_raw_key() {
     let route: Route = Arc::new(move |method, path, _index, body| {
         if method == "POST" && path.ends_with("/batch") {
             recorded.lock().unwrap().push(body.to_owned());
-            return response("200 OK", &[], r#"{"success":true,"processed":1,"succeeded":1,"failed":[]}"#);
+            return response(
+                "200 OK",
+                &[],
+                r#"{"success":true,"processed":1,"succeeded":1,"failed":[]}"#,
+            );
         }
         response("404 Not Found", &[], "{}")
     });
     let server = fixture(route).await;
     let api_account = account("raw-bind");
-    let api = NativeApi::new(stub(api_account), api_account, format!("http://{}", server.addr)).unwrap();
+    let api = NativeApi::new(
+        stub(api_account),
+        api_account,
+        format!("http://{}", server.addr),
+    )
+    .unwrap();
     let raw = NativeRawStore::new(
         api,
         api_account,
         bucket(),
-        config(format!("http://{}", server.addr), std::env::temp_dir().join("hfdrive-raw-cache-b")),
+        config(
+            format!("http://{}", server.addr),
+            std::env::temp_dir().join("hfdrive-raw-cache-b"),
+        ),
     )
     .unwrap();
     let lease = raw.capture_lease().unwrap();
@@ -296,14 +379,26 @@ async fn resuming_before_the_key_is_bound_uses_the_exact_raw_key() {
 
     let raw_key = key("hfdrive-imports/00112233-4455-4677-8899-aabbccddeeff/photos/img.png");
     let checkpoint = cas_checkpoint(raw_key.as_str(), 3, Sha256Digest::of(b"png"));
-    let bound = raw.resume_raw_committed(&lease, &raw_key, &checkpoint).unwrap()
-        .bind(&cancel).await.unwrap();
+    let bound = raw
+        .resume_raw_committed(&lease, &raw_key, &checkpoint)
+        .unwrap()
+        .bind(&cancel)
+        .await
+        .unwrap();
     assert_eq!(bound.key, raw_key);
     let dispatched = bodies.lock().unwrap().clone();
     assert_eq!(dispatched.len(), 1);
-    assert!(dispatched[0].contains(r#""path":"hfdrive-imports/00112233-4455-4677-8899-aabbccddeeff/photos/img.png""#),
-        "binding must address the exact raw key, dispatched: {}", dispatched[0]);
-    assert!(!dispatched[0].contains("HEAD"), "raw imports never touch managed HEAD");
+    assert!(
+        dispatched[0].contains(
+            r#""path":"hfdrive-imports/00112233-4455-4677-8899-aabbccddeeff/photos/img.png""#
+        ),
+        "binding must address the exact raw key, dispatched: {}",
+        dispatched[0]
+    );
+    assert!(
+        !dispatched[0].contains("HEAD"),
+        "raw imports never touch managed HEAD"
+    );
 }
 
 #[tokio::test]
@@ -311,12 +406,20 @@ async fn vanished_snapshot_source_demands_recapture_before_any_dispatch() {
     let route: Route = Arc::new(|_m, _p, _i, _b| response("404 Not Found", &[], "{}"));
     let server = fixture(route).await;
     let api_account = account("raw-recapture");
-    let api = NativeApi::new(stub(api_account), api_account, format!("http://{}", server.addr)).unwrap();
+    let api = NativeApi::new(
+        stub(api_account),
+        api_account,
+        format!("http://{}", server.addr),
+    )
+    .unwrap();
     let raw = NativeRawStore::new(
         api,
         api_account,
         bucket(),
-        config(format!("http://{}", server.addr), std::env::temp_dir().join("hfdrive-raw-cache-v")),
+        config(
+            format!("http://{}", server.addr),
+            std::env::temp_dir().join("hfdrive-raw-cache-v"),
+        ),
     )
     .unwrap();
     let lease = raw.capture_lease().unwrap();
@@ -347,12 +450,20 @@ async fn drifted_snapshot_source_demands_recapture_and_never_binds() {
     let route: Route = Arc::new(|_m, _p, _i, _b| response("404 Not Found", &[], "{}"));
     let server = fixture(route).await;
     let api_account = account("raw-drift");
-    let api = NativeApi::new(stub(api_account), api_account, format!("http://{}", server.addr)).unwrap();
+    let api = NativeApi::new(
+        stub(api_account),
+        api_account,
+        format!("http://{}", server.addr),
+    )
+    .unwrap();
     let raw = NativeRawStore::new(
         api,
         api_account,
         bucket(),
-        config(format!("http://{}", server.addr), std::env::temp_dir().join("hfdrive-raw-cache-d")),
+        config(
+            format!("http://{}", server.addr),
+            std::env::temp_dir().join("hfdrive-raw-cache-d"),
+        ),
     )
     .unwrap();
     let lease = raw.capture_lease().unwrap();
@@ -401,7 +512,10 @@ async fn occupant_metadata_reports_absent_and_present_raw_keys() {
                 "200 OK",
                 &[
                     ("Content-Length", "7"),
-                    ("x-xet-hash", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                    (
+                        "x-xet-hash",
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    ),
                 ],
                 "",
             );
@@ -410,12 +524,20 @@ async fn occupant_metadata_reports_absent_and_present_raw_keys() {
     });
     let server = fixture(route).await;
     let api_account = account("raw-occupant");
-    let api = NativeApi::new(stub(api_account), api_account, format!("http://{}", server.addr)).unwrap();
+    let api = NativeApi::new(
+        stub(api_account),
+        api_account,
+        format!("http://{}", server.addr),
+    )
+    .unwrap();
     let raw = NativeRawStore::new(
         api,
         api_account,
         bucket(),
-        config(format!("http://{}", server.addr), std::env::temp_dir().join("hfdrive-raw-cache-o")),
+        config(
+            format!("http://{}", server.addr),
+            std::env::temp_dir().join("hfdrive-raw-cache-o"),
+        ),
     )
     .unwrap();
     let lease = raw.capture_lease().unwrap();
@@ -423,7 +545,10 @@ async fn occupant_metadata_reports_absent_and_present_raw_keys() {
 
     let present = key("hfdrive-imports/00112233-4455-4677-8899-aabbccddeeff/present.txt");
     let absent = key("hfdrive-imports/00112233-4455-4677-8899-aabbccddeeff/absent.txt");
-    let report = raw.paths_info(&lease, &[present.clone(), absent.clone()], &cancel).await.unwrap();
+    let report = raw
+        .paths_info(&lease, &[present.clone(), absent.clone()], &cancel)
+        .await
+        .unwrap();
     assert_eq!(report.found.len(), 1);
     assert_eq!(report.found[0].key, present);
     assert_eq!(report.found[0].size, 7);
@@ -432,11 +557,22 @@ async fn occupant_metadata_reports_absent_and_present_raw_keys() {
     // Single-key metadata agrees with the batch view: an existing key is
     // resumable only when durable same-import evidence matches its live size
     // and Xet identity; any other occupant parks/fails and is never rebound.
-    let metadata = raw.file_metadata(&lease, &present, &cancel).await.unwrap().expect("occupant");
+    let metadata = raw
+        .file_metadata(&lease, &present, &cancel)
+        .await
+        .unwrap()
+        .expect("occupant");
     assert_eq!(metadata.size, 7);
-    let id = metadata.require_xet().expect("raw import objects must carry a Xet identity");
+    let id = metadata
+        .require_xet()
+        .expect("raw import objects must carry a Xet identity");
     assert_eq!(id.as_str(), "aa".repeat(32));
-    assert!(raw.file_metadata(&lease, &absent, &cancel).await.unwrap().is_none());
+    assert!(
+        raw.file_metadata(&lease, &absent, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -446,18 +582,30 @@ async fn raw_import_never_addresses_a_managed_head_or_derives_managed_keys() {
     let route: Route = Arc::new(move |method, path, _index, body| {
         if method == "POST" && path.ends_with("/batch") {
             recorded.lock().unwrap().push(body.to_owned());
-            return response("200 OK", &[], r#"{"success":true,"processed":1,"succeeded":1,"failed":[]}"#);
+            return response(
+                "200 OK",
+                &[],
+                r#"{"success":true,"processed":1,"succeeded":1,"failed":[]}"#,
+            );
         }
         response("404 Not Found", &[], "{}")
     });
     let server = fixture(route).await;
     let api_account = account("raw-no-managed");
-    let api = NativeApi::new(stub(api_account), api_account, format!("http://{}", server.addr)).unwrap();
+    let api = NativeApi::new(
+        stub(api_account),
+        api_account,
+        format!("http://{}", server.addr),
+    )
+    .unwrap();
     let raw = NativeRawStore::new(
         api,
         api_account,
         bucket(),
-        config(format!("http://{}", server.addr), std::env::temp_dir().join("hfdrive-raw-cache-n")),
+        config(
+            format!("http://{}", server.addr),
+            std::env::temp_dir().join("hfdrive-raw-cache-n"),
+        ),
     )
     .unwrap();
     let lease = raw.capture_lease().unwrap();
@@ -469,15 +617,25 @@ async fn raw_import_never_addresses_a_managed_head_or_derives_managed_keys() {
     let b = key("hfdrive-imports/22222222-2222-4222-8222-222222222222/hello.txt");
     for raw_key in [&a, &b] {
         let checkpoint = cas_checkpoint(raw_key.as_str(), 1, Sha256Digest::of(b"x"));
-        let bound = raw.resume_raw_committed(&lease, raw_key, &checkpoint).unwrap()
-            .bind(&cancel).await.unwrap();
+        let bound = raw
+            .resume_raw_committed(&lease, raw_key, &checkpoint)
+            .unwrap()
+            .bind(&cancel)
+            .await
+            .unwrap();
         assert_eq!(&bound.key, raw_key);
     }
     let dispatched = bodies.lock().unwrap().clone();
     assert_eq!(dispatched.len(), 2);
     for body in &dispatched {
         assert!(body.contains("hfdrive-imports/"));
-        assert!(!body.contains("/objects/"), "raw keys must not be rewritten to managed objects/: {body}");
-        assert!(!body.contains("HEAD"), "raw imports must never touch managed HEAD: {body}");
+        assert!(
+            !body.contains("/objects/"),
+            "raw keys must not be rewritten to managed objects/: {body}"
+        );
+        assert!(
+            !body.contains("HEAD"),
+            "raw imports must never touch managed HEAD: {body}"
+        );
     }
 }

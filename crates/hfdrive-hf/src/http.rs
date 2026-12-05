@@ -6,11 +6,9 @@ use crate::NativeError;
 use crate::wire_budget::{Direction, WireBudget};
 use bytes::{Bytes, BytesMut};
 use hfdrive_auth::TokenSource;
-use reqwest::header::HeaderMap;
 use reqwest::Url;
+use reqwest::header::HeaderMap;
 use tokio_util::sync::CancellationToken;
-
-use crate::wire;
 
 /// Shared transport: rustls with platform verification via reqwest's default
 /// integration, no automatic redirect following anywhere. Every caller decides
@@ -32,8 +30,12 @@ pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> NativeError
         403 => NativeError::PermissionDenied,
         404 | 410 => NativeError::RemoteContentUnavailable,
         409 => NativeError::AlreadyExists,
-        429 => NativeError::RateLimited { retry_after_seconds: retry_after },
-        400..=499 => NativeError::InvalidRequest { detail: "request rejected by the native service".to_owned() },
+        429 => NativeError::RateLimited {
+            retry_after_seconds: retry_after,
+        },
+        400..=499 => NativeError::InvalidRequest {
+            detail: "request rejected by the native service".to_owned(),
+        },
         _ => NativeError::Transport,
     }
 }
@@ -49,7 +51,10 @@ pub(crate) fn retry_after_seconds(headers: &HeaderMap) -> Option<u64> {
 /// body. 401 becomes [`NativeError::NeedsSignIn`] so the dispatch wrappers can
 /// perform their single controlled refresh.
 pub(crate) fn error_from_response(response: &reqwest::Response) -> NativeError {
-    status_error(response.status().as_u16(), retry_after_seconds(response.headers()))
+    status_error(
+        response.status().as_u16(),
+        retry_after_seconds(response.headers()),
+    )
 }
 
 /// Read at most `limit` bytes; anything beyond is a contract violation, never
@@ -84,7 +89,11 @@ pub(crate) async fn get_json<T: TokenSource>(
     url: Url,
     cancel: &CancellationToken,
 ) -> Result<(Bytes, HeaderMap), NativeError> {
-    let request = api.http().get(url.clone()).headers(state.bearer.clone()).send();
+    let request = api
+        .http()
+        .get(url.clone())
+        .headers(state.bearer.clone())
+        .send();
     let response = tokio::select! {
         _ = cancel.cancelled() => return Err(NativeError::Cancelled),
         result = request => result.map_err(|_| NativeError::Transport)?,
@@ -119,7 +128,9 @@ pub(crate) async fn post_body<T: TokenSource>(
         .body(body.clone());
     // The encoded body is admitted (counted) and paced before it can leave.
     let send = async move {
-        api.budget().gate(Direction::Upload, body.len() as u64).await;
+        api.budget()
+            .gate(Direction::Upload, body.len() as u64)
+            .await;
         request.send().await
     };
     let response = tokio::select! {
@@ -174,7 +185,9 @@ pub(crate) async fn resolve_record_bounded<T: TokenSource>(
     cancel: &CancellationToken,
 ) -> Result<Bytes, NativeError> {
     if bound == 0 {
-        return Err(NativeError::InvalidRequest { detail: "record bound must be positive".to_owned() });
+        return Err(NativeError::InvalidRequest {
+            detail: "record bound must be positive".to_owned(),
+        });
     }
     let mut url = start;
     let mut same_origin_bearer = true;
@@ -183,7 +196,10 @@ pub(crate) async fn resolve_record_bounded<T: TokenSource>(
         if same_origin_bearer {
             request = request.headers(state.bearer.clone());
         }
-        request = request.header(reqwest::header::RANGE, format!("bytes=0-{}", bound.saturating_sub(1)));
+        request = request.header(
+            reqwest::header::RANGE,
+            format!("bytes=0-{}", bound.saturating_sub(1)),
+        );
         let response = tokio::select! {
             _ = cancel.cancelled() => return Err(NativeError::Cancelled),
             result = request.send() => result.map_err(|_| NativeError::Transport)?,
@@ -195,8 +211,11 @@ pub(crate) async fn resolve_record_bounded<T: TokenSource>(
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .ok_or(NativeError::InvalidResponse)?;
-            let next = url.join(location).map_err(|_| NativeError::InvalidResponse)?;
-            if !next_has_credentials(&next) && (next.scheme() == "https" || next.scheme() == "http") {
+            let next = url
+                .join(location)
+                .map_err(|_| NativeError::InvalidResponse)?;
+            if !next_has_credentials(&next) && (next.scheme() == "https" || next.scheme() == "http")
+            {
                 same_origin_bearer = same_origin(&url, &next);
                 url = next;
                 continue;
@@ -219,16 +238,29 @@ fn next_has_credentials(url: &Url) -> bool {
 }
 
 fn same_origin(a: &Url, b: &Url) -> bool {
-    a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default()
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
 }
 
 /// Build `{endpoint}/api/buckets/{ns}/{name}[/...]` with every variable
 /// segment percent-encoded.
-pub(crate) fn bucket_api_url(endpoint: &str, namespace: &str, name: &str, tail: &[&str]) -> Result<Url, NativeError> {
+pub(crate) fn bucket_api_url(
+    endpoint: &str,
+    namespace: &str,
+    name: &str,
+    tail: &[&str],
+) -> Result<Url, NativeError> {
     let mut url = Url::parse(endpoint).map_err(|_| NativeError::InvalidResponse)?;
     {
-        let mut segments = url.path_segments_mut().map_err(|_| NativeError::InvalidResponse)?;
-        segments.push("api").push("buckets").push(namespace).push(name);
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| NativeError::InvalidResponse)?;
+        segments
+            .push("api")
+            .push("buckets")
+            .push(namespace)
+            .push(name);
         for part in tail {
             segments.push(part);
         }
@@ -238,12 +270,23 @@ pub(crate) fn bucket_api_url(endpoint: &str, namespace: &str, name: &str, tail: 
 
 /// Build `{endpoint}/buckets/{ns}/{name}/resolve/{key}` with the key encoded
 /// per segment.
-pub(crate) fn resolve_url(endpoint: &str, namespace: &str, name: &str, key: &str) -> Result<Url, NativeError> {
+pub(crate) fn resolve_url(
+    endpoint: &str,
+    namespace: &str,
+    name: &str,
+    key: &str,
+) -> Result<Url, NativeError> {
     let mut url = Url::parse(endpoint).map_err(|_| NativeError::InvalidResponse)?;
     {
-        let mut segments = url.path_segments_mut().map_err(|_| NativeError::InvalidResponse)?;
-        segments.push("buckets").push(namespace).push(name).push("resolve");
-        for part in wire::encode_key_path(key).split('/').filter(|s| !s.is_empty()) {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| NativeError::InvalidResponse)?;
+        segments
+            .push("buckets")
+            .push(namespace)
+            .push(name)
+            .push("resolve");
+        for part in key.split('/').filter(|s| !s.is_empty()) {
             segments.push(part);
         }
     }
@@ -253,4 +296,46 @@ pub(crate) fn resolve_url(endpoint: &str, namespace: &str, name: &str, key: &str
 /// The bucket's API prefix used as the pagination containment boundary.
 pub(crate) fn bucket_api_prefix(namespace: &str, name: &str) -> String {
     format!("/api/buckets/{namespace}/{name}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_key_url_encoding_happens_exactly_once() {
+        let url = resolve_url(
+            "https://huggingface.co",
+            "alice",
+            "bucket",
+            "team/100% #é+name.txt",
+        )
+        .unwrap();
+        assert_eq!(
+            url.path(),
+            "/buckets/alice/bucket/resolve/team/100%25%20%23%C3%A9+name.txt"
+        );
+        assert!(url.query().is_none());
+        assert!(url.fragment().is_none());
+
+        // A literal percent-encoded-looking filename remains one literal name;
+        // it never turns into a slash or another wire path.
+        let url = resolve_url("https://huggingface.co", "alice", "bucket", "a%2Fb").unwrap();
+        assert!(url.path().ends_with("/a%252Fb"));
+    }
+
+    #[test]
+    fn tree_prefix_uses_the_same_single_encoding() {
+        let url = bucket_api_url(
+            "https://huggingface.co",
+            "alice",
+            "bucket",
+            &["tree", "100% #é"],
+        )
+        .unwrap();
+        assert_eq!(
+            url.path(),
+            "/api/buckets/alice/bucket/tree/100%25%20%23%C3%A9"
+        );
+    }
 }

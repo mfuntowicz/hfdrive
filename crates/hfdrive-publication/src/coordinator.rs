@@ -52,7 +52,8 @@ use hfdrive_hf::{
 use tokio_util::sync::CancellationToken;
 
 use crate::ancestry::{
-    self, AncestryCursor, AncestryGoal, AncestryMatch, AncestryProgress, AncestrySource, AncestryStop,
+    self, AncestryCursor, AncestryGoal, AncestryMatch, AncestryProgress, AncestrySource,
+    AncestryStop,
 };
 use crate::binding::PublicationBinding;
 use crate::transport::{BoundedRecord, HeadRecord, MetadataRecord, S3Transport};
@@ -239,7 +240,11 @@ fn staged_upload<T: TokenSource>(
         let (ingested, ingestion) = staged.ingest(cancel).await?;
         let (committed, cas) = ingested.commit_cas(cancel).await?;
         let bound = committed.bind(cancel).await?;
-        Ok(UploadEvidence { ingestion, cas, bound })
+        Ok(UploadEvidence {
+            ingestion,
+            cas,
+            bound,
+        })
     }
 }
 
@@ -289,7 +294,13 @@ impl<T: TokenSource> PublicationNative for NativeBucketStore<T> {
         cancel: &CancellationToken,
     ) -> impl Future<Output = Result<UploadEvidence, NativeError>> + Send {
         let target = ImmutableKey::Payload(snapshot.upload_id);
-        staged_upload(self, lease, target, UploadSource::Snapshot(snapshot), cancel)
+        staged_upload(
+            self,
+            lease,
+            target,
+            UploadSource::Snapshot(snapshot),
+            cancel,
+        )
     }
 
     fn object_metadata(
@@ -383,7 +394,10 @@ impl PublicationStore for S3Transport {
         async move {
             let record = S3Transport::read_head(self, lease, cancel).await?;
             let head = decode_head(record.body())?;
-            Ok(HeadVersion { head, etag: record.etag().clone() })
+            Ok(HeadVersion {
+                head,
+                etag: record.etag().clone(),
+            })
         }
     }
 
@@ -435,7 +449,8 @@ pub async fn verify_existing_workspace<S: PublicationStore>(
     cancel: &CancellationToken,
 ) -> Result<HeadV1, PublicationError> {
     let version = store.read_head(lease, cancel).await?;
-    if version.head.workspace_id != expected_workspace || version.head.root_item_id != expected_root {
+    if version.head.workspace_id != expected_workspace || version.head.root_item_id != expected_root
+    {
         return Err(PublicationError::BindingMismatch);
     }
     Ok(version.head)
@@ -549,11 +564,7 @@ impl<N: PublicationNative, S: PublicationStore> PublicationCoordinator<N, S> {
     /// the store's binding must equal the publication binding, and the native
     /// drive must agree on account, owner, bucket, workspace and prefix.
     /// Display locators never participate in this check.
-    pub fn new(
-        binding: PublicationBinding,
-        native: N,
-        store: S,
-    ) -> Result<Self, PublicationError> {
+    pub fn new(binding: PublicationBinding, native: N, store: S) -> Result<Self, PublicationError> {
         if store.binding() != &binding {
             return Err(PublicationError::BindingMismatch);
         }
@@ -567,12 +578,26 @@ impl<N: PublicationNative, S: PublicationStore> PublicationCoordinator<N, S> {
         if !agree {
             return Err(PublicationError::BindingMismatch);
         }
-        Ok(Self { binding, native, store })
+        Ok(Self {
+            binding,
+            native,
+            store,
+        })
     }
 
     /// The exact binding this coordinator serves.
     pub fn binding(&self) -> &PublicationBinding {
         &self.binding
+    }
+
+    /// The publication store this coordinator dispatches through (production:
+    /// the explicitly credentialed [`S3Transport`]). Exposed so the remote
+    /// boundary can drive the ordinary-object and sync-control operations
+    /// (`observe_ordinary`, `open_ordinary`, `create_ordinary`,
+    /// `replace_ordinary`, `read_control`, `create_control`,
+    /// `replace_control`) on the same bound transport.
+    pub fn store(&self) -> &S {
+        &self.store
     }
 
     /// One GET of the managed `HEAD`; body and entity tag come from the same
@@ -603,7 +628,11 @@ impl<N: PublicationNative, S: PublicationStore> PublicationCoordinator<N, S> {
         let lease = self.capture()?;
         let evidence = self.stage(&lease, &initial, None, cancel).await?;
         self.before_s3(&lease, true, cancel).await?;
-        match self.store.create_head(&lease, &initial.head, cancel).await? {
+        match self
+            .store
+            .create_head(&lease, &initial.head, cancel)
+            .await?
+        {
             PublishOutcome::Committed => Ok(InitOutcome::Committed(evidence)),
             PublishOutcome::PreconditionFailed => {
                 let current = self.read_head_with_etag(cancel).await?;
@@ -636,9 +665,15 @@ impl<N: PublicationNative, S: PublicationStore> PublicationCoordinator<N, S> {
             return Err(PublicationError::ImmutableRecordConflict);
         }
         let lease = self.capture()?;
-        let evidence = self.stage(&lease, &candidate, Some(expected.head.commit_id), cancel).await?;
+        let evidence = self
+            .stage(&lease, &candidate, Some(expected.head.commit_id), cancel)
+            .await?;
         self.before_s3(&lease, true, cancel).await?;
-        match self.store.replace_head(&lease, &expected.etag, &candidate.head, cancel).await? {
+        match self
+            .store
+            .replace_head(&lease, &expected.etag, &candidate.head, cancel)
+            .await?
+        {
             PublishOutcome::Committed => Ok(PublishResult::Committed(evidence)),
             PublishOutcome::PreconditionFailed => {
                 let current = self.read_head_with_etag(cancel).await?;
@@ -660,10 +695,13 @@ impl<N: PublicationNative, S: PublicationStore> PublicationCoordinator<N, S> {
     ) -> Result<BoundedRecord, PublicationError> {
         let lease = self.capture()?;
         self.before_s3(&lease, false, cancel).await?;
-        self.store.read_metadata(&lease, record, cancel).await.map_err(|err| match err {
-            PublicationError::Absent => PublicationError::RemoteContentUnavailable,
-            other => other,
-        })
+        self.store
+            .read_metadata(&lease, record, cancel)
+            .await
+            .map_err(|err| match err {
+                PublicationError::Absent => PublicationError::RemoteContentUnavailable,
+                other => other,
+            })
     }
 
     /// Walks validated bounded committed ancestry for the exact operation
@@ -678,7 +716,10 @@ impl<N: PublicationNative, S: PublicationStore> PublicationCoordinator<N, S> {
         cancel: &CancellationToken,
     ) -> Result<Option<CommitId>, PublicationError> {
         let lease = self.capture()?;
-        let goal = AncestryGoal { candidate: None, operations: vec![operation] };
+        let goal = AncestryGoal {
+            candidate: None,
+            operations: vec![operation],
+        };
         let progress = ancestry::walk_ancestry(
             self,
             &lease,
@@ -766,8 +807,15 @@ impl<N: PublicationNative, S: PublicationStore> PublicationCoordinator<N, S> {
         cancel: &CancellationToken,
     ) -> Result<PayloadPlacement, PublicationError> {
         let lease = self.capture()?;
-        let key = self.binding.prefix().immutable_key(ImmutableKey::Payload(snapshot.upload_id));
-        if let Some(existing) = self.native.object_metadata(&lease, &key, cancel).await.map_err(map_native_error)?
+        let key = self
+            .binding
+            .prefix()
+            .immutable_key(ImmutableKey::Payload(snapshot.upload_id));
+        if let Some(existing) = self
+            .native
+            .object_metadata(&lease, &key, cancel)
+            .await
+            .map_err(map_native_error)?
         {
             let Some(xet_file_id) = existing.xet_file_id.clone() else {
                 // The native capability gate: an object without a Xet identity
@@ -826,7 +874,11 @@ impl<N: PublicationNative, S: PublicationStore> PublicationCoordinator<N, S> {
         };
         if matches!(&result, Err(NativeError::PermissionDenied)) {
             tracing::warn!(
-                operation = if write { "native_bucket_write_check" } else { "native_bucket_read_check" },
+                operation = if write {
+                    "native_bucket_write_check"
+                } else {
+                    "native_bucket_read_check"
+                },
                 http_status = 403,
                 "Hugging Face denied native bucket access"
             );
@@ -858,7 +910,8 @@ impl<N: PublicationNative, S: PublicationStore> PublicationCoordinator<N, S> {
             let key = self.binding.prefix().immutable_key(target);
             let sha256 = Sha256Digest::of(&bytes);
             let size = bytes.len() as u64;
-            self.write_immutable(lease, target, key.clone(), bytes, &mut uploads, cancel).await?;
+            self.write_immutable(lease, target, key.clone(), bytes, &mut uploads, cancel)
+                .await?;
             records.push(RecordEvidence { key, sha256, size });
         }
         let mut pages = candidate.catalog.pages.clone();
@@ -871,8 +924,13 @@ impl<N: PublicationNative, S: PublicationStore> PublicationCoordinator<N, S> {
             let target = ImmutableKey::Catalog(hash);
             let key = self.binding.prefix().immutable_key(target);
             let size = bytes.len() as u64;
-            self.write_immutable(lease, target, key.clone(), bytes, &mut uploads, cancel).await?;
-            records.push(RecordEvidence { key, sha256: hash, size });
+            self.write_immutable(lease, target, key.clone(), bytes, &mut uploads, cancel)
+                .await?;
+            records.push(RecordEvidence {
+                key,
+                sha256: hash,
+                size,
+            });
         }
         let commit_bytes = format::to_commit_bytes(&candidate.commit).map_err(map_format_error)?;
         let commit_target = ImmutableKey::Commit(candidate.commit.commit_id);
@@ -888,13 +946,21 @@ impl<N: PublicationNative, S: PublicationStore> PublicationCoordinator<N, S> {
             cancel,
         )
         .await?;
-        records.push(RecordEvidence { key: commit_key, sha256: commit_sha, size: commit_size });
+        records.push(RecordEvidence {
+            key: commit_key,
+            sha256: commit_sha,
+            size: commit_size,
+        });
 
         self.verify_payloads(lease, candidate, cancel).await?;
         let payloads = candidate
             .payloads
             .iter()
-            .map(|object| PayloadPlacement { object: object.clone(), upload: None, reused: true })
+            .map(|object| PayloadPlacement {
+                object: object.clone(),
+                upload: None,
+                reused: true,
+            })
             .collect();
 
         Ok(PublicationEvidence {
@@ -952,7 +1018,11 @@ impl<N: PublicationNative, S: PublicationStore> PublicationCoordinator<N, S> {
                 return Err(PublicationError::BindingMismatch);
             }
             format::to_version_bytes(version).map_err(map_format_error)?;
-            match candidate.payloads.iter().find(|payload| payload.key == version.object_key) {
+            match candidate
+                .payloads
+                .iter()
+                .find(|payload| payload.key == version.object_key)
+            {
                 Some(payload) => {
                     if version.xet_file_id.as_ref() != Some(&payload.xet_file_id)
                         || payload.sha256 != version.sha256
@@ -971,7 +1041,10 @@ impl<N: PublicationNative, S: PublicationStore> PublicationCoordinator<N, S> {
             }
         }
         for payload in &candidate.payloads {
-            let referenced = candidate.versions.iter().any(|version| version.object_key == payload.key);
+            let referenced = candidate
+                .versions
+                .iter()
+                .any(|version| version.object_key == payload.key);
             if !referenced {
                 return Err(PublicationError::InvalidResponse);
             }
@@ -992,7 +1065,12 @@ impl<N: PublicationNative, S: PublicationStore> PublicationCoordinator<N, S> {
         uploads: &mut Vec<UploadEvidence>,
         cancel: &CancellationToken,
     ) -> Result<(), PublicationError> {
-        match self.native.object_metadata(lease, &key, cancel).await.map_err(map_native_error)? {
+        match self
+            .native
+            .object_metadata(lease, &key, cancel)
+            .await
+            .map_err(map_native_error)?
+        {
             None => {
                 let evidence = self
                     .native
@@ -1015,12 +1093,16 @@ impl<N: PublicationNative, S: PublicationStore> PublicationCoordinator<N, S> {
                 // Reuse requires byte equality: a fresh native permission
                 // check precedes this S3 transaction like any other.
                 self.before_s3(lease, false, cancel).await?;
-                let observed = self.store.read_metadata(lease, record, cancel).await.map_err(|err| match err {
-                    // The record vanished between the existence check and this
-                    // read: retryable evidence, never a deletion.
-                    PublicationError::Absent => PublicationError::RemoteContentUnavailable,
-                    other => other,
-                })?;
+                let observed = self
+                    .store
+                    .read_metadata(lease, record, cancel)
+                    .await
+                    .map_err(|err| match err {
+                        // The record vanished between the existence check and this
+                        // read: retryable evidence, never a deletion.
+                        PublicationError::Absent => PublicationError::RemoteContentUnavailable,
+                        other => other,
+                    })?;
                 if observed.body() != bytes.as_slice() {
                     return Err(PublicationError::ImmutableRecordConflict);
                 }
@@ -1043,16 +1125,25 @@ impl<N: PublicationNative, S: PublicationStore> PublicationCoordinator<N, S> {
         let keys: Vec<RelativeKey> = candidate
             .payloads
             .iter()
-            .map(|payload| self.binding.prefix().immutable_key(payload.key.immutable_key()))
+            .map(|payload| {
+                self.binding
+                    .prefix()
+                    .immutable_key(payload.key.immutable_key())
+            })
             .collect();
-        let report = self.native.paths_info(lease, &keys, cancel).await.map_err(map_native_error)?;
+        let report = self
+            .native
+            .paths_info(lease, &keys, cancel)
+            .await
+            .map_err(map_native_error)?;
         for (payload, key) in candidate.payloads.iter().zip(&keys) {
             let Some(info) = report.found.iter().find(|info| &info.key == key) else {
                 // An absent referenced dependency is retryable evidence about
                 // transport state, never a deletion.
                 return Err(PublicationError::RemoteContentUnavailable);
             };
-            if info.size != payload.size || info.xet_file_id.as_ref() != Some(&payload.xet_file_id) {
+            if info.size != payload.size || info.xet_file_id.as_ref() != Some(&payload.xet_file_id)
+            {
                 return Err(PublicationError::ImmutableRecordConflict);
             }
         }
@@ -1088,7 +1179,9 @@ pub fn map_native_error(err: NativeError) -> PublicationError {
         NativeError::XetRequired => PublicationError::XetRequired,
         NativeError::Cancelled => PublicationError::Cancelled,
         NativeError::IdentityMismatch => PublicationError::BindingMismatch,
-        NativeError::InvalidResponse | NativeError::InvalidRange => PublicationError::InvalidResponse,
+        NativeError::InvalidResponse | NativeError::InvalidRange => {
+            PublicationError::InvalidResponse
+        }
         // A staged capture that mutated under the upload violates the
         // immutable-snapshot contract; the closest publication class.
         NativeError::SourceChanged => PublicationError::InvalidResponse,
