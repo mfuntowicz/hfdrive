@@ -60,8 +60,9 @@ repeated commits on one chain are corruption, never a cycle to follow.
 
 ## Capability probe
 
-An explicit setup/CLI action (`ProbeMode::Full`). All effects happen under the
-owned `hfdrive-probe/<run-id>/` namespace and every key is journaled in the
+A final writable Connect consent or an explicit repair/CLI action
+(`ProbeMode::Full`) runs the probe. Preview and read-only attach never run it.
+All effects happen under the owned `.hfdrive/probes/<run-id>/` namespace and every key is journaled in the
 account state (`reserve_probe_key` -> `CreateInFlight` -> `Created`/`NotCreated`)
 before its external effect. Measured dimensions (`hfdrive_protocol::ProbeCheck`
 records; every unexecuted dimension is reported `NotRun` with its reason):

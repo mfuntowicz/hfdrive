@@ -35,7 +35,7 @@ material, SDK error strings, or response bodies.
     (+ bounded entry sample). Unreadable prefixes surface as errors and are
     never reported as empty.
   - `read_head_record` — bounded native read of the mutable managed HEAD
-    record at `<prefix>/HEAD`, small-record-only (default bound 16 KiB). It is
+    record at `.hfdrive/HEAD`, small-record-only (default bound 16 KiB). It is
     not a payload HTTP fallback and never reads whole payloads. Result:
     `Missing` **only** on a real 404; `TooLarge { size }` for records over the
     bound (not read); `Record(HeadRecord)` carrying the exact bounded bytes
@@ -72,8 +72,9 @@ material, SDK error strings, or response bodies.
     level.
   - `events` — raw SSE source (`ready`, `changes`, `reset`, `reconnect`;
     `: ping` comments are consumed by the parser) with the last observed
-    opaque `EventCursor`. Events are HEAD invalidations only. End-of-stream is
-    `Ok(None)`; the caller reconnects with its cursor. The later scheduler
+    opaque `EventCursor`. Events invalidate managed HEAD and ordinary-inventory
+    observations; they never prove deletion. End-of-stream is `Ok(None)`; the
+    caller reconnects with its cursor. The later scheduler
     owns reconnect/heartbeat policy.
   - `open_range(ObjectRef, ByteRange)` — bounded ordered cancellable range
     reads via `XetDownloadStreamGroup::download_stream(XetFileInfo, Some(range))`.
@@ -100,8 +101,8 @@ Nothing is hidden behind one completion:
    retrieved by `XetFileUpload::task_id()` from the commit report and
    re-verified against the checkpoint.
 3. `StagedCommitted::bind()` -> `BoundObject` — the committed content is
-   bound to the exact managed key (`prefix/objects/<upload-uuid>`,
-   `versions/...`, `catalog/...`, `commits/...`; the typed `ImmutableKey`
+   bound to the exact managed key (`.hfdrive/objects/<upload-uuid>`,
+   `.hfdrive/versions/...`, `.hfdrive/catalog/...`, `.hfdrive/commits/...`; the typed `ImmutableKey`
    excludes HEAD by construction) and the binding is confirmed by the
    service's per-operation accounting.
 

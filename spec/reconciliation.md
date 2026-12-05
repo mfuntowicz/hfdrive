@@ -35,6 +35,33 @@ upload before the commit, sorted `changes` and `operation_ids`, guarded
 identity, generation and USN at persist time and never fakes a match),
 `ConflictRecord`s, NTFS `AliasPlan`s, and one `IntentOutcome` per intent.
 
+## Ordinary bucket peer
+
+The provider overlays verified ordinary-bucket observations on the committed
+remote catalog before calling `reconcile`. Every ordinary delta carries stable
+content evidence and a durable per-path operation identity; incomplete
+inventory never produces a deletion. Existing ordinary objects are adopted at
+their literal paths without a rewrite. The merge's normal conflict, recovery
+and keep-both rules therefore cover local Explorer edits, other devices and
+changes made through the Hub or an ordinary bucket client.
+
+The final catalog mutation for an item is coalesced before publication. Safe
+ordinary creates/replacements execute with destination preconditions before
+the conditional HEAD commit. An uncertain ordinary result is settled only by
+direct destination byte/validator evidence and the pending operation identity.
+Unguarded deletion or rename cleanup leaves the old ordinary object untouched
+with an exact manual action pending; a pending old name is not imported again
+as a new remote creation. Pending or blocked work prevents an up-to-date
+health claim.
+
+`.hfdrive/sync/entries/<path-hash>.json` records contain the exact original
+path and bucket/workspace binding, last-agreed base and pending transition.
+Readers reject a record whose key hash, path or binding disagrees. Shared CAS
+updates let a fresh device distinguish a remotely deleted agreed object from
+a path never uploaded. Catalog-only directories need no ordinary marker; an
+ordinary file named `.empty` follows these same rules with no special hiding,
+creation or recreation behavior.
+
 ## Component provenance
 
 Content, location (parent + exact name) and deletion are compared and merged
@@ -63,7 +90,7 @@ Merge outcomes by race family:
 | ancestor moves forming a parent cycle | the move with the greatest location operation is not applied; its item is redirected to a root-level `Recovered (conflict …)` directory (`CycleMove`) |
 | delete then recreate the same name | free name slot; no conflict |
 | case-only rename | ordinary location change; composes with content edits |
-| two live siblings sharing one portable collision key | `NameCollision`; the lower lexical operation UUID keeps the spelling, the other is renamed |
+| two live siblings sharing one portable collision key | `NameCollision`; the lower lexical operation UUID keeps the spelling, the other is renamed; a claim that would take an exact name already committed live for another item never displaces that published name |
 | names distinct portably but colliding under NTFS comparison | `NtfsAlias`; remote names unchanged, one deterministic local alias |
 
 The winner of a component race is the side with the **lower operation UUID**

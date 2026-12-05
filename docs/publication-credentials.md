@@ -48,7 +48,7 @@ shape (serde, `deny_unknown_fields`) is:
     "owner_kind": "personal",
     "bucket_id": "…",
     "workspace_id": "…uuid…",
-    "prefix": "hfdrive/…"
+    "prefix": ".hfdrive"
   },
   "key_id": "…",
   "secret_key": "…"
@@ -104,11 +104,13 @@ provider owns it in the protection context.
 
 ## Conditional write and outcome semantics
 
-Only two key zones are writable through this transport: the managed `HEAD`
-(`<prefix>/HEAD`) and owned probe records (`hfdrive-probe/<run-id>/<name>`).
-Immutable versions/catalog/commits and payload objects are produced through the
-native Xet path; this transport can only read them back (bounded) for ancestry
-and coherence.
+Conditional writes are restricted to the managed `HEAD` (`.hfdrive/HEAD`),
+owned synchronization records (`.hfdrive/sync/…`), owned probe records
+(`.hfdrive/probes/<run-id>/<name>`), and exact validated ordinary user paths.
+Ordinary creation and replacement always carry a destination precondition;
+there is no unconditional fallback. Immutable versions/catalog/commits and
+retained payload objects are produced through the native Xet path. This
+transport reads them back (bounded) for ancestry and coherence.
 
 - Create: exactly one `If-None-Match: *`.
 - Replace: exactly one `If-Match` with the preserved strong ETag.
@@ -146,8 +148,9 @@ conditional request or inject header content.
 
 ## Owned probe cleanup
 
-The probe namespace `hfdrive-probe/<run-id>/` is created only by an explicit
-setup/CLI action. Keys are validated bucket-relative names (nested paths such
+The probe namespace `.hfdrive/probes/<run-id>/` is created only after final
+writable Connect consent or by an explicit repair/CLI action, never by preview
+or read-only attach. Keys are validated bucket-relative names (nested paths such
 as `objects/<upload-uuid>` are allowed; traversal and reserved octets are not).
 `ProbeNamespace::delete_owned` deletes exactly the recorded keys of the same
 run — there is no listing API, no prefix delete, and no general remote garbage

@@ -49,7 +49,7 @@ separately in `WireBudget::counters()` and must never be summed or substituted.
 | Native SSE events | `wire_budget::Direction::Download` gate in `wire.rs::sse_stream` (heartbeats included) | yes |
 | Xet CAS uploads (xorbs, grants, shards, multipart) | vendored `xet-client` `UploadProgressStream::wrap_bytes_as_stream` gate | yes |
 | Xet CAS/dedup/range downloads (xorbs, multipart ranges, dedup shards, NDJSON) | vendored `xet-client` `DownloadProgressStream::wrap_stream`, `collect_gated`, `read_shard_upload_ndjson` gate | yes |
-| S3 publication (HEAD CAS, probe records) | explicit hook: `WireBudget::gate_write` / `gate_read` / `gate_stream` around the adapter's encoded bodies | yes (parent wires) |
+| S3 publication and ordinary files (HEAD CAS, control/probe records, ordinary object reads/writes) | explicit hook: `WireBudget::gate_write` / `gate_read` / `gate_stream` around the adapter's encoded bodies | yes (parent wires) |
 | hf-hub bounded JSON (`get_file_metadata`) | inside the pinned SDK's typed response handling | **no** — bounded control records; request count is governed by the metadata permit |
 | Xet token refresh, hub-client JSON, telemetry POSTs | inside the SDK control paths | **no** — small control records on the auth/telemetry paths, not CAS/dedup/range payload |
 
@@ -139,14 +139,15 @@ provider's buffer budget.
 
 One watch loop per connected drive coalesces three invalidation sources:
 
-1. **Native change-feed events** (SSE): events are HEAD invalidations, never
-   deletions. Cursor semantics: a cursor advances the resume position **only
+1. **Native change-feed events** (SSE): events invalidate HEAD and ordinary
+   inventory observations, never prove deletions. Cursor semantics: a cursor advances the resume position **only
    after `WatchControl::acknowledge` reports durable application**; until then
    reconnects replay from the last acknowledged cursor (a lost acknowledgment
    can never skip a change). `reset`/replay expiry discards the cursor and
    requests an authoritative HEAD re-read (`WatchNotice::Reset`).
-2. **Independent jittered HEAD polling** every 60–90 s — the "missing
-   notification" fallback; it runs regardless of stream health.
+2. **Independent jittered reconciliation polling** every 60–90 s — the
+   "missing notification" fallback for HEAD and ordinary inventory; it runs
+   regardless of stream health.
 3. **Stream-silence fallback**: no encoded body bytes (heartbeats included,
    tracked at byte level via `NativeEventStream::idle_for`) for 90 s triggers
    a reconnect.

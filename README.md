@@ -2,7 +2,7 @@
 
 HF Drive is a Windows 11 application for synchronizing local folders with Hugging Face Buckets. It combines a Rust Cloud Files API provider and CLI with a WinUI 3 desktop and tray application.
 
-> **Status:** Active development. The deterministic build and test suites pass. Live Hugging Face, signing/installation, second-device, clean-VM, and minimum-OS acceptance remain separate gates; see [Verification](#verification-and-limitations).
+> **Status:** Active development. Focused deterministic suites and all-target builds pass. Live Hugging Face, signing/installation, second-device, clean-VM, and minimum-OS acceptance remain separate gates; see [Verification](#verification-and-limitations).
 
 ## Features
 
@@ -12,6 +12,16 @@ HF Drive is a Windows 11 application for synchronizing local folders with Huggin
 - Durable offline work, crash recovery, multi-device conflict handling, history, and restore.
 - Desktop tray, CLI, redacted diagnostics, and per-user MSIX packaging.
 - No custom filesystem driver, companion Git repository, or synchronization server.
+
+## Bucket layout and empty folders
+
+The bucket is the working tree: `photos/cat.jpg` on the Hub and `photos\cat.jpg` in Explorer identify the same file. Ordinary bucket clients can open or download the actual bytes without HF Drive. Enabling HF Drive adopts existing files in place; it does not move them into a private mirror. Only the top-level `.hfdrive/` namespace is reserved for synchronization state and retained history, all of which remains subject to the bucket's permissions. Credentials are never stored there.
+
+Empty folders are remembered in HF Drive's catalog, but the Hub lists a folder only when an actual file exists beneath it. HF Drive never creates automatic marker files.
+
+**To show an otherwise empty folder on the Hub, add a file named `.empty` inside it.**
+
+A user-created `.empty` file is ordinary content: HF Drive synchronizes its bytes, does not hide it, and does not recreate it after removal.
 
 ## Repository layout
 
@@ -72,10 +82,9 @@ dotnet test desktop/HfDrive.Protocol.Tests -c Debug --no-build --no-restore -p:P
 
 Current deterministic verification:
 
-- **770** Rust tests passed, **0 failed**; 15 explicit manual/live tests remained ignored.
+- Focused namespace, setup, transport, state, protocol, and ordinary synchronization Rust suites passed; manual/live and long-scale tests remained separate.
 - **183** managed tests passed.
-- **6** Explorer shell contract tests passed.
-- The 100,000-item catalog scale test passed.
+- The desktop build and development MSIX packaging completed.
 
 See [docs/verification.md](docs/verification.md) for commands, logs, and acceptance records.
 
@@ -103,6 +112,12 @@ cargo run -p hfdrive-cli --target x86_64-pc-windows-msvc -- provider exit --conf
 
 Sign-in uses the application's registered Hugging Face OAuth client. Writable connections also require supplemental S3 credentials entered through the protected setup flow. Never pass secrets as command-line arguments.
 
+To replace the storage key pair on an existing drive, omit `--credentials-from` and enter the access key ID and secret when prompted; secret echo is disabled. Redirected stdin instead accepts the key ID on the first line and the secret on the second, keeping both values out of the command line:
+
+```powershell
+cargo run -p hfdrive-cli --target x86_64-pc-windows-msvc -- repair-storage --connection <existing-connection-id>
+```
+
 ## Package and install
 
 Build a development MSIX:
@@ -121,7 +136,7 @@ Development signing requires a previously created development certificate. Certi
 
 ## Verification and limitations
 
-The deterministic build and test suites are green. This does **not** claim completion of live external acceptance. The following remain separately gated:
+The focused deterministic suites and all-target builds are green. This does **not** claim completion of live external acceptance. The following remain separately gated:
 
 - Live OAuth, Bucket/Xet, and conditional-publication scenarios.
 - New CFAPI root registration and Explorer acceptance.

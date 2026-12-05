@@ -5,26 +5,48 @@ and the Windows runtime scenarios the integration owner executes against a
 packaged build. Everything here describes implemented behavior or an explicit
 procedure; no scenario below is claimed to have been executed by this slice.
 
-## Hub web UI versus the managed namespace
+## Hub web UI and the managed namespace
 
-Managed synchronization does **not** create Explorer-style raw keys in the
-bucket. The Hub web UI lists raw object keys; it does not decode HF Drive's
-catalog or display the Explorer hierarchy. For prefix `hfdrive/<workspace-id>`:
+The ordinary Hub tree and the committed catalog are synchronization peers.
+`Documents/report.txt` in Explorer names the actual `Documents/report.txt`
+bucket object, so the Hub web UI and ordinary bucket clients can open or
+download its bytes without HF Drive. Existing ordinary files are adopted in
+place; enabling HF Drive never moves, renames, deletes or rewrites an unchanged
+object merely to manage it. Website and other bucket-client changes are inputs
+to reconciliation, not artificial local NTFS edits.
+
+Only the first `.hfdrive` path component is reserved. Its control layout is:
 
 | Raw key | Meaning |
 | --- | --- |
-| `HEAD` | Current managed commit pointer, conditionally replaced through S3. |
-| `objects/<upload-uuid>` | Immutable payload bytes. |
-| `versions/<version-uuid>.json` | Payload key, size, digest, Xet identity and display metadata. |
-| `catalog/<sha256>.json` | B+tree pages containing item names, parents and live-child indexes. |
-| `commits/<commit-uuid>.json` | Commit ancestry, catalog root and operation IDs. |
+| `.hfdrive/HEAD` | Current managed commit pointer, conditionally replaced through S3. |
+| `.hfdrive/objects/<upload-uuid>` | Immutable retained payload bytes for placeholders, history and restore. |
+| `.hfdrive/versions/<version-uuid>.json` | Payload key, size, digest, Xet identity and display metadata. |
+| `.hfdrive/catalog/<sha256>.json` | B+tree pages containing item names, parents and live-child indexes. |
+| `.hfdrive/commits/<commit-uuid>.json` | Commit ancestry, catalog root and operation IDs. |
+| `.hfdrive/sync/` | Versioned workspace binding and per-path agreement records. |
+| `.hfdrive/probes/<run-id>/` | Explicit post-consent capability fixtures and exact-key cleanup. |
 
-Consequently, `Documents/report.txt` is recovered from the catalog/version
-records, not expected as that raw key on the Hub. Verify managed uploads through
-native metadata reads and decoded HEAD/catalog/version records. Hub's generic
-raw-key listing may also be eventually indexed and is never the synchronization
-authority. Raw Explorer imports are separate and preserve relative names under
-`hfdrive-imports/<import-id>/`; they are not managed synchronization.
+Root `HEAD`, `objects/`, `.hfdrive-notes`, nested `team/.hfdrive/readme` and
+other ordinary dotfiles remain user paths. UUID-looking names outside
+`.hfdrive/` are literal user names, never legacy control records. Old managed
+prefixes are not discovered, converted or dispatched as this layout.
+
+The control namespace is not private storage. On a public bucket, both current
+ordinary files and retained history are readable under the bucket's
+permissions. OAuth tokens and S3 credentials are never stored in the bucket.
+
+Empty directories live in the catalog without marker objects. The Hub lists a
+folder once an actual file exists beneath it. **To show an otherwise empty
+folder on the Hub, add a file named `.empty` inside it.** A user-created
+`.empty` is an ordinary file: its contents synchronize, it is not hidden, and
+removing it never causes synthetic recreation. Deleting the last ordinary
+child does not delete a catalog-only directory; an explicit HF Drive directory
+deletion remains meaningful.
+
+Notifications request reconciliation but never prove deletion. Only complete
+paginated inventory or a direct path observation can support remote absence;
+an incomplete listing cannot tombstone committed content.
 
 ## Durability contract
 
@@ -41,30 +63,42 @@ Every external effect is preceded by a durable record on the account database
    handle denying concurrent write/delete (`capture_snapshot`), staged into
    the drive's staging directory and flushed (`FlushFileBuffers`) before the
    snapshot row turns `Ready`.
-3. **Payload upload** — the native Xet chain persists each durable checkpoint
-   (`IngestionCheckpoint` → `CasCommitCheckpoint` → exact key binding) in the
-   transfer journal before the next external boundary; the entry becomes
-   `PayloadReady` only with a bound `ObjectRef`.
-   A committed CAS checkpoint resumes at binding without another ingestion.
-   Bound bucket keys include the workspace prefix; `ObjectRef` construction
-   strips that exact validated prefix at a slash boundary, never another
-   workspace or a similarly named sibling prefix.
-4. **Publication** — the reconciliation plan's fresh commit/generation/version
-   identifiers are persisted as `MetadataReady` candidate evidence before the
-   single conditional `HEAD` write (`If-Match` on the preserved ETag, or
-   `If-None-Match: *` for explicit initialization). An uncertain outcome parks
-   the entry at `PublishUnknown`.
+3. **Verified content retention** — the native Xet chain persists each durable
+   checkpoint (`IngestionCheckpoint` → `CasCommitCheckpoint` → exact key
+   binding) in the transfer journal before the next external boundary; the
+   entry becomes `PayloadReady` only with a bound `ObjectRef`. A committed CAS
+   checkpoint resumes at binding without another ingestion. Retained keys are
+   below `.hfdrive/`; `ObjectRef` construction strips that exact validated
+   prefix at a slash boundary. Importing an ordinary object streams bounded
+   chunks into durable staging, verifies stable size/content and a second
+   direct observation, then retains the verified bytes without rewriting the
+   ordinary source object.
+4. **Ordinary transition and publication** — a bounded
+   `.hfdrive/sync/entries/<path-hash>.json` record stores the exact path,
+   bucket/workspace binding, last-agreed base and any pending transition. CAS
+   updates and operation IDs precede external effects and survive interruption.
+   An absent ordinary key is created with `If-None-Match: *`; a known key is
+   replaced only with `If-Match` on its strong destination ETag. Unguarded
+   DELETE, rename cleanup or an unprotectable transfer leaves the old bytes
+   untouched and an exact manual action pending. Safe portions may advance;
+   pending or blocked work is never reported as up to date.
+   The reconciled candidate's IDs are persisted as `MetadataReady` evidence
+   before the conditional `.hfdrive/HEAD` write (`If-Match`, or
+   `If-None-Match: *` for explicit initialization). Ordinary guarded writes
+   precede HEAD, so a HEAD precondition loss replans against both peers. An
+   uncertain HEAD outcome parks the entry at `PublishUnknown`.
    Reconciliation reads common-base records only for the exact Applied commit.
    Historical and merely Observed commits never contribute duplicate or
-   prematurely adopted item states to that namespace.
-   File tombstones retain their content binding; digest caching uses immutable
-   `VersionId`, not `ItemId`, so different revisions cannot share stale bytes.
+   prematurely adopted item states. File tombstones retain their content
+   binding; digest caching uses immutable `VersionId`, not `ItemId`.
 5. **Resolution** — a dispatched candidate is resolved **by identity only**:
    the live `HEAD` commit, then a bounded committed-ancestry search for the
-   entry's operation UUID. Absent candidates are never re-driven from
-   incomplete evidence (no fabricated publish sets, no stale-ETag writes);
-   they re-plan with fresh identifiers against the current base, which is
-   self-correcting — an already-landed change converges instead of rewriting.
+   entry's operation UUID. An uncertain ordinary write is resolved by direct
+   destination byte/validator and pending-ancestry checks before it settles.
+   Absent candidates are never re-driven from incomplete evidence (no
+   fabricated publish sets, no stale-ETag writes); they re-plan with fresh
+   commit identifiers while reusing the durable per-path operation identity.
+   An already-landed ordinary change converges instead of being rewritten.
 6. **Local application** — remote-to-local effects run through the guarded
    CFAPI operations with journaled expectations (file id, generation, USN).
    Unknown or drifted expectations never count as a match; a guard refusal
@@ -99,8 +133,10 @@ conditional write.
 ## Remote refresh scheduling
 
 Bucket SSE notifications and the independent jittered 60–90-second fallback
-request managed-HEAD reconciliation. The two-second runtime tick checks durable
-dispatch readiness; an idle tick does not perform another network HEAD read.
+request managed-HEAD and ordinary-inventory reconciliation. Notifications are
+invalidations only; their paths never prove deletion. The two-second runtime
+tick checks durable dispatch readiness; an idle tick does not perform another
+network HEAD read.
 Startup/resume forces a refresh, and pending directory-only outbox work and
 local-apply journals remain eligible even when the pending-file count is zero.
 
@@ -108,11 +144,15 @@ Each persisted invalidation increments `head_refresh_generation`. A successful
 HEAD read acknowledges only the generation captured before that round;
 invalidations arriving during the read remain pending, even when their opaque
 SSE cursor is unchanged. A paused connection retains these invalidations.
-Account schema 5 stores this generation through a forward migration with an
-online pre-migration backup; older binaries must not open the newer schema.
+Account schema 5 stores this generation and schema 7 adds per-path agreement
+state, each through a forward migration with an online pre-migration backup;
+older binaries must not open the newer schema.
 
-This is managed-catalog reconciliation, not import of arbitrary website edits.
-The external-edit/destination-write limitations are recorded in ADR 002.
+The ordinary inventory is overlaid on the committed catalog for three-way
+reconciliation. Verified ordinary deltas are committed with retained content,
+while conflicting local and Hub claims follow the same keep-both rules as
+other catalog races. Destination-write and required-manual-action limitations
+are recorded in ADR 002.
 
 An established connection with a remembered Observed, Published, or Applied
 baseline cannot treat a missing remote HEAD as a fresh workspace. It reports
@@ -266,7 +306,7 @@ resumption or deletion is claimed for this case.
 - `connect(ConnectionConfig, ConnectionServices<R>, &ValidatedRoot, AccountStore)`
   → `Arc<ConnectionRuntime<R>>` (registers idempotently, starts the runtime,
   runs the startup recovery classification).
-- `initialize(connection)` — explicit new-workspace initialization only.
+- `initialize(connection, bootstrap)` — explicit new-workspace initialization using the reviewed persisted operation/commit/generation/root IDs; resume reproduces the same bytes.
 - `pause/resume/set_pin/free_space/set_excluded/retry/restore_item`.
 - `prepare_unlink/execute_unlink(..., keep_registration)` and `drain()`.
 - `ConnectionRuntime::set_pin/free_space/set_excluded/retry_now/recover_actions`
@@ -286,34 +326,38 @@ Each scenario lists the expected observable behavior. They require the
 packaged provider on a Windows 11 x64 host; run against disposable private
 test buckets only.
 
-1. **Explorer hydration.** Connect a folder, create placeholders from remote
-   state, open a file with normal Win32/.NET I/O. Expect: `FETCH_DATA` serves
-   the required ranges (4096-aligned except EOF) from the bound immutable
-   version; bytes equal the published payload; cancel of an overlapping read
-   leaves other range interests alive.
-2. **Local save → publication.** Save a file in the root. Expect: generation
-   bump + `Observed` intent within the coalescing window; one staged snapshot;
-   three Xet checkpoints in the transfer journal; one conditional `HEAD` write;
-   placeholders on a second device converge; the source file ends in-sync only
-   when its live identity/generation still matches the capture.
+1. **Existing-object hydration.** Enable on a disposable bucket that already
+   contains a file, then open that path in Explorer with normal Win32/.NET I/O.
+   Expect: the original ordinary key and validators were not rewritten during
+   adoption; verified bytes were retained under `.hfdrive/`; `FETCH_DATA`
+   serves the required ranges (4096-aligned except EOF) from the retained
+   version. Cancel of an overlapping read leaves other range interests alive.
+2. **Local save → ordinary publication.** Save a differently named file in the
+   root. Expect: generation bump + `Observed` intent; one staged snapshot;
+   three Xet checkpoints; a guarded ordinary create and conditional `HEAD`
+   write. Download the same ordinary path through the Hub web UI and compare
+   SHA-256 with Explorer. Placeholders on a second device converge; the source
+   ends in-sync only when its live identity/generation still matches capture.
 3. **Edit during upload.** Save again while the first upload is in flight.
    Expect: the first may publish; the second stays dirty with its own intent
    and publishes separately; `complete_outbox` reports
    `CompletedWithNewerGeneration` for the first.
-4. **Crash boundaries.** Kill the provider at after-observation,
-   after-snapshot, after-payload, after-metadata and after-`HEAD`-CAS. Expect
-   on restart: no acknowledged version lost; a dispatched candidate is found
-   through committed ancestry (or re-planned with new identifiers, never
-   re-driven from incomplete evidence); a staged snapshot resumes upload
-   without recapture; open local actions are classified against real file
-   identity/USN before any replay.
+4. **Crash boundaries.** Kill the provider after observation, snapshot,
+   retained payload, ordinary-write dispatch, metadata and `HEAD`-CAS. Expect
+   on restart: no acknowledged version lost; ordinary destination bytes and
+   pending ancestry resolve an unknown write before settlement; a dispatched
+   candidate is found through committed ancestry or re-planned with fresh
+   commit IDs and the same path-operation identity; staged work resumes;
+   guarded local actions are classified before replay.
 5. **Watcher overflow / USN reset.** Overflow the directory watcher or reset
    the journal. Expect: `RescanRequired` invalidates scan evidence; parked
    removals stay parked; a fresh completed scan releases deletions; nothing is
    deleted from an incomplete scan.
-6. **Remote-only change.** Commit changes from another device while this
-   connection has no local intents. Expect: the round materializes guarded
-   local actions and updates the base without uploading anything.
+6. **Hub-only change.** Upload a change through the website while this
+   connection has no local intents. Expect: direct observations and complete
+   inventory import the actual changed bytes, retain them for history, commit
+   the catalog delta and open the changed bytes locally. An incomplete listing
+   never deletes anything.
 7. **Read-only connection.** Connect without publication credentials. Expect:
    committed content browsable and hydratable through native reads; local
    edits remain pending with the read-only explanation; no remote mutation is
@@ -325,16 +369,21 @@ test buckets only.
    reported separately), then free space on a clean committed file (expect
    dehydration only with all evidence flags) and on a dirty file (expect
    refusal).
-10. **Safe unlink.** With hydrated, partial and dirty content present, run
+10. **Empty folders and `.empty`.** Create an empty folder and verify that no
+    marker object appears. Add `Empty/.empty` with zero and then nonzero
+    contents and verify those exact bytes on the Hub; the previously empty
+    folder appears. Remove `.empty` and verify that it is not recreated and
+    that the catalog-only folder survives loss of its last ordinary child.
+11. **Safe unlink.** With hydrated, partial and dirty content present, run
     `prepare_unlink`. Expect: exact counts and blockers; with blockers, safe
     removal is refused; clear them, then `execute_unlink` preserves, converts
     and unregisters. The explicit disconnect-keep-registration path keeps the
     registration and warns that online-only bytes cannot open.
-11. **Provider drain.** `Exit provider`/upgrade. Expect: scheduling stops,
+12. **Provider drain.** `Exit provider`/upgrade. Expect: scheduling stops,
     state checkpoints, CFAPI callbacks disconnect while the context is valid,
     registration and data survive; the next logon reconnects idempotently.
-12. **Two-device reconciliation.** With two hosts on one disposable managed
-    drive: divergent edits converge as one conflict identity with both
-    versions preserved; a delete-vs-edit keeps the edit as recovered content;
-    history restore publishes a new operation against the latest head and the
-    ancestry advances monotonically.
+13. **Two-device reconciliation.** With two hosts on one disposable bucket:
+    divergent edits converge as one conflict identity with both versions
+    preserved at identifiable ordinary paths; a delete-vs-edit keeps the edit
+    as recovered content; history restore writes retained bytes to the
+    ordinary path and publishes a new operation against the latest head.

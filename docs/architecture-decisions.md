@@ -10,25 +10,38 @@ Accepted mutation execution belongs to the provider, not an IPC session. A durab
 
 Owner namespaces for storage operations are resolved from the authenticated `whoami-v2` stable owner IDs. OIDC organization names and role/membership hints are not storage locators or creation authorization. New bucket identities are recorded in the durable setup journal; partial creation and setup outcomes are not silently adopted as an existing drive.
 
-## ADR 002 — Managed namespace, not a raw bucket mount
+## ADR 002 — One ordinary bucket tree plus one control namespace
 
-Explorer presents the HF Drive catalog namespace, not the bucket object listing. Managed immutable payloads, versions, catalog pages and commits live under an explicitly selected prefix. Only conditional replacement of HEAD publishes a change. An ordinary bucket is not silently converted or imported.
+The bucket is the working tree. Explorer's `photos\cat.jpg` and the Hub's
+`photos/cat.jpg` name the same actual object, which ordinary bucket clients can
+open or download without HF Drive. The ordinary tree and the committed catalog
+are peers: existing files are adopted in place, website/client edits are
+reconciliation inputs, and local publication writes real bytes at the ordinary
+key. Unchanged objects are never moved or rewritten merely to adopt them.
 
-Bucket website/CLI edits are not currently imported: SSE paths are reduced to
-managed-HEAD invalidations. A human-readable tree would be an additional
-projection, not a replacement for this authority. Moving the existing managed
-prefix is a separate migration, and dot-prefixed folders are not access control.
+Only the root `.hfdrive/` component is reserved for HEAD, immutable retained
+payloads/history, catalog pages, commits, workspace/path agreement records and
+post-consent capability probes. It is not private storage; current files and
+retained history follow bucket visibility and permissions. Credentials stay in
+current-user DPAPI storage outside the bucket. There is no legacy prefix
+migration, old-layout discovery, automatic cleanup or UUID-looking-name
+reinterpretation outside `.hfdrive/`.
 
-Lossless reconciliation of arbitrary website writes is not established by the
-documented service contract. Native Xet add/copy/delete exposes no documented
-destination precondition; supported S3 copy-source conditions do not guard a
-newer destination. Pre/post-read checks and event replay cannot close that race
-or recover every overwritten non-versioned revision. Do not silently enable a
-mutable projection or claim safe bidirectional website editing on that basis.
-Sources: [native batch/events contract](https://huggingface.co/.well-known/openapi.json),
+Ordinary creation uses S3 `If-None-Match: *`; replacement uses `If-Match` with
+the strong destination ETag from a direct observation. There is no
+unconditional fallback and no copy guarded only at its source. If DELETE,
+rename cleanup or a transfer cannot be destination-guarded by the service, the
+old bytes remain untouched and the exact manual action stays pending. A safe
+new name may be published before asking the user to remove the old name; that
+unchanged old name is not re-imported while cleanup is pending. Sources:
+[native batch/events contract](https://huggingface.co/.well-known/openapi.json),
 [S3 API differences](https://huggingface.co/docs/hub/storage-buckets-s3#other-api-differences).
 
-Payload transport is native HF/Xet. S3 is the conditional publication channel, not a replacement payload backend. An Xet identifier, application SHA-256 and S3 ETag are distinct types. Retained committed history is not automatically garbage-collected and may incur storage costs.
+Native HF/Xet retains verified content for placeholders, history and restore.
+S3 provides conditional ordinary-object and control-record mutation. An Xet
+identifier, application SHA-256 and S3 ETag are distinct types. Retained
+committed history is not automatically garbage-collected and may incur storage
+costs independently of Xet bandwidth deduplication.
 
 ## ADR 003 — Separate credential authorities
 
