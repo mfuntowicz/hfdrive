@@ -40,7 +40,7 @@ pub fn binding(key: AccountKey) -> DriveBinding {
             owner_kind: OwnerKind::Personal,
             owner_namespace: Namespace::new("test-user".to_owned()).unwrap(),
         },
-        prefix: RemotePrefix::new("hfdrive/test-ws".to_owned()).unwrap(),
+        prefix: RemotePrefix::workspace(),
     }
 }
 

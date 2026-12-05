@@ -16,7 +16,7 @@ use std::{
 };
 
 pub const CONTROL_SCHEMA_VERSION: u32 = 2;
-pub const ACCOUNT_SCHEMA_VERSION: u32 = 6;
+pub const ACCOUNT_SCHEMA_VERSION: u32 = 7;
 
 const CONTROL_APPLICATION_ID: i64 = 0x4846_4443; // "HFDC"
 const ACCOUNT_APPLICATION_ID: i64 = 0x4846_4441; // "HFDA"
@@ -32,6 +32,7 @@ const ACCOUNT_MIGRATIONS: &[(u32, &str)] = &[
     (4, include_str!("../migrations/0004.sql")),
     (5, include_str!("../migrations/0005.sql")),
     (6, include_str!("../migrations/0006.sql")),
+    (7, include_str!("../migrations/0007.sql")),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -119,7 +120,9 @@ fn quick_check(conn: &Connection) -> Result<(), StateError> {
 fn classify_open(error: rusqlite::Error) -> StateError {
     if let rusqlite::Error::SqliteFailure(_, Some(message)) = &error {
         if message.contains("not a database") || message.contains("file is encrypted") {
-            return StateError::Corrupt { detail: message.clone() };
+            return StateError::Corrupt {
+                detail: message.clone(),
+            };
         }
     }
     StateError::Database(error)
@@ -140,24 +143,33 @@ fn initialize(conn: &Connection, kind: DatabaseKind) -> Result<(), StateError> {
 }
 
 fn verify_identity(conn: &Connection, path: &Path, kind: DatabaseKind) -> Result<(), StateError> {
-    let application_id: i64 = match conn.pragma_query_value(None, "application_id", |row| row.get(0)) {
-        Ok(value) => value,
-        Err(error) => return Err(map_corruption(error)),
-    };
+    let application_id: i64 =
+        match conn.pragma_query_value(None, "application_id", |row| row.get(0)) {
+            Ok(value) => value,
+            Err(error) => return Err(map_corruption(error)),
+        };
     if application_id != kind.application_id() {
-        return Err(StateError::NotAnHfDriveDatabase { path: path.to_owned() });
+        return Err(StateError::NotAnHfDriveDatabase {
+            path: path.to_owned(),
+        });
     }
     let version: u32 = match conn.pragma_query_value(None, "user_version", |row| row.get(0)) {
         Ok(value) => value,
         Err(error) => return Err(map_corruption(error)),
     };
     if version > kind.supported_version() {
-        return Err(StateError::SchemaTooNew { found: version, supported: kind.supported_version() });
+        return Err(StateError::SchemaTooNew {
+            found: version,
+            supported: kind.supported_version(),
+        });
     }
     // Version 0 means "identified but not yet migrated"; any other version must
     // be one this build knows how to continue from.
     if version != 0 && !kind.migrations().iter().any(|(v, _)| *v == version) {
-        return Err(StateError::SchemaUnsupported { found: version, supported: kind.supported_version() });
+        return Err(StateError::SchemaUnsupported {
+            found: version,
+            supported: kind.supported_version(),
+        });
     }
     Ok(())
 }
@@ -190,7 +202,10 @@ fn migrate(conn: &Connection, path: &Path, kind: DatabaseKind) -> Result<(), Sta
         .filter(|(version, _)| *version > current)
         .collect();
     if pending.is_empty() {
-        return Err(StateError::SchemaUnsupported { found: current, supported: kind.supported_version() });
+        return Err(StateError::SchemaUnsupported {
+            found: current,
+            supported: kind.supported_version(),
+        });
     }
     backup_before_migration(path, kind)?;
     for (version, sql) in pending {
@@ -208,7 +223,8 @@ fn backup_before_migration(path: &Path, kind: DatabaseKind) -> Result<(), StateE
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "database".to_owned());
-    let backup_path = path.with_file_name(format!("{name}.{stamp}.v{}.bak", kind.supported_version()));
+    let backup_path =
+        path.with_file_name(format!("{name}.{stamp}.v{}.bak", kind.supported_version()));
     let mut target = Connection::open(&backup_path)?;
     {
         let source = Connection::open_with_flags(
@@ -219,7 +235,9 @@ fn backup_before_migration(path: &Path, kind: DatabaseKind) -> Result<(), StateE
         let backup = Backup::new(&source, &mut target)?;
         backup.run_to_completion(100, Duration::from_millis(1), None)?;
     }
-    target.close().map_err(|(_, error)| StateError::Database(error))?;
+    target
+        .close()
+        .map_err(|(_, error)| StateError::Database(error))?;
     Ok(())
 }
 
@@ -234,8 +252,13 @@ pub(crate) fn checkpoint(conn: &Connection) -> Result<(), StateError> {
 /// reports so callers stop mutating state while the file stays preserved.
 pub(crate) fn map_corruption(error: rusqlite::Error) -> StateError {
     if let rusqlite::Error::SqliteFailure(_, Some(message)) = &error {
-        if message.contains("not a database") || message.contains("malformed") || message.contains("encrypted") {
-            return StateError::Corrupt { detail: message.clone() };
+        if message.contains("not a database")
+            || message.contains("malformed")
+            || message.contains("encrypted")
+        {
+            return StateError::Corrupt {
+                detail: message.clone(),
+            };
         }
     }
     StateError::Database(error)

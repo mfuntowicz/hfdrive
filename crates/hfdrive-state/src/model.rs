@@ -2,10 +2,10 @@
 //! and strict typed columns; no SDK or credential material lives here.
 
 use hfdrive_core::ids::{
-    AccountKey, ActionId, CommitId, ConnectionId, GenerationId, OperationId, SetupId,
-    SnapshotId, TransferId, VersionId,
+    AccountKey, ActionId, CommitId, ConnectionId, GenerationId, OperationId, SetupId, SnapshotId,
+    TransferId, VersionId,
 };
-use hfdrive_core::storage::{ObjectRef, Sha256Digest};
+use hfdrive_core::storage::{ObjectRef, OrdinaryPath, Sha256Digest};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -252,6 +252,17 @@ impl Default for PublicationBaseline {
             applied_commit: None,
         }
     }
+}
+
+/// The baseline and scan epoch captured by one SQLite statement for status
+/// projection. Keeping these in one observation prevents a later scan epoch
+/// from being paired with an earlier publication baseline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionStatusEvidence {
+    pub baseline: PublicationBaseline,
+    pub scan: Option<ScanState>,
+    /// Allocated on the database worker immediately after the joined read.
+    pub observation_revision: u64,
 }
 
 /// A durable local intent waiting for publication.
@@ -687,6 +698,54 @@ pub struct ItemRecord {
 pub enum ItemKind {
     File,
     Directory,
+}
+
+/// The bound on a mirrored remote record validator spelling.
+pub const MAX_REMOTE_ETAG_BYTES: usize = 512;
+/// The bound on provider-owned durable staging evidence.
+pub const MAX_STAGING_EVIDENCE_BYTES: usize = 8 * 1024;
+
+/// The local mirror of one shared per-path agreement record
+/// (`hfdrive_core::path_agreement`, remote record at
+/// `.hfdrive/sync/entries/<path-hash>.json`).
+///
+/// The row is keyed by `(connection_id, path_hash)`, where `path_hash` is
+/// `path_agreement::path_hash(path)` of the exact original `path`. The state
+/// layer validates that agreement on every write (and that `record_json`
+/// decodes to a record repeating the same path, revision and stable binding);
+/// `record_json` itself is stored verbatim and never re-serialized. A missing
+/// row is not a deletion: an agreed Hub deletion is a row whose record carries
+/// the agreed-deleted state, while a never-uploaded path has no row at all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathAgreementRow {
+    pub connection_id: ConnectionId,
+    /// The exact ordinary path, preserved byte for byte.
+    pub path: OrdinaryPath,
+    /// `hfdrive_core::path_agreement::path_hash(&path)`: the row key identity.
+    pub path_hash: Sha256Digest,
+    /// The exact canonical remote record bytes (`path_agreement::to_bytes`),
+    /// stored verbatim so byte identity survives restart.
+    pub record_json: String,
+    /// The shared record revision carried inside `record_json` (>= 1). This
+    /// is the insert/update CAS token; revision 0 means "row absent".
+    pub revision: u64,
+    /// The strong validator the remote record object was last observed with.
+    pub remote_etag: Option<String>,
+    /// Provider-owned durable staging/work evidence (snapshot, transfer or
+    /// work identities bound to the pending operation). Never part of the
+    /// shared record.
+    pub staging_json: Option<serde_json::Value>,
+}
+
+/// A mirror row with its durable timestamps. `created_at_ms` is the evidence
+/// of when the path first entered the mirror and orders pending scheduling;
+/// both are recorded row data, never synthesized at projection time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathAgreementWorkRow {
+    pub row: PathAgreementRow,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
 }
 
 /// Re-exported for callers constructing bindings from persisted JSON.

@@ -6,8 +6,8 @@ mod common;
 use common::*;
 use hfdrive_core::ids::{CommitId, ItemId, OperationId, SnapshotId};
 use hfdrive_state::{
-    BeginOperationRequest, CommonBaseRecord, ConnectionMode, EffectClass, OutboxEntry,
-    OutboxState, OutboxTransition, SetupDraft, StateError, StatePaths, StateStore,
+    BeginOperationRequest, CommonBaseRecord, ConnectionMode, EffectClass, OutboxEntry, OutboxState,
+    OutboxTransition, SetupDraft, StateError, StatePaths, StateStore,
 };
 use std::path::PathBuf;
 
@@ -73,7 +73,11 @@ async fn state_survives_clean_close_and_reopen() {
         .await
         .unwrap();
     account
-        .transition_outbox(connection_id, op, OutboxTransition::SnapshotReady { snapshot_id })
+        .transition_outbox(
+            connection_id,
+            op,
+            OutboxTransition::SnapshotReady { snapshot_id },
+        )
         .await
         .unwrap();
 
@@ -88,31 +92,59 @@ async fn state_survives_clean_close_and_reopen() {
     // Reopen and verify every durable fact.
     let store = StateStore::open(paths).await.unwrap();
     assert_eq!(store.selected_account().await.unwrap(), Some(key));
-    let setup2 = store.get_setup(reservation.setup_id).await.unwrap().unwrap();
+    let setup2 = store
+        .get_setup(reservation.setup_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(setup2.connection_id, connection_id);
-    assert!(setup2.initialize, "explicit initialization intent is immutable");
+    assert!(
+        setup2.initialize,
+        "explicit initialization intent is immutable"
+    );
     assert_eq!(setup2.phase, hfdrive_state::SetupPhase::Connected);
     assert_eq!(
-        store.get_setup_by_connection(connection_id).await.unwrap().unwrap().setup_id,
+        store
+            .get_setup_by_connection(connection_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .setup_id,
         reservation.setup_id
     );
 
     let account = store.open_account(key).await.unwrap();
-    let conn = account.get_connection(connection_id).await.unwrap().unwrap();
+    let conn = account
+        .get_connection(connection_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(conn.mode, ConnectionMode::Writable);
     assert_eq!(conn.account_key, key);
 
-    let obs = account.observation(connection_id, item_id).await.unwrap().unwrap();
+    let obs = account
+        .observation(connection_id, item_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(obs.generation, 1);
     assert_eq!(obs.observed_usn, Some(42));
     assert!(obs.dirty);
 
-    let row = account.outbox_entry(connection_id, op).await.unwrap().unwrap();
+    let row = account
+        .outbox_entry(connection_id, op)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(row.state, OutboxState::SnapshotReady);
     assert_eq!(row.snapshot_id, Some(snapshot_id));
     assert_eq!(row.observed_generation, 1);
 
-    let snap = account.snapshot(connection_id, snapshot_id).await.unwrap().unwrap();
+    let snap = account
+        .snapshot(connection_id, snapshot_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(snap.size, Some(7));
     assert_eq!(snap.sha256, Some(digest(b"payload")));
 
@@ -147,7 +179,11 @@ async fn canonical_item_bytes_round_trip_verbatim() {
         )
         .await
         .unwrap();
-    let connection_id = store.finalize_setup(reservation.setup_id).await.unwrap().connection_id;
+    let connection_id = store
+        .finalize_setup(reservation.setup_id)
+        .await
+        .unwrap()
+        .connection_id;
     let account = store.open_account(key).await.unwrap();
 
     // Opaque item-record bytes in deliberately non-canonical member order with
@@ -156,9 +192,8 @@ async fn canonical_item_bytes_round_trip_verbatim() {
     // gate, not ours), so byte identity survives restart.
     let item_id = ItemId::new();
     let commit_id = CommitId::new();
-    let canonical = format!(
-        r#"{{"zeta":1,"alpha":2,"item_id":"{item_id}","name":"résumé 日本語"}}"#
-    );
+    let canonical =
+        format!(r#"{{"zeta":1,"alpha":2,"item_id":"{item_id}","name":"résumé 日本語"}}"#);
     account
         .put_common_base(CommonBaseRecord {
             connection_id,
@@ -171,8 +206,13 @@ async fn canonical_item_bytes_round_trip_verbatim() {
 
     // The outbox base field gets the same verbatim treatment.
     let op = OperationId::new();
-    let mut entry =
-        OutboxEntry::observed(connection_id, op, Some(item_id), 1, serde_json::json!({"kind": "content"}));
+    let mut entry = OutboxEntry::observed(
+        connection_id,
+        op,
+        Some(item_id),
+        1,
+        serde_json::json!({"kind": "content"}),
+    );
     entry.base_json = Some(canonical.clone());
     account.record_outbox(entry).await.unwrap();
 
@@ -180,9 +220,20 @@ async fn canonical_item_bytes_round_trip_verbatim() {
 
     let store = StateStore::open(paths).await.unwrap();
     let account = store.open_account(key).await.unwrap();
-    let base = account.get_common_base(connection_id, item_id, commit_id).await.unwrap().unwrap();
-    assert_eq!(base.item_json, canonical, "format bytes must survive restart byte-for-byte");
-    let row = account.outbox_entry(connection_id, op).await.unwrap().unwrap();
+    let base = account
+        .get_common_base(connection_id, item_id, commit_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        base.item_json, canonical,
+        "format bytes must survive restart byte-for-byte"
+    );
+    let row = account
+        .outbox_entry(connection_id, op)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(row.base_json.as_deref(), Some(canonical.as_str()));
 
     // Garbage that is not JSON is refused instead of silently persisted.
@@ -195,7 +246,10 @@ async fn canonical_item_bytes_round_trip_verbatim() {
         })
         .await
         .unwrap_err();
-    assert!(matches!(error, StateError::InvalidState { .. }), "found {error:?}");
+    assert!(
+        matches!(error, StateError::InvalidState { .. }),
+        "found {error:?}"
+    );
     store.close().await.unwrap();
 }
 
@@ -216,12 +270,15 @@ async fn durable_rows_survive_abrupt_drop() {
             initialize: false,
         };
         let reservation = store.reserve_setup(draft).await.unwrap();
-        store.attach_setup_preview(
-            reservation.setup_id,
-            preview_json(&tmp.path().join("root")),
-            tmp.path().join("root"),
-            ConnectionMode::ReadOnly,
-        ).await.unwrap();
+        store
+            .attach_setup_preview(
+                reservation.setup_id,
+                preview_json(&tmp.path().join("root")),
+                tmp.path().join("root"),
+                ConnectionMode::ReadOnly,
+            )
+            .await
+            .unwrap();
         store.finalize_setup(reservation.setup_id).await.unwrap();
         let op = OperationId::new();
         account
@@ -257,7 +314,9 @@ async fn process_exit_child() {
         return;
     }
     let dir = std::env::var("HFDRIVE_PROCESS_EXIT_DIR").unwrap();
-    let store = StateStore::open(StatePaths::new(PathBuf::from(dir))).await.unwrap();
+    let store = StateStore::open(StatePaths::new(PathBuf::from(dir)))
+        .await
+        .unwrap();
     let operation = crash_operation();
     store.begin_operation(operation.clone()).await.unwrap();
     store.mark_dispatched(operation.operation_id).await.unwrap();
@@ -276,9 +335,14 @@ async fn externally_pending_operation_survives_process_exit_without_reexecution(
         .env("HFDRIVE_PROCESS_EXIT_DIR", tmp.path())
         .status()
         .unwrap();
-    assert!(child.success(), "crash fixture exited unexpectedly: {child:?}");
+    assert!(
+        child.success(),
+        "crash fixture exited unexpectedly: {child:?}"
+    );
 
-    let store = StateStore::open(StatePaths::new(tmp.path().to_path_buf())).await.unwrap();
+    let store = StateStore::open(StatePaths::new(tmp.path().to_path_buf()))
+        .await
+        .unwrap();
     let operation = crash_operation();
     let pending = store.pending_external_operations().await.unwrap();
     assert_eq!(pending.len(), 1);

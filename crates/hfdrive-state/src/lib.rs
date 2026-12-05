@@ -49,7 +49,7 @@ mod sql;
 mod store;
 mod worker;
 
-pub use api::{AccountStore, StateStore};
+pub use api::{AccountStore, StateStore, acquire_runtime_release_permit, runtime_release_revision};
 pub use error::StateError;
 pub use model::*;
 pub use store::{CompletionOutcome, ObservationFlags, OperationResolution, OutboxTransition};

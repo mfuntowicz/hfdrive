@@ -13,12 +13,14 @@ const ACCOUNT_APPLICATION_ID: i64 = 0x4846_4441;
 
 fn user_version(path: &std::path::Path) -> u32 {
     let conn = Connection::open(path).unwrap();
-    conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap()
+    conn.pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap()
 }
 
 fn application_id(path: &std::path::Path) -> i64 {
     let conn = Connection::open(path).unwrap();
-    conn.pragma_query_value(None, "application_id", |row| row.get(0)).unwrap()
+    conn.pragma_query_value(None, "application_id", |row| row.get(0))
+        .unwrap()
 }
 
 #[tokio::test]
@@ -41,7 +43,7 @@ async fn fresh_creation_sets_schema_identity() {
     let account_db = paths.account(key).database();
     assert!(account_db.exists());
     assert_eq!(application_id(&account_db), ACCOUNT_APPLICATION_ID);
-    assert_eq!(user_version(&account_db), 6);
+    assert_eq!(user_version(&account_db), 7);
     store.close().await.unwrap();
 }
 
@@ -54,12 +56,19 @@ async fn unknown_preexisting_file_is_refused_and_preserved() {
     let garbage = b"this is not a sqlite database file at all........";
     std::fs::write(&control, garbage).unwrap();
 
-    let error = StateStore::open(paths).await.err().expect("corrupt state must be refused");
+    let error = StateStore::open(paths)
+        .await
+        .err()
+        .expect("corrupt state must be refused");
     assert!(
         matches!(error, StateError::Corrupt { .. }),
         "garbage file must be reported as corrupt, found {error:?}"
     );
-    assert_eq!(std::fs::read(&control).unwrap(), garbage, "the refused file must be preserved byte-for-byte");
+    assert_eq!(
+        std::fs::read(&control).unwrap(),
+        garbage,
+        "the refused file must be preserved byte-for-byte"
+    );
 }
 
 #[tokio::test]
@@ -70,17 +79,26 @@ async fn foreign_sqlite_database_is_refused_and_preserved() {
     std::fs::create_dir_all(control.parent().unwrap()).unwrap();
     {
         let conn = Connection::open(&control).unwrap();
-        conn.execute_batch("CREATE TABLE foreign_data (x TEXT); INSERT INTO foreign_data VALUES ('keep-me');")
-            .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE foreign_data (x TEXT); INSERT INTO foreign_data VALUES ('keep-me');",
+        )
+        .unwrap();
     }
     let before = std::fs::read(&control).unwrap();
 
-    let error = StateStore::open(paths).await.err().expect("foreign state must be refused");
+    let error = StateStore::open(paths)
+        .await
+        .err()
+        .expect("foreign state must be refused");
     assert!(
         matches!(error, StateError::NotAnHfDriveDatabase { .. }),
         "a foreign SQLite database must be refused, found {error:?}"
     );
-    assert_eq!(std::fs::read(&control).unwrap(), before, "the foreign file must be preserved");
+    assert_eq!(
+        std::fs::read(&control).unwrap(),
+        before,
+        "the foreign file must be preserved"
+    );
     // And the foreign data is still readable.
     let conn = Connection::open(&control).unwrap();
     let value: String = conn
@@ -105,12 +123,25 @@ async fn newer_schema_is_refused_and_preserved() {
         conn.pragma_update(None, "user_version", 3).unwrap();
     }
 
-    let error = StateStore::open(paths).await.err().expect("newer state must be refused");
+    let error = StateStore::open(paths)
+        .await
+        .err()
+        .expect("newer state must be refused");
     assert!(
-        matches!(error, StateError::SchemaTooNew { found: 3, supported: 2 }),
+        matches!(
+            error,
+            StateError::SchemaTooNew {
+                found: 3,
+                supported: 2
+            }
+        ),
         "newer schema must be refused, found {error:?}"
     );
-    assert_eq!(user_version(&control), 3, "the newer database must be left untouched");
+    assert_eq!(
+        user_version(&control),
+        3,
+        "the newer database must be left untouched"
+    );
 }
 
 #[tokio::test]
@@ -122,14 +153,21 @@ async fn forward_migration_backs_up_before_upgrading() {
     {
         // A legacy v0 HF Drive control database: correct identity, old schema.
         let conn = Connection::open(&control).unwrap();
-        conn.pragma_update(None, "application_id", CONTROL_APPLICATION_ID).unwrap();
-        conn.pragma_update(None, "user_version", 0).unwrap();
-        conn.execute_batch("CREATE TABLE legacy_rows (x TEXT); INSERT INTO legacy_rows VALUES ('still-here');")
+        conn.pragma_update(None, "application_id", CONTROL_APPLICATION_ID)
             .unwrap();
+        conn.pragma_update(None, "user_version", 0).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE legacy_rows (x TEXT); INSERT INTO legacy_rows VALUES ('still-here');",
+        )
+        .unwrap();
     }
 
     let store = StateStore::open(paths.clone()).await.unwrap();
-    assert_eq!(user_version(&control), 2, "migration must land on the supported version");
+    assert_eq!(
+        user_version(&control),
+        2,
+        "migration must land on the supported version"
+    );
 
     // The online backup created before the forward migration exists and holds
     // the pre-migration contents.
@@ -181,12 +219,18 @@ async fn corrupt_database_is_refused_and_preserved() {
     let control = paths.control_database();
     // Truncate the file below the schema pages: the header reads but the
     // database is damaged.
-    let file = std::fs::OpenOptions::new().write(true).open(&control).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&control)
+        .unwrap();
     file.set_len(256).unwrap();
     drop(file);
     let damaged = std::fs::read(&control).unwrap();
 
-    let error = StateStore::open(paths).await.err().expect("damaged state must be refused");
+    let error = StateStore::open(paths)
+        .await
+        .err()
+        .expect("damaged state must be refused");
     assert!(
         matches!(error, StateError::Corrupt { .. } | StateError::Database(_)),
         "a damaged database must be refused, found {error:?}"
@@ -219,9 +263,12 @@ async fn v2_account_database_migrates_to_current_with_backup() {
     let snapshot_id = SnapshotId::new();
     {
         let conn = Connection::open(&account_db).unwrap();
-        conn.pragma_update(None, "application_id", ACCOUNT_APPLICATION_ID).unwrap();
-        conn.execute_batch(include_str!("../migrations/0001.sql")).unwrap();
-        conn.execute_batch(include_str!("../migrations/0002.sql")).unwrap();
+        conn.pragma_update(None, "application_id", ACCOUNT_APPLICATION_ID)
+            .unwrap();
+        conn.execute_batch(include_str!("../migrations/0001.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../migrations/0002.sql"))
+            .unwrap();
         conn.pragma_update(None, "user_version", 2).unwrap();
         conn.execute(
             "INSERT INTO connections
@@ -229,7 +276,7 @@ async fn v2_account_database_migrates_to_current_with_backup() {
                 bucket_id, bucket_name, prefix, root_path, schema_version, mode, config_json,
                 created_at_ms, updated_at_ms)
              VALUES (?1, ?2, ?3, 'personal', 'owner-1', 'test-user', 'bucket-1', 'bucket-test-1',
-                     'hfdrive/ws', 'C:\\root', 1, 'writable', '{}', 1000, 1000)",
+                     '.hfdrive', 'C:\\root', 1, 'writable', '{}', 1000, 1000)",
             rusqlite::params![
                 connection_id.as_bytes().as_slice(),
                 key.as_bytes().as_slice(),
@@ -254,9 +301,13 @@ async fn v2_account_database_migrates_to_current_with_backup() {
     let snapshots = account.list_snapshots(connection_id).await.unwrap();
     store.close().await.unwrap();
 
-    assert_eq!(user_version(&account_db), 6, "the account database must land on the current schema");
+    assert_eq!(
+        user_version(&account_db),
+        7,
+        "the account database must land on the current schema"
+    );
     let conn = Connection::open(&account_db).unwrap();
-    for table in ["work_errors"] {
+    for table in ["work_errors", "path_agreements"] {
         let found: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -272,6 +323,7 @@ async fn v2_account_database_migrates_to_current_with_backup() {
         "local_actions_work_page",
         "transfers_work_page",
         "outbox_active_by_creation",
+        "path_agreements_pending",
     ] {
         let found: i64 = conn
             .query_row(

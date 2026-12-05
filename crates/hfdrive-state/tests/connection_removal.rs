@@ -19,7 +19,7 @@ use hfdrive_state::{
     SetupStatus, StateError, StatePaths, StateStore, TransferDirection, TransferRecord,
     TransferState,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 
 /// Reserves, previews and finalizes one writable connection.
 async fn connected(store: &StateStore, key: AccountKey) -> ConnectionId {
@@ -39,7 +39,11 @@ async fn connected(store: &StateStore, key: AccountKey) -> ConnectionId {
         )
         .await
         .unwrap();
-    store.finalize_setup(reservation.setup_id).await.unwrap().connection_id
+    store
+        .finalize_setup(reservation.setup_id)
+        .await
+        .unwrap()
+        .connection_id
 }
 
 /// One row per connection-scoped work table, so the cascade can be asserted
@@ -69,7 +73,10 @@ async fn seed_work(
         })
         .await
         .unwrap();
-    account.bump_observation(connection_id, item_id, Some(7)).await.unwrap();
+    account
+        .bump_observation(connection_id, item_id, Some(7))
+        .await
+        .unwrap();
     account
         .record_outbox(OutboxEntry::observed(
             connection_id,
@@ -83,10 +90,17 @@ async fn seed_work(
 
     let snapshot_id = SnapshotId::new();
     account
-        .begin_snapshot(connection_id, snapshot_id, std::path::PathBuf::from("C:\\staging\\s.bin"))
+        .begin_snapshot(
+            connection_id,
+            snapshot_id,
+            std::path::PathBuf::from("C:\\staging\\s.bin"),
+        )
         .await
         .unwrap();
-    account.complete_snapshot(connection_id, snapshot_id, 4, digest(b"data")).await.unwrap();
+    account
+        .complete_snapshot(connection_id, snapshot_id, 4, digest(b"data"))
+        .await
+        .unwrap();
 
     let transfer_id = TransferId::new();
     account
@@ -169,7 +183,7 @@ async fn seed_work(
             run_id,
             connection_id,
             setup_id: None,
-            key: format!("hfdrive-probe/{run_id}/a.bin"),
+            key: format!(".hfdrive/probes/{run_id}/a.bin"),
             state: ProbeKeyState::Reserved,
         })
         .await
@@ -213,43 +227,187 @@ async fn removal_deletes_the_row_and_cascades_work_metadata() {
         seed_work(&account, connection_id, item_id, "hello.txt").await;
 
     // Every connection-scoped table holds its row before the removal.
-    assert_eq!(account.list_outbox(connection_id, None, 10).await.unwrap().len(), 1);
-    assert_eq!(account.list_snapshots(connection_id).await.unwrap().len(), 1);
-    assert!(account.transfer(connection_id, transfer_id).await.unwrap().is_some());
-    assert!(account.commit(connection_id, commit_id).await.unwrap().is_some());
-    assert!(account.item(connection_id, item_id).await.unwrap().is_some());
-    assert!(account.observation(connection_id, item_id).await.unwrap().is_some());
-    assert!(account.get_common_base(connection_id, item_id, commit_id).await.unwrap().is_some());
-    assert_eq!(account.list_conflicts(connection_id).await.unwrap().len(), 1);
-    assert_eq!(account.list_local_actions(connection_id, None).await.unwrap().len(), 1);
+    assert_eq!(
+        account
+            .list_outbox(connection_id, None, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        account.list_snapshots(connection_id).await.unwrap().len(),
+        1
+    );
+    assert!(
+        account
+            .transfer(connection_id, transfer_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        account
+            .commit(connection_id, commit_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        account
+            .item(connection_id, item_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        account
+            .observation(connection_id, item_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        account
+            .get_common_base(connection_id, item_id, commit_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        account.list_conflicts(connection_id).await.unwrap().len(),
+        1
+    );
+    assert_eq!(
+        account
+            .list_local_actions(connection_id, None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(account.scan_state(connection_id).await.unwrap().is_some());
 
     account.remove_connection(connection_id).await.unwrap();
 
-    assert!(account.get_connection(connection_id).await.unwrap().is_none());
+    assert!(
+        account
+            .get_connection(connection_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(account.list_connections().await.unwrap().is_empty());
-    assert!(account.list_outbox(connection_id, None, 10).await.unwrap().is_empty());
-    assert!(account.outbox_entry(connection_id, operation_id).await.unwrap().is_none());
-    assert!(account.list_snapshots(connection_id).await.unwrap().is_empty());
-    assert!(account.snapshot(connection_id, snapshot_id).await.unwrap().is_none());
-    assert!(account.transfer(connection_id, transfer_id).await.unwrap().is_none());
-    assert!(account.commit(connection_id, commit_id).await.unwrap().is_none());
-    assert!(account.list_ancestry(connection_id, None, None, 10).await.unwrap().is_empty());
-    assert!(account.item(connection_id, item_id).await.unwrap().is_none());
-    assert!(account.list_all_items(connection_id, true).await.unwrap().is_empty());
-    assert!(account.observation(connection_id, item_id).await.unwrap().is_none());
-    assert!(account.get_common_base(connection_id, item_id, commit_id).await.unwrap().is_none());
-    assert!(account.list_conflicts(connection_id).await.unwrap().is_empty());
-    assert!(account.list_local_actions(connection_id, None).await.unwrap().is_empty());
+    assert!(
+        account
+            .list_outbox(connection_id, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        account
+            .outbox_entry(connection_id, operation_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        account
+            .list_snapshots(connection_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        account
+            .snapshot(connection_id, snapshot_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        account
+            .transfer(connection_id, transfer_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        account
+            .commit(connection_id, commit_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        account
+            .list_ancestry(connection_id, None, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        account
+            .item(connection_id, item_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        account
+            .list_all_items(connection_id, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        account
+            .observation(connection_id, item_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        account
+            .get_common_base(connection_id, item_id, commit_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        account
+            .list_conflicts(connection_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        account
+            .list_local_actions(connection_id, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(account.scan_state(connection_id).await.unwrap().is_none());
     assert!(
-        matches!(account.baseline(connection_id).await.unwrap_err(), StateError::UnknownConnection(_)),
+        matches!(
+            account.baseline(connection_id).await.unwrap_err(),
+            StateError::UnknownConnection(_)
+        ),
         "the removed connection is gone, not merely deregistered"
     );
 
     // The probe created-key journal survives: it is the only cleanup evidence
     // for keys that may already exist in remote storage.
-    assert_eq!(account.probe_keys(connection_id, run_id).await.unwrap().len(), 1);
+    assert_eq!(
+        account
+            .probe_keys(connection_id, run_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 
     // A second connection of the same account is untouched by the cascade.
     let survivor = connected(&store, key).await;
@@ -257,7 +415,13 @@ async fn removal_deletes_the_row_and_cascades_work_metadata() {
     let survivor_item = ItemId::new();
     seed_work(&account, survivor, survivor_item, "kept.txt").await;
     account.remove_connection(connection_id).await.unwrap_err(); // already gone
-    assert!(account.item(survivor, survivor_item).await.unwrap().is_some());
+    assert!(
+        account
+            .item(survivor, survivor_item)
+            .await
+            .unwrap()
+            .is_some()
+    );
     store.close().await.unwrap();
 }
 
@@ -275,7 +439,11 @@ async fn removal_abandons_the_setup_intent_and_control_registry() {
 
     // The setup intent is abandoned in the same account transaction that
     // removed the connection row; the row itself is kept as journal history.
-    let setup = store.get_setup_by_connection(connection_id).await.unwrap().expect("setup journal row");
+    let setup = store
+        .get_setup_by_connection(connection_id)
+        .await
+        .unwrap()
+        .expect("setup journal row");
     assert_eq!(setup.status, SetupStatus::Abandoned);
     assert_eq!(setup.failure_reason.as_deref(), Some("connection unlinked"));
     assert!(setup.control_committed, "the control mirror is caught up");
@@ -285,13 +453,19 @@ async fn removal_abandons_the_setup_intent_and_control_registry() {
     // abandoned rather than deleted.
     let (mirror, registry_status) = control_rows(&paths, connection_id);
     assert!(!mirror, "the control connection mirror must be deleted");
-    assert_eq!(registry_status.as_deref(), Some("abandoned"), "the registry row stays as history");
+    assert_eq!(
+        registry_status.as_deref(),
+        Some("abandoned"),
+        "the registry row stays as history"
+    );
 }
 
 #[tokio::test]
 async fn removal_requires_a_known_connection() {
     let tmp = tempfile::tempdir().unwrap();
-    let store = StateStore::open(StatePaths::new(tmp.path().to_path_buf())).await.unwrap();
+    let store = StateStore::open(StatePaths::new(tmp.path().to_path_buf()))
+        .await
+        .unwrap();
     let key = account_key();
     store.record_account(account_record(key)).await.unwrap();
 
@@ -299,7 +473,10 @@ async fn removal_requires_a_known_connection() {
     let account = store.open_account(key).await.unwrap();
     let unknown = ConnectionId::new();
     let error = account.remove_connection(unknown).await.unwrap_err();
-    assert!(matches!(error, StateError::UnknownConnection(id) if id == unknown), "found {error:?}");
+    assert!(
+        matches!(error, StateError::UnknownConnection(id) if id == unknown),
+        "found {error:?}"
+    );
 
     // A connection belonging to another account is unknown to this account.
     let other_key = AccountKey::from_subject(ISSUER, "test-subject-2");
@@ -318,8 +495,18 @@ async fn removal_requires_a_known_connection() {
     let connection_id = connected(&store, key).await;
     let other = store.open_account(other_key).await.unwrap();
     let error = other.remove_connection(connection_id).await.unwrap_err();
-    assert!(matches!(error, StateError::UnknownConnection(id) if id == connection_id), "found {error:?}");
-    assert!(account.get_connection(connection_id).await.unwrap().is_some(), "a foreign removal must not mutate");
+    assert!(
+        matches!(error, StateError::UnknownConnection(id) if id == connection_id),
+        "found {error:?}"
+    );
+    assert!(
+        account
+            .get_connection(connection_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "a foreign removal must not mutate"
+    );
 
     // Unknown removals leave the registry untouched.
     assert_eq!(account.list_connections().await.unwrap().len(), 1);
@@ -361,8 +548,15 @@ async fn reconcile_repairs_control_residue_of_an_interrupted_removal() {
         tx.commit().unwrap();
     }
     let (mirror, registry_status) = control_rows(&paths, connection_id);
-    assert!(mirror, "the interrupted removal left a stale control mirror");
-    assert_eq!(registry_status.as_deref(), Some("connected"), "the registry row is stale too");
+    assert!(
+        mirror,
+        "the interrupted removal left a stale control mirror"
+    );
+    assert_eq!(
+        registry_status.as_deref(),
+        Some("connected"),
+        "the registry row is stale too"
+    );
 
     // Reconciliation repairs the residue from the account-side journals: the
     // stale mirror is deleted and the registry row becomes abandoned. The
@@ -370,12 +564,24 @@ async fn reconcile_repairs_control_residue_of_an_interrupted_removal() {
     let store = StateStore::open(paths.clone()).await.unwrap();
     let reconciled = store.reconcile_connections().await.unwrap();
     assert!(
-        reconciled.iter().all(|record| record.connection_id != connection_id),
+        reconciled
+            .iter()
+            .all(|record| record.connection_id != connection_id),
         "the removed connection must not be re-registered"
     );
     let account = store.open_account(key).await.unwrap();
-    assert!(account.get_connection(connection_id).await.unwrap().is_none());
-    let setup = store.get_setup_by_connection(connection_id).await.unwrap().expect("setup journal row");
+    assert!(
+        account
+            .get_connection(connection_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let setup = store
+        .get_setup_by_connection(connection_id)
+        .await
+        .unwrap()
+        .expect("setup journal row");
     assert_eq!(setup.status, SetupStatus::Abandoned);
     assert!(setup.control_committed);
 
@@ -413,7 +619,11 @@ async fn removal_never_touches_physical_snapshot_and_recovery_files() {
         )
         .await
         .unwrap();
-    let connection_id = store.finalize_setup(reservation.setup_id).await.unwrap().connection_id;
+    let connection_id = store
+        .finalize_setup(reservation.setup_id)
+        .await
+        .unwrap()
+        .connection_id;
 
     // Physical artifacts outside the databases: staged snapshots and recovered
     // dirty bytes. Removal deletes state rows only.
@@ -427,7 +637,13 @@ async fn removal_never_touches_physical_snapshot_and_recovery_files() {
     let account = store.open_account(key).await.unwrap();
     account.remove_connection(connection_id).await.unwrap();
 
-    assert_eq!(std::fs::read(snapshots.join("s.bin")).unwrap(), b"snapshot-bytes");
-    assert_eq!(std::fs::read(recovery.join("r.bin")).unwrap(), b"recovered-bytes");
+    assert_eq!(
+        std::fs::read(snapshots.join("s.bin")).unwrap(),
+        b"snapshot-bytes"
+    );
+    assert_eq!(
+        std::fs::read(recovery.join("r.bin")).unwrap(),
+        b"recovered-bytes"
+    );
     store.close().await.unwrap();
 }

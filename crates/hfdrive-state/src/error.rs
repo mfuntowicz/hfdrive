@@ -21,7 +21,9 @@ pub enum StateError {
     #[error("{path} exists but is not an HF Drive state database")]
     NotAnHfDriveDatabase { path: PathBuf },
 
-    #[error("state database schema {found} is newer than the supported schema {supported}; refusing to open")]
+    #[error(
+        "state database schema {found} is newer than the supported schema {supported}; refusing to open"
+    )]
     SchemaTooNew { found: u32, supported: u32 },
 
     #[error("state database schema {found} cannot reach the supported schema {supported}")]
@@ -33,7 +35,9 @@ pub enum StateError {
     #[error("operation {operation_id} was already recorded with a different request")]
     OperationConflict { operation_id: OperationId },
 
-    #[error("operation {operation_id} is {state:?}; its uncertain external effect must be reconciled, not replayed")]
+    #[error(
+        "operation {operation_id} is {state:?}; its uncertain external effect must be reconciled, not replayed"
+    )]
     OperationNotReplayable {
         operation_id: OperationId,
         state: OperationState,
@@ -46,10 +50,7 @@ pub enum StateError {
     },
 
     #[error("no {entity} record for {id}")]
-    NotFound {
-        entity: &'static str,
-        id: String,
-    },
+    NotFound { entity: &'static str, id: String },
 
     #[error("illegal outbox transition {from:?} -> {to:?}")]
     IllegalOutboxTransition { from: OutboxState, to: OutboxState },
@@ -67,7 +68,9 @@ pub enum StateError {
     #[error("settings revision mismatch: expected {expected}, found {actual}")]
     RevisionMismatch { expected: u64, actual: u64 },
 
-    #[error("evidence is stale: recorded under generation {found}, current generation is {expected}")]
+    #[error(
+        "evidence is stale: recorded under generation {found}, current generation is {expected}"
+    )]
     StaleEvidence { expected: u64, found: u64 },
 
     #[error("value {value} does not fit the signed 64-bit SQLite column")]
@@ -98,7 +101,10 @@ pub enum StateError {
 
 impl StateError {
     pub(crate) fn not_found(entity: &'static str, id: impl std::fmt::Display) -> Self {
-        Self::NotFound { entity, id: id.to_string() }
+        Self::NotFound {
+            entity,
+            id: id.to_string(),
+        }
     }
 
     pub(crate) fn invalid_state(

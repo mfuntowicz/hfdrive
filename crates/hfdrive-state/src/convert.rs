@@ -26,7 +26,11 @@ pub(crate) fn blob_opt(
     match value {
         ValueRef::Null => Ok(None),
         ValueRef::Blob(bytes) if bytes.len() == expected => Ok(Some(bytes.to_vec())),
-        ValueRef::Blob(bytes) => Err(StateError::InvalidBlob { entity, expected, found: bytes.len() }),
+        ValueRef::Blob(bytes) => Err(StateError::InvalidBlob {
+            entity,
+            expected,
+            found: bytes.len(),
+        }),
         other => Err(StateError::InvalidBlob {
             entity,
             expected,
@@ -40,13 +44,23 @@ pub(crate) fn blob(
     entity: &'static str,
     expected: usize,
 ) -> Result<Vec<u8>, StateError> {
-    blob_opt(value, entity, expected)?
-        .ok_or(StateError::InvalidBlob { entity, expected, found: 0 })
+    blob_opt(value, entity, expected)?.ok_or(StateError::InvalidBlob {
+        entity,
+        expected,
+        found: 0,
+    })
 }
 
-pub(crate) fn uuid_from(value: ValueRef<'_>, entity: &'static str) -> Result<uuid::Uuid, StateError> {
+pub(crate) fn uuid_from(
+    value: ValueRef<'_>,
+    entity: &'static str,
+) -> Result<uuid::Uuid, StateError> {
     let bytes = blob(value, entity, UUID_BYTES)?;
-    uuid::Uuid::from_slice(&bytes).map_err(|_| StateError::InvalidBlob { entity, expected: UUID_BYTES, found: bytes.len() })
+    uuid::Uuid::from_slice(&bytes).map_err(|_| StateError::InvalidBlob {
+        entity,
+        expected: UUID_BYTES,
+        found: bytes.len(),
+    })
 }
 
 macro_rules! id_readers {
@@ -81,7 +95,10 @@ id_readers!(
     conflict_id => ConflictId,
 );
 
-pub(crate) fn digest_from(value: ValueRef<'_>, entity: &'static str) -> Result<Sha256Digest, StateError> {
+pub(crate) fn digest_from(
+    value: ValueRef<'_>,
+    entity: &'static str,
+) -> Result<Sha256Digest, StateError> {
     let bytes = blob(value, entity, DIGEST_BYTES)?;
     let mut array = [0u8; DIGEST_BYTES];
     array.copy_from_slice(&bytes);
@@ -119,7 +136,8 @@ fn account_key_from_bytes(bytes: &[u8]) -> AccountKey {
     for byte in bytes {
         write!(&mut hex, "{byte:02x}").expect("writing into a String cannot fail");
     }
-    hex.parse().expect("32 bytes always form a valid AccountKey")
+    hex.parse()
+        .expect("32 bytes always form a valid AccountKey")
 }
 
 pub(crate) fn text(value: ValueRef<'_>, entity: &'static str) -> Result<String, StateError> {
@@ -127,12 +145,23 @@ pub(crate) fn text(value: ValueRef<'_>, entity: &'static str) -> Result<String, 
         ValueRef::Text(bytes) => std::str::from_utf8(bytes)
             .map(str::to_owned)
             .map_err(|_| StateError::invalid_state(entity, "?", "column is not valid UTF-8")),
-        ValueRef::Null => Err(StateError::invalid_state(entity, "?", "expected text, found NULL")),
-        _ => Err(StateError::invalid_state(entity, "?", "expected text column")),
+        ValueRef::Null => Err(StateError::invalid_state(
+            entity,
+            "?",
+            "expected text, found NULL",
+        )),
+        _ => Err(StateError::invalid_state(
+            entity,
+            "?",
+            "expected text column",
+        )),
     }
 }
 
-pub(crate) fn text_opt(value: ValueRef<'_>, entity: &'static str) -> Result<Option<String>, StateError> {
+pub(crate) fn text_opt(
+    value: ValueRef<'_>,
+    entity: &'static str,
+) -> Result<Option<String>, StateError> {
     match value {
         ValueRef::Null => Ok(None),
         _ => Ok(Some(text(value, entity)?)),
@@ -143,7 +172,10 @@ pub(crate) fn path(value: ValueRef<'_>, entity: &'static str) -> Result<PathBuf,
     text(value, entity).map(PathBuf::from)
 }
 
-pub(crate) fn path_opt(value: ValueRef<'_>, entity: &'static str) -> Result<Option<PathBuf>, StateError> {
+pub(crate) fn path_opt(
+    value: ValueRef<'_>,
+    entity: &'static str,
+) -> Result<Option<PathBuf>, StateError> {
     text_opt(value, entity).map(|text| text.map(PathBuf::from))
 }
 
@@ -156,11 +188,18 @@ pub(crate) fn path_text(value: &PathBuf) -> Result<&str, StateError> {
 pub(crate) fn integer(value: ValueRef<'_>, entity: &'static str) -> Result<i64, StateError> {
     match value {
         ValueRef::Integer(n) => Ok(n),
-        _ => Err(StateError::invalid_state(entity, "?", "expected integer column")),
+        _ => Err(StateError::invalid_state(
+            entity,
+            "?",
+            "expected integer column",
+        )),
     }
 }
 
-pub(crate) fn integer_opt(value: ValueRef<'_>, entity: &'static str) -> Result<Option<i64>, StateError> {
+pub(crate) fn integer_opt(
+    value: ValueRef<'_>,
+    entity: &'static str,
+) -> Result<Option<i64>, StateError> {
     match value {
         ValueRef::Null => Ok(None),
         _ => Ok(Some(integer(value, entity)?)),
@@ -169,10 +208,14 @@ pub(crate) fn integer_opt(value: ValueRef<'_>, entity: &'static str) -> Result<O
 
 pub(crate) fn unsigned(value: ValueRef<'_>, entity: &'static str) -> Result<u64, StateError> {
     let n = integer(value, entity)?;
-    u64::try_from(n).map_err(|_| StateError::invalid_state(entity, "?", format!("negative integer {n}")))
+    u64::try_from(n)
+        .map_err(|_| StateError::invalid_state(entity, "?", format!("negative integer {n}")))
 }
 
-pub(crate) fn unsigned_opt(value: ValueRef<'_>, entity: &'static str) -> Result<Option<u64>, StateError> {
+pub(crate) fn unsigned_opt(
+    value: ValueRef<'_>,
+    entity: &'static str,
+) -> Result<Option<u64>, StateError> {
     match integer_opt(value, entity)? {
         None => Ok(None),
         Some(n) => Ok(Some(u64::try_from(n).map_err(|_| {
@@ -185,17 +228,28 @@ pub(crate) fn boolean(value: ValueRef<'_>, entity: &'static str) -> Result<bool,
     match integer(value, entity)? {
         0 => Ok(false),
         1 => Ok(true),
-        other => Err(StateError::invalid_state(entity, "?", format!("integer {other} is not 0 or 1"))),
+        other => Err(StateError::invalid_state(
+            entity,
+            "?",
+            format!("integer {other} is not 0 or 1"),
+        )),
     }
 }
 
-pub(crate) fn json(value: ValueRef<'_>, entity: &'static str) -> Result<serde_json::Value, StateError> {
+pub(crate) fn json(
+    value: ValueRef<'_>,
+    entity: &'static str,
+) -> Result<serde_json::Value, StateError> {
     let raw = text(value, entity)?;
-    serde_json::from_str(&raw)
-        .map_err(|error| StateError::invalid_state(entity, "?", format!("invalid JSON column: {error}")))
+    serde_json::from_str(&raw).map_err(|error| {
+        StateError::invalid_state(entity, "?", format!("invalid JSON column: {error}"))
+    })
 }
 
-pub(crate) fn json_opt(value: ValueRef<'_>, entity: &'static str) -> Result<Option<serde_json::Value>, StateError> {
+pub(crate) fn json_opt(
+    value: ValueRef<'_>,
+    entity: &'static str,
+) -> Result<Option<serde_json::Value>, StateError> {
     match value {
         ValueRef::Null => Ok(None),
         _ => Ok(Some(json(value, entity)?)),
@@ -203,12 +257,20 @@ pub(crate) fn json_opt(value: ValueRef<'_>, entity: &'static str) -> Result<Opti
 }
 
 /// Serializes a typed record for a JSON column.
-pub(crate) fn to_json<T: serde::Serialize>(entity: &'static str, value: &T) -> Result<String, StateError> {
-    serde_json::to_string(value)
-        .map_err(|error| StateError::invalid_state(entity, "?", format!("cannot serialize record: {error}")))
+pub(crate) fn to_json<T: serde::Serialize>(
+    entity: &'static str,
+    value: &T,
+) -> Result<String, StateError> {
+    serde_json::to_string(value).map_err(|error| {
+        StateError::invalid_state(entity, "?", format!("cannot serialize record: {error}"))
+    })
 }
 
-pub(crate) fn from_json<T: serde::de::DeserializeOwned>(entity: &'static str, raw: &str) -> Result<T, StateError> {
-    serde_json::from_str(raw)
-        .map_err(|error| StateError::invalid_state(entity, "?", format!("cannot deserialize record: {error}")))
+pub(crate) fn from_json<T: serde::de::DeserializeOwned>(
+    entity: &'static str,
+    raw: &str,
+) -> Result<T, StateError> {
+    serde_json::from_str(raw).map_err(|error| {
+        StateError::invalid_state(entity, "?", format!("cannot deserialize record: {error}"))
+    })
 }

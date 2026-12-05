@@ -50,6 +50,7 @@ const ITEM_COLUMNS: &str = "connection_id, item_id, parent_id, name, name_key, k
 
 const PATH_AGREEMENT_COLUMNS: &str =
     "connection_id, path_hash, path, record_json, revision, remote_etag, staging_json";
+
 /// Volume/journal identity recorded before anything has been observed for a
 /// connection. It is bookkeeping, not evidence: `begin_scan` replaces it with
 /// the observed pair when a scan actually starts, and until then the

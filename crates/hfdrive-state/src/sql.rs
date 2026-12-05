@@ -4,7 +4,7 @@
 use crate::convert as c;
 use crate::error::StateError;
 use crate::model::*;
-use hfdrive_core::storage::{BucketBinding, DriveBinding, RemotePrefix};
+use hfdrive_core::storage::{BucketBinding, DriveBinding, OrdinaryPath, RemotePrefix};
 use rusqlite::Row;
 
 type SResult<T> = Result<T, StateError>;
@@ -30,15 +30,30 @@ pub(crate) fn read_binding(row: &Row<'_>, offset: usize) -> SResult<DriveBinding
         workspace_id: c::workspace_id(row.get_ref(offset + 1)?)?,
         bucket: BucketBinding {
             owner_kind: parse_owner_kind(&c::text(row.get_ref(offset + 2)?, "owner_kind")?)?,
-            owner_id: c::text(row.get_ref(offset + 3)?, "owner_id")?.parse().map_err(|_| StateError::InvalidId { entity: "OwnerId" })?,
-            owner_namespace: c::text(row.get_ref(offset + 4)?, "owner_namespace")?.parse().map_err(|_| StateError::InvalidId { entity: "Namespace" })?,
-            bucket_id: c::text(row.get_ref(offset + 5)?, "bucket_id")?.parse().map_err(|_| StateError::InvalidId { entity: "BucketId" })?,
-            bucket_name: c::text(row.get_ref(offset + 6)?, "bucket_name")?.parse().map_err(|_| StateError::InvalidId { entity: "BucketName" })?,
+            owner_id: c::text(row.get_ref(offset + 3)?, "owner_id")?
+                .parse()
+                .map_err(|_| StateError::InvalidId { entity: "OwnerId" })?,
+            owner_namespace: c::text(row.get_ref(offset + 4)?, "owner_namespace")?
+                .parse()
+                .map_err(|_| StateError::InvalidId {
+                    entity: "Namespace",
+                })?,
+            bucket_id: c::text(row.get_ref(offset + 5)?, "bucket_id")?
+                .parse()
+                .map_err(|_| StateError::InvalidId { entity: "BucketId" })?,
+            bucket_name: c::text(row.get_ref(offset + 6)?, "bucket_name")?
+                .parse()
+                .map_err(|_| StateError::InvalidId {
+                    entity: "BucketName",
+                })?,
         },
-        prefix: c::text(row.get_ref(offset + 7)?, "prefix")?.parse::<RemotePrefix>().map_err(|_| StateError::InvalidId { entity: "RemotePrefix" })?,
+        prefix: c::text(row.get_ref(offset + 7)?, "prefix")?
+            .parse::<RemotePrefix>()
+            .map_err(|_| StateError::InvalidId {
+                entity: "RemotePrefix",
+            })?,
     })
 }
-
 
 /// Account-local connection row. Columns: connection_id, the eight binding
 /// columns, root_path, volume_guid, volume_serial, sync_root_id, oauth_ref,
@@ -71,9 +86,11 @@ pub(crate) fn read_baseline(row: &Row<'_>) -> SResult<PublicationBaseline> {
 
 /// Setup journal row (identical column order in both databases).
 pub(crate) fn read_setup(row: &Row<'_>) -> SResult<SetupRecord> {
-    let binding: DriveBinding = c::from_json("binding_json", &c::text(row.get_ref(4)?, "binding_json")?)?;
+    let binding: DriveBinding =
+        c::from_json("binding_json", &c::text(row.get_ref(4)?, "binding_json")?)?;
     let created_resources_raw = c::text(row.get_ref(10)?, "created_resources_json")?;
-    let created_resources: Vec<CreatedResource> = c::from_json("created_resources_json", &created_resources_raw)?;
+    let created_resources: Vec<CreatedResource> =
+        c::from_json("created_resources_json", &created_resources_raw)?;
     Ok(SetupRecord {
         setup_id: c::setup_id(row.get_ref(0)?)?,
         connection_id: c::connection_id(row.get_ref(1)?)?,
@@ -247,17 +264,34 @@ pub(crate) fn read_observation(row: &Row<'_>) -> SResult<LocalObservation> {
 }
 
 pub(crate) fn read_scan(row: &Row<'_>) -> SResult<ScanState> {
+    read_scan_at(row, 0)
+}
+
+fn read_scan_at(row: &Row<'_>, offset: usize) -> SResult<ScanState> {
     Ok(ScanState {
-        connection_id: c::connection_id(row.get_ref(0)?)?,
-        cursor: c::text_opt(row.get_ref(1)?, "cursor")?,
-        pending_head_refresh: c::boolean(row.get_ref(2)?, "pending_head_refresh")?,
-        volume_id: c::text(row.get_ref(3)?, "volume_id")?,
-        journal_id: c::text(row.get_ref(4)?, "journal_id")?,
-        usn_cursor: c::unsigned_opt(row.get_ref(5)?, "usn_cursor")?,
-        scan_epoch: c::unsigned(row.get_ref(6)?, "scan_epoch")?,
-        scan_complete: c::boolean(row.get_ref(7)?, "scan_complete")?,
-        scan_invalidated: c::boolean(row.get_ref(8)?, "scan_invalidated")?,
-        head_refresh_generation: c::unsigned(row.get_ref(9)?, "head_refresh_generation")?,
+        connection_id: c::connection_id(row.get_ref(offset)?)?,
+        cursor: c::text_opt(row.get_ref(offset + 1)?, "cursor")?,
+        pending_head_refresh: c::boolean(row.get_ref(offset + 2)?, "pending_head_refresh")?,
+        volume_id: c::text(row.get_ref(offset + 3)?, "volume_id")?,
+        journal_id: c::text(row.get_ref(offset + 4)?, "journal_id")?,
+        usn_cursor: c::unsigned_opt(row.get_ref(offset + 5)?, "usn_cursor")?,
+        scan_epoch: c::unsigned(row.get_ref(offset + 6)?, "scan_epoch")?,
+        scan_complete: c::boolean(row.get_ref(offset + 7)?, "scan_complete")?,
+        scan_invalidated: c::boolean(row.get_ref(offset + 8)?, "scan_invalidated")?,
+        head_refresh_generation: c::unsigned(row.get_ref(offset + 9)?, "head_refresh_generation")?,
+    })
+}
+
+pub(crate) fn read_status_evidence(row: &Row<'_>) -> SResult<ConnectionStatusEvidence> {
+    let baseline = read_baseline(row)?;
+    let scan = match row.get_ref(3)? {
+        rusqlite::types::ValueRef::Null => None,
+        _ => Some(read_scan_at(row, 3)?),
+    };
+    Ok(ConnectionStatusEvidence {
+        baseline,
+        scan,
+        observation_revision: 0,
     })
 }
 
@@ -294,6 +328,29 @@ pub(crate) fn read_item(row: &Row<'_>) -> SResult<ItemRecord> {
     })
 }
 
+/// One local path-agreement mirror row. Columns: connection_id, path_hash,
+/// path, record_json, revision, remote_etag, staging_json (the durable
+/// timestamps are appended by the caller).
+pub(crate) fn read_path_agreement(row: &Row<'_>) -> SResult<PathAgreementRow> {
+    let path_text = c::text(row.get_ref(2)?, "path")?;
+    let path = OrdinaryPath::new(path_text.clone()).map_err(|_| {
+        StateError::invalid_state(
+            "path agreement",
+            path_text,
+            "stored path is not a valid ordinary path",
+        )
+    })?;
+    Ok(PathAgreementRow {
+        connection_id: c::connection_id(row.get_ref(0)?)?,
+        path_hash: c::digest_from(row.get_ref(1)?, "path_hash")?,
+        path,
+        record_json: c::text(row.get_ref(3)?, "record_json")?,
+        revision: c::unsigned(row.get_ref(4)?, "path_agreements.revision")?,
+        remote_etag: c::text_opt(row.get_ref(5)?, "remote_etag")?,
+        staging_json: c::json_opt(row.get_ref(6)?, "staging_json")?,
+    })
+}
+
 macro_rules! parse_enum {
     ($fn:ident, $ty:ty, $entity:literal, $(($variant:ident, $text:literal)),+ $(,)?) => {
         pub(crate) fn $fn(value: &str) -> SResult<$ty> {
@@ -305,8 +362,14 @@ macro_rules! parse_enum {
     };
 }
 
-parse_enum!(parse_account_status, AccountStatus, "AccountStatus",
-    (Active, "active"), (NeedsSignIn, "needs_sign_in"), (SignedOut, "signed_out"));
+parse_enum!(
+    parse_account_status,
+    AccountStatus,
+    "AccountStatus",
+    (Active, "active"),
+    (NeedsSignIn, "needs_sign_in"),
+    (SignedOut, "signed_out")
+);
 
 pub(crate) fn account_status_text(value: AccountStatus) -> &'static str {
     match value {
@@ -315,28 +378,88 @@ pub(crate) fn account_status_text(value: AccountStatus) -> &'static str {
         AccountStatus::SignedOut => "signed_out",
     }
 }
-parse_enum!(parse_owner_kind, OwnerKind, "OwnerKind",
-    (Personal, "personal"), (Organization, "organization"));
-parse_enum!(parse_mode, ConnectionMode, "ConnectionMode",
-    (ReadOnly, "read_only"), (Writable, "writable"));
-parse_enum!(parse_phase, SetupPhase, "SetupPhase",
-    (Reserved, "reserved"), (CredentialsRecorded, "credentials_recorded"), (Probed, "probed"),
-    (PreviewReady, "preview_ready"), (Registering, "registering"), (Connected, "connected"));
-parse_enum!(parse_setup_status, SetupStatus, "SetupStatus",
-    (Active, "active"), (Failed, "failed"), (Connected, "connected"), (Abandoned, "abandoned"));
-parse_enum!(parse_effect_class, EffectClass, "EffectClass",
-    (None, "none"), (Local, "local"), (External, "external"));
-parse_enum!(parse_operation_state, OperationState, "OperationState",
-    (Pending, "pending"), (ExternalPending, "external_pending"), (Committed, "committed"),
-    (Failed, "failed"), (Abandoned, "abandoned"));
-parse_enum!(parse_outbox_state, OutboxState, "OutboxState",
-    (Observed, "observed"), (SnapshotReady, "snapshot_ready"), (PayloadReady, "payload_ready"),
-    (MetadataReady, "metadata_ready"), (PublishUnknown, "publish_unknown"), (Published, "published"),
-    (LocalApplyPending, "local_apply_pending"), (Complete, "complete"));
-parse_enum!(parse_retry_class, RetryClass, "RetryClass",
-    (None, "none"), (Backoff, "backoff"), (NeedsUser, "needs_user"), (NeedsAuth, "needs_auth"));
-parse_enum!(parse_work_error_kind, WorkErrorKind, "WorkErrorKind",
-    (Outbox, "outbox"), (Action, "action"), (Transfer, "transfer"));
+parse_enum!(
+    parse_owner_kind,
+    OwnerKind,
+    "OwnerKind",
+    (Personal, "personal"),
+    (Organization, "organization")
+);
+parse_enum!(
+    parse_mode,
+    ConnectionMode,
+    "ConnectionMode",
+    (ReadOnly, "read_only"),
+    (Writable, "writable")
+);
+parse_enum!(
+    parse_phase,
+    SetupPhase,
+    "SetupPhase",
+    (Reserved, "reserved"),
+    (CredentialsRecorded, "credentials_recorded"),
+    (Probed, "probed"),
+    (PreviewReady, "preview_ready"),
+    (Registering, "registering"),
+    (Connected, "connected")
+);
+parse_enum!(
+    parse_setup_status,
+    SetupStatus,
+    "SetupStatus",
+    (Active, "active"),
+    (Failed, "failed"),
+    (Connected, "connected"),
+    (Abandoned, "abandoned")
+);
+parse_enum!(
+    parse_effect_class,
+    EffectClass,
+    "EffectClass",
+    (None, "none"),
+    (Local, "local"),
+    (External, "external")
+);
+parse_enum!(
+    parse_operation_state,
+    OperationState,
+    "OperationState",
+    (Pending, "pending"),
+    (ExternalPending, "external_pending"),
+    (Committed, "committed"),
+    (Failed, "failed"),
+    (Abandoned, "abandoned")
+);
+parse_enum!(
+    parse_outbox_state,
+    OutboxState,
+    "OutboxState",
+    (Observed, "observed"),
+    (SnapshotReady, "snapshot_ready"),
+    (PayloadReady, "payload_ready"),
+    (MetadataReady, "metadata_ready"),
+    (PublishUnknown, "publish_unknown"),
+    (Published, "published"),
+    (LocalApplyPending, "local_apply_pending"),
+    (Complete, "complete")
+);
+parse_enum!(
+    parse_retry_class,
+    RetryClass,
+    "RetryClass",
+    (None, "none"),
+    (Backoff, "backoff"),
+    (NeedsUser, "needs_user"),
+    (NeedsAuth, "needs_auth")
+);
+parse_enum!(
+    parse_work_error_kind,
+    WorkErrorKind,
+    "WorkErrorKind",
+    (Outbox, "outbox"),
+    (Action, "action"),
+    (Transfer, "transfer")
+);
 
 pub(crate) fn work_error_kind_text(value: WorkErrorKind) -> &'static str {
     match value {
@@ -345,31 +468,92 @@ pub(crate) fn work_error_kind_text(value: WorkErrorKind) -> &'static str {
         WorkErrorKind::Transfer => "transfer",
     }
 }
-parse_enum!(parse_snapshot_status, SnapshotStatus, "SnapshotStatus",
-    (Capturing, "capturing"), (Ready, "ready"), (Consumed, "consumed"), (Released, "released"));
-parse_enum!(parse_direction, TransferDirection, "TransferDirection",
-    (Upload, "upload"), (Download, "download"));
-parse_enum!(parse_transfer_state, TransferState, "TransferState",
-    (Pending, "pending"), (InProgress, "in_progress"), (Succeeded, "succeeded"),
-    (Failed, "failed"), (Cancelled, "cancelled"));
-parse_enum!(parse_commit_status, CommitStatus, "CommitStatus",
-    (Candidate, "candidate"), (Committed, "committed"), (Applied, "applied"));
-parse_enum!(parse_action_kind, LocalActionKind, "LocalActionKind",
-    (CreatePlaceholder, "create_placeholder"), (UpdatePlaceholder, "update_placeholder"),
-    (Rename, "rename"), (DeletePlaceholder, "delete_placeholder"), (Hydrate, "hydrate"),
-    (Dehydrate, "dehydrate"), (SetPin, "set_pin"), (ConvertToNormal, "convert_to_normal"),
-    (Other, "other"));
-parse_enum!(parse_action_state, LocalActionState, "LocalActionState",
-    (Pending, "pending"), (InProgress, "in_progress"), (Applied, "applied"), (Failed, "failed"),
-    (Requeued, "requeued"), (Recovered, "recovered"));
-parse_enum!(parse_resolution, ConflictResolution, "ConflictResolution",
-    (Unresolved, "unresolved"), (KeepLocal, "keep_local"), (KeepRemote, "keep_remote"),
-    (KeepBoth, "keep_both"), (Recovered, "recovered"));
-parse_enum!(parse_probe_key_state, ProbeKeyState, "ProbeKeyState",
-    (Reserved, "reserved"), (CreateInFlight, "create_in_flight"), (Created, "created"),
-    (NotCreated, "not_created"), (Deleted, "deleted"));
-parse_enum!(parse_item_kind, ItemKind, "ItemKind",
-    (File, "file"), (Directory, "directory"));
+parse_enum!(
+    parse_snapshot_status,
+    SnapshotStatus,
+    "SnapshotStatus",
+    (Capturing, "capturing"),
+    (Ready, "ready"),
+    (Consumed, "consumed"),
+    (Released, "released")
+);
+parse_enum!(
+    parse_direction,
+    TransferDirection,
+    "TransferDirection",
+    (Upload, "upload"),
+    (Download, "download")
+);
+parse_enum!(
+    parse_transfer_state,
+    TransferState,
+    "TransferState",
+    (Pending, "pending"),
+    (InProgress, "in_progress"),
+    (Succeeded, "succeeded"),
+    (Failed, "failed"),
+    (Cancelled, "cancelled")
+);
+parse_enum!(
+    parse_commit_status,
+    CommitStatus,
+    "CommitStatus",
+    (Candidate, "candidate"),
+    (Committed, "committed"),
+    (Applied, "applied")
+);
+parse_enum!(
+    parse_action_kind,
+    LocalActionKind,
+    "LocalActionKind",
+    (CreatePlaceholder, "create_placeholder"),
+    (UpdatePlaceholder, "update_placeholder"),
+    (Rename, "rename"),
+    (DeletePlaceholder, "delete_placeholder"),
+    (Hydrate, "hydrate"),
+    (Dehydrate, "dehydrate"),
+    (SetPin, "set_pin"),
+    (ConvertToNormal, "convert_to_normal"),
+    (Other, "other")
+);
+parse_enum!(
+    parse_action_state,
+    LocalActionState,
+    "LocalActionState",
+    (Pending, "pending"),
+    (InProgress, "in_progress"),
+    (Applied, "applied"),
+    (Failed, "failed"),
+    (Requeued, "requeued"),
+    (Recovered, "recovered")
+);
+parse_enum!(
+    parse_resolution,
+    ConflictResolution,
+    "ConflictResolution",
+    (Unresolved, "unresolved"),
+    (KeepLocal, "keep_local"),
+    (KeepRemote, "keep_remote"),
+    (KeepBoth, "keep_both"),
+    (Recovered, "recovered")
+);
+parse_enum!(
+    parse_probe_key_state,
+    ProbeKeyState,
+    "ProbeKeyState",
+    (Reserved, "reserved"),
+    (CreateInFlight, "create_in_flight"),
+    (Created, "created"),
+    (NotCreated, "not_created"),
+    (Deleted, "deleted")
+);
+parse_enum!(
+    parse_item_kind,
+    ItemKind,
+    "ItemKind",
+    (File, "file"),
+    (Directory, "directory")
+);
 
 pub(crate) fn owner_kind_text(value: OwnerKind) -> &'static str {
     match value {

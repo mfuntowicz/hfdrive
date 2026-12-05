@@ -7,15 +7,29 @@
 
 use crate::error::StateError;
 use crate::model::*;
-use crate::store::{CompletionOutcome, Db, ObservationFlags, OperationResolution, OutboxTransition};
+use crate::store::{
+    CompletionOutcome, Db, ObservationFlags, OperationResolution, OutboxTransition,
+};
 use crate::worker::{Queue, Worker};
 use hfdrive_core::ids::{
     AccountKey, ActionId, CommitId, ConflictId, ConnectionId, GenerationId, ItemId, OperationId,
     SetupId, SnapshotId, TransferId, VersionId,
 };
-use hfdrive_core::storage::Sha256Digest;
+use hfdrive_core::storage::{OrdinaryPath, Sha256Digest};
 use std::path::{Path, PathBuf};
 
+/// Current worker-stamped visibility/config mutation revision. A runtime
+/// release compares this after acquiring its read permit and refreshes its
+/// connection when a mutation committed while the database reply was delayed.
+pub fn runtime_release_revision() -> u64 {
+    crate::worker::runtime_release_revision()
+}
+
+/// Holds the shared release boundary through the engine's synchronous
+/// unpause. Visibility/config writers take the corresponding write permit.
+pub async fn acquire_runtime_release_permit() -> tokio::sync::RwLockReadGuard<'static, ()> {
+    crate::worker::runtime_release().read().await
+}
 
 /// Entry point: opens (or creates) the control database and starts the single
 /// database worker thread.
@@ -39,10 +53,15 @@ impl StateStore {
     // ---- accounts and selection ---------------------------------
 
     pub async fn record_account(&self, record: AccountRecord) -> Result<(), StateError> {
-        self.queue().call(move |db| db.record_account(&record)).await
+        self.queue()
+            .call(move |db| db.record_account(&record))
+            .await
     }
 
-    pub async fn get_account(&self, account: AccountKey) -> Result<Option<AccountRecord>, StateError> {
+    pub async fn get_account(
+        &self,
+        account: AccountKey,
+    ) -> Result<Option<AccountRecord>, StateError> {
         self.queue().call(move |db| db.get_account(account)).await
     }
 
@@ -50,7 +69,11 @@ impl StateStore {
         self.queue().call(move |db| db.list_accounts()).await
     }
 
-    pub async fn set_account_status(&self, account: AccountKey, status: AccountStatus) -> Result<(), StateError> {
+    pub async fn set_account_status(
+        &self,
+        account: AccountKey,
+        status: AccountStatus,
+    ) -> Result<(), StateError> {
         self.queue()
             .call(move |db| db.set_account_status(account, status))
             .await
@@ -62,12 +85,16 @@ impl StateStore {
     }
 
     pub async fn select_account(&self, account: AccountKey) -> Result<(), StateError> {
-        self.queue().call(move |db| db.select_account(account)).await
+        self.queue()
+            .call(move |db| db.select_account(account))
+            .await
     }
 
     /// Clears the selection on sign-out. Local work stays intact.
     pub async fn clear_selected_account(&self) -> Result<(), StateError> {
-        self.queue().call(move |db| db.clear_selected_account()).await
+        self.queue()
+            .call(move |db| db.clear_selected_account())
+            .await
     }
 
     /// A handle for account-scoped persistence. The account must already be
@@ -76,7 +103,10 @@ impl StateStore {
         if self.get_account(account).await?.is_none() {
             return Err(StateError::UnknownAccount(account));
         }
-        Ok(AccountStore { account, queue: self.queue() })
+        Ok(AccountStore {
+            account,
+            queue: self.queue(),
+        })
     }
 
     // ---- setup journal ------------------------------------------
@@ -101,17 +131,43 @@ impl StateStore {
             .await
     }
 
-    pub async fn list_setups(&self, account: Option<AccountKey>) -> Result<Vec<SetupRecord>, StateError> {
+    /// Reads a setup and allocates its status-observation order in the same
+    /// primary-worker job. Delaying delivery of this reply cannot make an old
+    /// reviewed visibility outrank a newer read.
+    pub async fn observed_setup_by_connection(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<(Option<SetupRecord>, u64), StateError> {
+        self.queue()
+            .call(move |db| {
+                let setup = db.get_setup_by_connection(connection_id)?;
+                let observation_revision = crate::worker::next_status_observation_revision();
+                Ok((setup, observation_revision))
+            })
+            .await
+    }
+
+    pub async fn list_setups(
+        &self,
+        account: Option<AccountKey>,
+    ) -> Result<Vec<SetupRecord>, StateError> {
         self.queue().call(move |db| db.list_setups(account)).await
     }
 
     /// Advances a draft through its phase chain (forward only).
-    pub async fn advance_setup(&self, setup_id: SetupId, phase: SetupPhase) -> Result<SetupRecord, StateError> {
-        self.queue().call(move |db| db.advance_setup(setup_id, phase)).await
+    pub async fn advance_setup(
+        &self,
+        setup_id: SetupId,
+        phase: SetupPhase,
+    ) -> Result<SetupRecord, StateError> {
+        self.queue()
+            .call(move |db| db.advance_setup(setup_id, phase))
+            .await
     }
 
-    /// Records the setup's publication-credential file reference. Replacing it
-    /// invalidates prior probe and preview evidence.
+    /// Records the setup's immutable publication-credential file reference.
+    /// The first reference fences it into the existing accepted preview;
+    /// replacing one invalidates prior probe and preview evidence.
     pub async fn record_setup_credentials(
         &self,
         setup_id: SetupId,
@@ -122,6 +178,32 @@ impl StateStore {
             .await
     }
 
+    /// Stages a protected replacement on an existing connected drive without
+    /// changing its active credentials or admitting another local root.
+    pub async fn stage_storage_repair_credentials(
+        &self,
+        setup_id: SetupId,
+        operation_id: OperationId,
+        credential_ref: CredentialRef,
+    ) -> Result<SetupRecord, StateError> {
+        self.queue()
+            .call(move |db| {
+                db.stage_storage_repair_credentials(setup_id, operation_id, credential_ref)
+            })
+            .await
+    }
+
+    /// Reads the exact pending pair and staging operation independently of the
+    /// connected preview that may have replaced its consent evidence.
+    pub async fn pending_storage_repair_credentials(
+        &self,
+        setup_id: SetupId,
+    ) -> Result<Option<(OperationId, CredentialRef)>, StateError> {
+        self.queue()
+            .call(move |db| db.pending_storage_repair_credentials(setup_id))
+            .await
+    }
+
     pub async fn record_probe_evidence(
         &self,
         setup_id: SetupId,
@@ -129,6 +211,27 @@ impl StateStore {
     ) -> Result<SetupRecord, StateError> {
         self.queue()
             .call(move |db| db.record_probe_evidence(setup_id, evidence))
+            .await
+    }
+
+    /// Records post-consent evidence only while the exact credential reference
+    /// and generation measured by that probe remain current.
+    pub async fn record_probe_evidence_for(
+        &self,
+        setup_id: SetupId,
+        evidence_generation: u64,
+        credential_ref: CredentialRef,
+        evidence: serde_json::Value,
+    ) -> Result<Option<SetupRecord>, StateError> {
+        self.queue()
+            .call(move |db| {
+                db.record_probe_evidence_for(
+                    setup_id,
+                    evidence_generation,
+                    credential_ref,
+                    evidence,
+                )
+            })
             .await
     }
 
@@ -148,7 +251,108 @@ impl StateStore {
     ) -> Result<Option<SetupRecord>, StateError> {
         self.queue()
             .call(move |db| {
-                db.commit_storage_repair(connection_id, expected_ref, credential_ref, probe_evidence)
+                db.commit_storage_repair(
+                    connection_id,
+                    expected_ref,
+                    credential_ref,
+                    probe_evidence,
+                )
+            })
+            .await
+    }
+
+    /// Runs the same repair commit with an account-activation fence evaluated
+    /// inside the worker job, immediately before any durable mutation.
+    pub fn commit_storage_repair_if<F>(
+        &self,
+        connection_id: ConnectionId,
+        expected_ref: Option<CredentialRef>,
+        credential_ref: CredentialRef,
+        probe_evidence: serde_json::Value,
+        admitted: F,
+    ) -> impl Future<Output = Result<Option<SetupRecord>, StateError>> + Send + 'static
+    where
+        F: FnOnce() -> bool + Send + 'static,
+    {
+        let queue = self.queue();
+        async move {
+            queue
+                .call(move |db| {
+                    db.commit_storage_repair_if(
+                        connection_id,
+                        expected_ref,
+                        credential_ref,
+                        probe_evidence,
+                        admitted,
+                    )
+                })
+                .await
+        }
+    }
+
+    /// Commits a self-source repair only while the exact staged credential
+    /// operation it verified is still pending. The pending operation is
+    /// consumed atomically with the credential and evidence update.
+    pub fn commit_staged_storage_repair_if<F>(
+        &self,
+        connection_id: ConnectionId,
+        expected_ref: Option<CredentialRef>,
+        credential_ref: CredentialRef,
+        probe_evidence: serde_json::Value,
+        expected_staged_operation: OperationId,
+        admitted: F,
+    ) -> impl Future<Output = Result<Option<SetupRecord>, StateError>> + Send + 'static
+    where
+        F: FnOnce() -> bool + Send + 'static,
+    {
+        let queue = self.queue();
+        async move {
+            queue
+                .call(move |db| {
+                    db.commit_staged_storage_repair_if(
+                        connection_id,
+                        expected_ref,
+                        credential_ref,
+                        probe_evidence,
+                        Some(expected_staged_operation),
+                        admitted,
+                    )
+                })
+                .await
+        }
+    }
+
+    /// Persists newly observed visibility and its separate release consent,
+    /// guarded by both the worker-side activation fence and the exact durable
+    /// visibility revision read before the remote observation.
+    ///
+    /// The tuple contains `(installed_revision, accepted_release_revision,
+    /// quiesce_visibility_revision)`. The first is present only when this exact
+    /// observation advanced the journal, the second only when it also permits
+    /// a runtime release, and the third only while the resulting durable state
+    /// is Public with consent outstanding. The provider revalidates that block
+    /// under the runtime read permit before pausing; a stale refusal therefore
+    /// cannot pause a newer accepted release.
+    pub async fn record_connected_visibility_if<F>(
+        &self,
+        connection_id: ConnectionId,
+        public: bool,
+        expected_revision: u64,
+        accept_public_history: bool,
+        admitted: F,
+    ) -> Result<(Option<u64>, Option<u64>, Option<u64>), StateError>
+    where
+        F: FnOnce() -> bool + Send + 'static,
+    {
+        self.queue()
+            .call_runtime_release(move |db| {
+                db.record_connected_visibility_if(
+                    connection_id,
+                    public,
+                    expected_revision,
+                    accept_public_history,
+                    admitted,
+                )
             })
             .await
     }
@@ -162,7 +366,82 @@ impl StateStore {
         mode: ConnectionMode,
     ) -> Result<SetupRecord, StateError> {
         self.queue()
-            .call(move |db| db.attach_setup_preview(setup_id, preview, root_path, mode))
+            .call_runtime_release(move |db| {
+                db.attach_setup_preview(setup_id, preview, root_path, mode)
+            })
+            .await
+    }
+
+    /// Persists a preview only if `expected_review` (preview ID and credential
+    /// generation) is still current and its remote root still equals the
+    /// connection's durable root at the worker-side write. `Ok(None)` changes
+    /// nothing and asks the caller to require a fresh review.
+    pub async fn attach_setup_preview_guarded(
+        &self,
+        setup_id: SetupId,
+        expected_review: Option<(SetupId, u64)>,
+        preview: serde_json::Value,
+        root_path: PathBuf,
+        mode: ConnectionMode,
+    ) -> Result<Option<SetupRecord>, StateError> {
+        self.queue()
+            .call_runtime_release(move |db| {
+                db.attach_setup_preview_guarded(setup_id, expected_review, preview, root_path, mode)
+            })
+            .await
+    }
+
+    /// Journals the exact reviewed binding identity before dispatching its
+    /// guarded create. The marker survives later consent/credential changes.
+    pub async fn dispatch_setup_binding(
+        &self,
+        setup_id: SetupId,
+        preview_id: SetupId,
+        evidence_generation: u64,
+        operation_id: OperationId,
+    ) -> Result<Option<SetupRecord>, StateError> {
+        self.queue()
+            .call(move |db| {
+                db.dispatch_setup_binding(setup_id, preview_id, evidence_generation, operation_id)
+            })
+            .await
+    }
+
+    /// Confirms a live observation of the exact binding independently of
+    /// whichever consent document or credential generation is current.
+    pub async fn confirm_setup_binding(
+        &self,
+        setup_id: SetupId,
+    ) -> Result<Option<SetupRecord>, StateError> {
+        self.queue()
+            .call(move |db| db.confirm_setup_binding(setup_id))
+            .await
+    }
+
+    /// Confirms only the create attempt that still owns the atomic claim.
+    pub async fn confirm_setup_binding_create(
+        &self,
+        setup_id: SetupId,
+        operation_id: OperationId,
+    ) -> Result<Option<SetupRecord>, StateError> {
+        self.queue()
+            .call(move |db| db.confirm_setup_binding_create(setup_id, operation_id))
+            .await
+    }
+
+    /// Settles an unanswered create, or records a definitive service refusal
+    /// as proven non-creation. Both outcomes release only their own claim so a
+    /// later reviewed retry can use the same reservation and immutable IDs.
+    pub async fn settle_setup_binding_create(
+        &self,
+        setup_id: SetupId,
+        operation_id: OperationId,
+        proven_noncreation: bool,
+    ) -> Result<Option<SetupRecord>, StateError> {
+        self.queue()
+            .call(move |db| {
+                db.settle_setup_binding_create(setup_id, operation_id, proven_noncreation)
+            })
             .await
     }
 
@@ -176,8 +455,14 @@ impl StateStore {
             .await
     }
 
-    pub async fn fail_setup(&self, setup_id: SetupId, reason: String) -> Result<SetupRecord, StateError> {
-        self.queue().call(move |db| db.fail_setup(setup_id, reason)).await
+    pub async fn fail_setup(
+        &self,
+        setup_id: SetupId,
+        reason: String,
+    ) -> Result<SetupRecord, StateError> {
+        self.queue()
+            .call(move |db| db.fail_setup(setup_id, reason))
+            .await
     }
 
     /// Explicitly re-activates a failed setup and completes whichever journal
@@ -189,18 +474,141 @@ impl StateStore {
     /// Commits a setup to the connection registry in both databases,
     /// idempotently and in separate journal commits.
     pub async fn finalize_setup(&self, setup_id: SetupId) -> Result<SetupRecord, StateError> {
-        self.queue().call(move |db| db.finalize_setup(setup_id)).await
+        self.queue()
+            .call_runtime_release(move |db| db.finalize_setup(setup_id))
+            .await
     }
 
-    pub async fn reconcile_setup_commits(&self, setup_id: SetupId) -> Result<SetupRecord, StateError> {
+    /// Finalizes only the exact accepted preview and activation revision that
+    /// are still current when the worker executes the mutation.
+    pub async fn finalize_setup_preview<F>(
+        &self,
+        setup_id: SetupId,
+        preview_id: SetupId,
+        root_path: PathBuf,
+        mode: ConnectionMode,
+        evidence_generation: u64,
+        admitted: F,
+    ) -> Result<Option<SetupRecord>, StateError>
+    where
+        F: FnOnce() -> bool + Send + 'static,
+    {
         self.queue()
-            .call(move |db| db.reconcile_setup_commits(setup_id))
+            .call_runtime_release(move |db| {
+                db.finalize_setup_preview(
+                    setup_id,
+                    preview_id,
+                    root_path,
+                    mode,
+                    evidence_generation,
+                    admitted,
+                )
+            })
+            .await
+    }
+
+    /// Finalizes the exact review and the immutable credential reference that
+    /// its post-consent probe actually measured.
+    pub async fn finalize_setup_preview_probed<F>(
+        &self,
+        setup_id: SetupId,
+        preview_id: SetupId,
+        root_path: PathBuf,
+        mode: ConnectionMode,
+        evidence_generation: u64,
+        probed_credential: CredentialRef,
+        admitted: F,
+    ) -> Result<Option<SetupRecord>, StateError>
+    where
+        F: FnOnce() -> bool + Send + 'static,
+    {
+        self.queue()
+            .call_runtime_release(move |db| {
+                db.finalize_setup_preview_probed(
+                    setup_id,
+                    preview_id,
+                    root_path,
+                    mode,
+                    evidence_generation,
+                    probed_credential,
+                    admitted,
+                )
+            })
+            .await
+    }
+
+    pub async fn reconcile_setup_commits(
+        &self,
+        setup_id: SetupId,
+    ) -> Result<SetupRecord, StateError> {
+        self.queue()
+            .call_runtime_release(move |db| db.reconcile_setup_commits(setup_id))
+            .await
+    }
+
+    /// Reconciles only the exact accepted connected replay still current at
+    /// the worker-side durable effect.
+    pub async fn reconcile_setup_commits_preview<F>(
+        &self,
+        setup_id: SetupId,
+        preview_id: SetupId,
+        root_path: PathBuf,
+        mode: ConnectionMode,
+        evidence_generation: u64,
+        admitted: F,
+    ) -> Result<Option<SetupRecord>, StateError>
+    where
+        F: FnOnce() -> bool + Send + 'static,
+    {
+        self.queue()
+            .call_runtime_release(move |db| {
+                db.reconcile_setup_commits_preview(
+                    setup_id,
+                    preview_id,
+                    root_path,
+                    mode,
+                    evidence_generation,
+                    admitted,
+                )
+            })
+            .await
+    }
+
+    /// Reconciles a connected replay only while its exact probed credential
+    /// reference remains current at the worker-side effect.
+    pub async fn reconcile_setup_commits_preview_probed<F>(
+        &self,
+        setup_id: SetupId,
+        preview_id: SetupId,
+        root_path: PathBuf,
+        mode: ConnectionMode,
+        evidence_generation: u64,
+        probed_credential: CredentialRef,
+        admitted: F,
+    ) -> Result<Option<SetupRecord>, StateError>
+    where
+        F: FnOnce() -> bool + Send + 'static,
+    {
+        self.queue()
+            .call_runtime_release(move |db| {
+                db.reconcile_setup_commits_preview_probed(
+                    setup_id,
+                    preview_id,
+                    root_path,
+                    mode,
+                    evidence_generation,
+                    probed_credential,
+                    admitted,
+                )
+            })
             .await
     }
 
     /// Reconciles the connection registry after a crash or restart.
     pub async fn reconcile_connections(&self) -> Result<Vec<ConnectionRecord>, StateError> {
-        self.queue().call(move |db| db.reconcile_connections()).await
+        self.queue()
+            .call_runtime_release(move |db| db.reconcile_connections())
+            .await
     }
 
     // ---- operation ledger ---------------------------------------
@@ -208,17 +616,32 @@ impl StateStore {
     /// Reserves one operation id for one exact request. A repeat of the same
     /// request replays the persisted record; a different request conflicts. An
     /// interrupted external operation is never replayed automatically.
-    pub async fn begin_operation(&self, request: BeginOperationRequest) -> Result<BeginOutcome, StateError> {
-        self.queue().call(move |db| db.begin_operation(&request)).await
+    pub async fn begin_operation(
+        &self,
+        request: BeginOperationRequest,
+    ) -> Result<BeginOutcome, StateError> {
+        self.queue()
+            .call(move |db| db.begin_operation(&request))
+            .await
     }
 
-    pub async fn get_operation(&self, operation_id: OperationId) -> Result<Option<OperationRecord>, StateError> {
-        self.queue().call(move |db| db.get_operation(operation_id)).await
+    pub async fn get_operation(
+        &self,
+        operation_id: OperationId,
+    ) -> Result<Option<OperationRecord>, StateError> {
+        self.queue()
+            .call(move |db| db.get_operation(operation_id))
+            .await
     }
 
     /// Records that the operation's external effect may now be in flight.
-    pub async fn mark_dispatched(&self, operation_id: OperationId) -> Result<OperationRecord, StateError> {
-        self.queue().call(move |db| db.mark_dispatched(operation_id)).await
+    pub async fn mark_dispatched(
+        &self,
+        operation_id: OperationId,
+    ) -> Result<OperationRecord, StateError> {
+        self.queue()
+            .call(move |db| db.mark_dispatched(operation_id))
+            .await
     }
 
     pub async fn finish_operation(
@@ -241,8 +664,13 @@ impl StateStore {
             .await
     }
 
-    pub async fn abandon_operation(&self, operation_id: OperationId) -> Result<OperationRecord, StateError> {
-        self.queue().call(move |db| db.abandon_operation(operation_id)).await
+    pub async fn abandon_operation(
+        &self,
+        operation_id: OperationId,
+    ) -> Result<OperationRecord, StateError> {
+        self.queue()
+            .call(move |db| db.abandon_operation(operation_id))
+            .await
     }
 
     /// Resolves an interrupted external operation after the caller recovered
@@ -258,7 +686,9 @@ impl StateStore {
     }
 
     pub async fn pending_external_operations(&self) -> Result<Vec<OperationRecord>, StateError> {
-        self.queue().call(move |db| db.pending_external_operations()).await
+        self.queue()
+            .call(move |db| db.pending_external_operations())
+            .await
     }
 
     // ---- global settings ----------------------------------------
@@ -275,7 +705,9 @@ impl StateStore {
     }
 
     pub async fn settings(&self, scope_id: String) -> Result<Option<SettingsRow>, StateError> {
-        self.queue().call(move |db| db.settings(None, &scope_id)).await
+        self.queue()
+            .call(move |db| db.settings(None, &scope_id))
+            .await
     }
 
     // ---- lifetime -----------------------------------------------
@@ -308,9 +740,32 @@ impl AccountStore {
 
     // ---- connections and baselines ------------------------------
 
-    pub async fn get_connection(&self, connection_id: ConnectionId) -> Result<Option<ConnectionRecord>, StateError> {
+    pub async fn get_connection(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<Option<ConnectionRecord>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.get_connection(account, connection_id)).await
+        queue
+            .call(move |db| db.get_connection(account, connection_id))
+            .await
+    }
+
+    /// Reads the release gate and stamps the visibility/config revision in the
+    /// same worker job. The caller holds the shared read permit through the
+    /// actual engine unpause and refreshes if the revision advances after this
+    /// reply.
+    pub async fn get_connection_for_runtime_release(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<(Option<ConnectionRecord>, u64), StateError> {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| {
+                let record = db.get_connection(account, connection_id)?;
+                let revision = crate::worker::runtime_release_revision();
+                Ok((record, revision))
+            })
+            .await
     }
 
     pub async fn list_connections(&self) -> Result<Vec<ConnectionRecord>, StateError> {
@@ -339,12 +794,34 @@ impl AccountStore {
     /// envelopes are never touched.
     pub async fn remove_connection(&self, connection_id: ConnectionId) -> Result<(), StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.remove_connection(account, connection_id)).await
+        queue
+            .call(move |db| db.remove_connection(account, connection_id))
+            .await
     }
 
-    pub async fn baseline(&self, connection_id: ConnectionId) -> Result<PublicationBaseline, StateError> {
+    pub async fn baseline(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<PublicationBaseline, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.baseline(account, connection_id)).await
+        queue
+            .call(move |db| db.baseline(account, connection_id))
+            .await
+    }
+
+    /// Reads the status baseline and scan epoch in one SQLite statement.
+    pub async fn status_evidence(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<ConnectionStatusEvidence, StateError> {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| {
+                let mut evidence = db.status_evidence(account, connection_id)?;
+                evidence.observation_revision = crate::worker::next_status_observation_revision();
+                Ok(evidence)
+            })
+            .await
     }
 
     /// Advances one publication baseline. `Applied` is refused while local
@@ -365,7 +842,9 @@ impl AccountStore {
 
     pub async fn record_outbox(&self, entry: OutboxEntry) -> Result<OutboxEntry, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.record_outbox(account, &entry)).await
+        queue
+            .call(move |db| db.record_outbox(account, &entry))
+            .await
     }
 
     /// Atomically register a local item, advance its generation, and queue work.
@@ -376,7 +855,9 @@ impl AccountStore {
         usn: Option<u64>,
     ) -> Result<OutboxEntry, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.record_observed_work(account, item.as_ref(), entry, usn)).await
+        queue
+            .call(move |db| db.record_observed_work(account, item.as_ref(), entry, usn))
+            .await
     }
 
     /// Remember the provider's own metadata transition without creating an edit.
@@ -388,7 +869,9 @@ impl AccountStore {
         usn: u64,
     ) -> Result<bool, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.update_observed_usn(account, connection, item, generation, usn)).await
+        queue
+            .call(move |db| db.update_observed_usn(account, connection, item, generation, usn))
+            .await
     }
 
     pub async fn outbox_entry(
@@ -428,7 +911,9 @@ impl AccountStore {
         limit: u32,
     ) -> Result<Vec<OutboxEntry>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.list_active_outbox(account, connection_id, limit)).await
+        queue
+            .call(move |db| db.list_active_outbox(account, connection_id, limit))
+            .await
     }
 
     pub async fn work_counts(
@@ -436,7 +921,9 @@ impl AccountStore {
         connection_id: ConnectionId,
     ) -> Result<ConnectionWorkCounts, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.work_counts(account, connection_id)).await
+        queue
+            .call(move |db| db.work_counts(account, connection_id))
+            .await
     }
 
     pub async fn storage_counts(
@@ -444,7 +931,33 @@ impl AccountStore {
         connection_id: ConnectionId,
     ) -> Result<ConnectionStorageCounts, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.storage_counts(account, connection_id)).await
+        queue
+            .call(move |db| db.storage_counts(account, connection_id))
+            .await
+    }
+
+    /// Reads both aggregate count families in one SQLite snapshot and stamps
+    /// them under the account-wide aggregate-reader permit. The permit spans
+    /// isolated StateStore workers, so cold targeted/full readers cannot give
+    /// an older observation the newer stamp.
+    pub async fn observed_aggregate_counts(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<(ConnectionWorkCounts, ConnectionStorageCounts, u64), StateError> {
+        let (account, queue) = (self.account, self.queue.clone());
+        let reader = crate::worker::aggregate_reader(account);
+        let permit = reader.lock_owned().await;
+        queue
+            .call(move |db| {
+                // The queued closure owns the permit. Dropping the async
+                // reply cannot release it before the worker has read and
+                // stamped this observation.
+                let _permit = permit;
+                let (work, storage) = db.aggregate_counts(account, connection_id)?;
+                let observation_revision = crate::worker::next_status_observation_revision();
+                Ok((work, storage, observation_revision))
+            })
+            .await
     }
 
     pub async fn transition_outbox(
@@ -499,7 +1012,9 @@ impl AccountStore {
     ) -> Result<SnapshotRecord, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
         queue
-            .call(move |db| db.begin_snapshot(account, connection_id, snapshot_id, Path::new(&path)))
+            .call(move |db| {
+                db.begin_snapshot(account, connection_id, snapshot_id, Path::new(&path))
+            })
             .await
     }
 
@@ -514,7 +1029,9 @@ impl AccountStore {
     ) -> Result<(), StateError> {
         let (account, queue) = (self.account, self.queue.clone());
         queue
-            .call(move |db| db.bind_snapshot_operation(account, connection_id, snapshot_id, operation_id))
+            .call(move |db| {
+                db.bind_snapshot_operation(account, connection_id, snapshot_id, operation_id)
+            })
             .await
     }
 
@@ -554,9 +1071,14 @@ impl AccountStore {
             .await
     }
 
-    pub async fn list_snapshots(&self, connection_id: ConnectionId) -> Result<Vec<SnapshotRecord>, StateError> {
+    pub async fn list_snapshots(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<Vec<SnapshotRecord>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.list_snapshots(account, connection_id)).await
+        queue
+            .call(move |db| db.list_snapshots(account, connection_id))
+            .await
     }
 
     /// Staged captures (`Capturing`/`Ready`) that unfinished work for `item_id`
@@ -570,7 +1092,9 @@ impl AccountStore {
         item_id: ItemId,
     ) -> Result<Vec<SnapshotRecord>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.snapshot_dependencies(account, connection_id, item_id)).await
+        queue
+            .call(move |db| db.snapshot_dependencies(account, connection_id, item_id))
+            .await
     }
 
     /// Retires a finished capture to `Consumed`, only after all durable
@@ -583,7 +1107,9 @@ impl AccountStore {
         snapshot_id: SnapshotId,
     ) -> Result<SnapshotRecord, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.retire_snapshot_consumed(account, connection_id, snapshot_id)).await
+        queue
+            .call(move |db| db.retire_snapshot_consumed(account, connection_id, snapshot_id))
+            .await
     }
 
     /// Records that a retired capture's staged bytes are physically gone.
@@ -595,14 +1121,21 @@ impl AccountStore {
         snapshot_id: SnapshotId,
     ) -> Result<SnapshotRecord, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.retire_snapshot_released(account, connection_id, snapshot_id)).await
+        queue
+            .call(move |db| db.retire_snapshot_released(account, connection_id, snapshot_id))
+            .await
     }
 
     // ---- transfers ----------------------------------------------
 
-    pub async fn record_transfer(&self, transfer: TransferRecord) -> Result<TransferRecord, StateError> {
+    pub async fn record_transfer(
+        &self,
+        transfer: TransferRecord,
+    ) -> Result<TransferRecord, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.record_transfer(account, &transfer)).await
+        queue
+            .call(move |db| db.record_transfer(account, &transfer))
+            .await
     }
 
     pub async fn update_transfer(
@@ -645,7 +1178,9 @@ impl AccountStore {
 
     pub async fn record_commit(&self, commit: CommitRecord) -> Result<CommitRecord, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.record_commit(account, &commit)).await
+        queue
+            .call(move |db| db.record_commit(account, &commit))
+            .await
     }
 
     pub async fn set_commit_status(
@@ -666,7 +1201,9 @@ impl AccountStore {
         commit_id: CommitId,
     ) -> Result<Option<CommitRecord>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.commit(account, connection_id, commit_id)).await
+        queue
+            .call(move |db| db.commit(account, connection_id, commit_id))
+            .await
     }
 
     /// Walks retained committed ancestry; resumable through `after`.
@@ -716,7 +1253,9 @@ impl AccountStore {
         generation: u64,
     ) -> Result<ScanState, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.ack_head_refresh(account, connection_id, generation)).await
+        queue
+            .call(move |db| db.ack_head_refresh(account, connection_id, generation))
+            .await
     }
 
     pub async fn reconciliation_work(
@@ -725,7 +1264,9 @@ impl AccountStore {
         now_ms: u64,
     ) -> Result<ReconciliationWork, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.reconciliation_work(account, connection_id, now_ms)).await
+        queue
+            .call(move |db| db.reconciliation_work(account, connection_id, now_ms))
+            .await
     }
 
     pub async fn begin_scan(
@@ -753,21 +1294,36 @@ impl AccountStore {
 
     /// Overflow, reset, denial, or unavailable volume: deletion evidence is
     /// invalid until a fresh completed scan.
-    pub async fn invalidate_scan(&self, connection_id: ConnectionId) -> Result<ScanState, StateError> {
+    pub async fn invalidate_scan(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<ScanState, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.invalidate_scan(account, connection_id)).await
+        queue
+            .call(move |db| db.invalidate_scan(account, connection_id))
+            .await
     }
 
-    pub async fn scan_state(&self, connection_id: ConnectionId) -> Result<Option<ScanState>, StateError> {
+    pub async fn scan_state(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<Option<ScanState>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.scan_state(account, connection_id)).await
+        queue
+            .call(move |db| db.scan_state(account, connection_id))
+            .await
     }
 
     // ---- conflicts ----------------------------------------------
 
-    pub async fn record_conflict(&self, conflict: ConflictRecord) -> Result<ConflictRecord, StateError> {
+    pub async fn record_conflict(
+        &self,
+        conflict: ConflictRecord,
+    ) -> Result<ConflictRecord, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.record_conflict(account, &conflict)).await
+        queue
+            .call(move |db| db.record_conflict(account, &conflict))
+            .await
     }
 
     pub async fn resolve_conflict(
@@ -793,16 +1349,26 @@ impl AccountStore {
             .await
     }
 
-    pub async fn list_conflicts(&self, connection_id: ConnectionId) -> Result<Vec<ConflictRecord>, StateError> {
+    pub async fn list_conflicts(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<Vec<ConflictRecord>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.list_conflicts(account, connection_id)).await
+        queue
+            .call(move |db| db.list_conflicts(account, connection_id))
+            .await
     }
 
     // ---- local actions ------------------------------------------
 
-    pub async fn record_local_action(&self, action: LocalAction) -> Result<LocalAction, StateError> {
+    pub async fn record_local_action(
+        &self,
+        action: LocalAction,
+    ) -> Result<LocalAction, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.record_local_action(account, &action)).await
+        queue
+            .call(move |db| db.record_local_action(account, &action))
+            .await
     }
 
     pub async fn set_local_action_state(
@@ -831,7 +1397,15 @@ impl AccountStore {
     ) -> Result<LocalAction, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
         queue
-            .call(move |db| db.complete_local_action(account, connection_id, action_id, completion, observed_usn))
+            .call(move |db| {
+                db.complete_local_action(
+                    account,
+                    connection_id,
+                    action_id,
+                    completion,
+                    observed_usn,
+                )
+            })
             .await
     }
 
@@ -857,7 +1431,10 @@ impl AccountStore {
             .await
     }
 
-    pub async fn pending_local_actions(&self, connection_id: ConnectionId) -> Result<Vec<LocalAction>, StateError> {
+    pub async fn pending_local_actions(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<Vec<LocalAction>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
         queue
             .call(move |db| db.pending_local_actions(account, connection_id))
@@ -941,9 +1518,14 @@ impl AccountStore {
 
     /// Stores (or replaces) the remembered base item record verbatim: `item_json` holds
     /// canonical format bytes and is never re-serialized by the state layer.
-    pub async fn put_common_base(&self, record: CommonBaseRecord) -> Result<CommonBaseRecord, StateError> {
+    pub async fn put_common_base(
+        &self,
+        record: CommonBaseRecord,
+    ) -> Result<CommonBaseRecord, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.put_common_base(account, &record)).await
+        queue
+            .call(move |db| db.put_common_base(account, &record))
+            .await
     }
 
     /// One worker command and one SQLite transaction for a whole sealed
@@ -953,9 +1535,14 @@ impl AccountStore {
     /// already matches byte-for-byte is not rewritten and reports `false`.
     /// Rows absent from the batch are never removed — per-commit history is
     /// durable work, not a cache.
-    pub async fn put_common_bases(&self, records: Vec<CommonBaseRecord>) -> Result<Vec<bool>, StateError> {
+    pub async fn put_common_bases(
+        &self,
+        records: Vec<CommonBaseRecord>,
+    ) -> Result<Vec<bool>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.put_common_bases(account, &records)).await
+        queue
+            .call(move |db| db.put_common_bases(account, &records))
+            .await
     }
 
     pub async fn get_common_base(
@@ -977,7 +1564,9 @@ impl AccountStore {
         commit_id: CommitId,
     ) -> Result<Vec<CommonBaseRecord>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.list_common_bases(account, connection_id, commit_id)).await
+        queue
+            .call(move |db| db.list_common_bases(account, connection_id, commit_id))
+            .await
     }
 
     // ---- items --------------------------------------------------
@@ -1004,7 +1593,9 @@ impl AccountStore {
         connection_id: ConnectionId,
     ) -> Result<Vec<LocalObservation>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.excluded_observations(account, connection_id)).await
+        queue
+            .call(move |db| db.excluded_observations(account, connection_id))
+            .await
     }
 
     /// Included live items whose local presence has not been observed since
@@ -1015,7 +1606,9 @@ impl AccountStore {
         connection_id: ConnectionId,
     ) -> Result<Vec<ItemRecord>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.unmaterialized_items(account, connection_id)).await
+        queue
+            .call(move |db| db.unmaterialized_items(account, connection_id))
+            .await
     }
 
     /// Complete connection traversal for maintenance operations such as
@@ -1026,7 +1619,9 @@ impl AccountStore {
         include_deleted: bool,
     ) -> Result<Vec<ItemRecord>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.list_all_items(account, connection_id, include_deleted)).await
+        queue
+            .call(move |db| db.list_all_items(account, connection_id, include_deleted))
+            .await
     }
 
     pub async fn item(
@@ -1035,7 +1630,9 @@ impl AccountStore {
         item_id: ItemId,
     ) -> Result<Option<ItemRecord>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.item(account, connection_id, item_id)).await
+        queue
+            .call(move |db| db.item(account, connection_id, item_id))
+            .await
     }
 
     /// Root-to-item ancestry in one recursive database query. The caller
@@ -1046,7 +1643,9 @@ impl AccountStore {
         item_id: ItemId,
     ) -> Result<Vec<ItemRecord>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.item_ancestry(account, connection_id, item_id)).await
+        queue
+            .call(move |db| db.item_ancestry(account, connection_id, item_id))
+            .await
     }
 
     /// Resolves the item currently bound to a content version (live item
@@ -1058,7 +1657,9 @@ impl AccountStore {
         version_id: VersionId,
     ) -> Result<Option<ItemRecord>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.item_for_version(account, connection_id, version_id)).await
+        queue
+            .call(move |db| db.item_for_version(account, connection_id, version_id))
+            .await
     }
 
     pub async fn list_children(
@@ -1073,13 +1674,150 @@ impl AccountStore {
             .await
     }
 
+    // ---- path agreement mirror ---------------------------------
+
+    /// Inserts the local mirror of one shared path-agreement record. CAS on
+    /// absence: a row that already exists is never overwritten here and
+    /// reports `RevisionMismatch { expected: 0, actual: stored }` (revision 0
+    /// means absent; records start at 1). The row key is
+    /// `path_agreement::path_hash(row.path)`; the write rejects a record whose
+    /// path, hash, revision or stable binding disagrees with the row or the
+    /// connection. Absence of a row is never a deletion: an agreed Hub
+    /// deletion is a row whose record carries the agreed-deleted state, while
+    /// a never-uploaded path has no row at all.
+    pub async fn insert_path_agreement(
+        &self,
+        row: PathAgreementRow,
+    ) -> Result<PathAgreementWorkRow, StateError> {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| db.insert_path_agreement(account, &row))
+            .await
+    }
+
+    /// CAS-updates one mirror row to a new record state. `expected_revision`
+    /// is the locally stored revision the update is based on; a stale or
+    /// absent row is rejected with `RevisionMismatch` (absent rows report
+    /// actual 0). The exact path and the full stable binding (including the
+    /// catalog root) must match the stored record, and the shared record
+    /// revision only moves forward — a stale or regressing record is refused
+    /// (`InvalidState`). Remote validator and staging evidence may move
+    /// without a record change; a byte-identical replay rewrites nothing.
+    pub async fn update_path_agreement(
+        &self,
+        row: PathAgreementRow,
+        expected_revision: u64,
+    ) -> Result<PathAgreementWorkRow, StateError> {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| db.update_path_agreement(account, &row, expected_revision))
+            .await
+    }
+
+    /// CAS-updates only the local projection of `pending.manual_action` at
+    /// the current shared revision. The exact path, binding, pending
+    /// transition and every other record field must match the stored record;
+    /// shared-record writes continue to use [`Self::update_path_agreement`].
+    pub async fn project_path_agreement_manual_action(
+        &self,
+        row: PathAgreementRow,
+        expected_revision: u64,
+    ) -> Result<PathAgreementWorkRow, StateError> {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| {
+                db.project_path_agreement_manual_action(account, &row, expected_revision)
+            })
+            .await
+    }
+
+    /// The mirror row of one exact path, if this device has one. A missing
+    /// row is never read as a deletion (see [`Self::insert_path_agreement`]).
+    pub async fn path_agreement(
+        &self,
+        connection_id: ConnectionId,
+        path: OrdinaryPath,
+    ) -> Result<Option<PathAgreementWorkRow>, StateError> {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| db.path_agreement(account, connection_id, &path))
+            .await
+    }
+
+    /// One connection's mirror rows in the stable `path_hash` keyset order.
+    /// `after` is a pure ordered position (the last hash of the previous
+    /// page), `limit` is 1..=200, and a short page ends the listing.
+    pub async fn list_path_agreements(
+        &self,
+        connection_id: ConnectionId,
+        after: Option<Sha256Digest>,
+        limit: u32,
+    ) -> Result<Vec<PathAgreementWorkRow>, StateError> {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| db.list_path_agreements(account, connection_id, after, limit))
+            .await
+    }
+
+    /// The mirror rows whose record still carries an unfinished pending
+    /// transition (with its durable operation identity), oldest first — the
+    /// pending-only health/scheduling view. These paths never report up to
+    /// date until their transition settles.
+    pub async fn list_pending_path_agreements(
+        &self,
+        connection_id: ConnectionId,
+        limit: u32,
+    ) -> Result<Vec<PathAgreementWorkRow>, StateError> {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| db.list_pending_path_agreements(account, connection_id, limit))
+            .await
+    }
+
+    /// The oldest pending transitions that carry an exact user manual action.
+    /// Filtering, `(created_at_ms, path_hash)` ordering and the bound all run
+    /// in SQLite, so status projection never walks settled or automatic rows.
+    pub async fn list_pending_manual_path_agreements(
+        &self,
+        connection_id: ConnectionId,
+        limit: u32,
+    ) -> Result<Vec<PathAgreementWorkRow>, StateError> {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| db.list_pending_manual_path_agreements(account, connection_id, limit))
+            .await
+    }
+
+    /// Reads the manual page and allocates its observation revision in the
+    /// same worker job. Delaying delivery of this reply cannot reorder the
+    /// observation behind a later database read.
+    pub async fn observed_pending_manual_path_agreements(
+        &self,
+        connection_id: ConnectionId,
+        limit: u32,
+    ) -> Result<(Vec<PathAgreementWorkRow>, u64), StateError> {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| {
+                let rows = db.list_pending_manual_path_agreements(account, connection_id, limit)?;
+                let revision = crate::worker::next_status_observation_revision();
+                Ok((rows, revision))
+            })
+            .await
+    }
+
     // ---- probe created-key journal ------------------------------
 
     /// Reserves the exact key a probe run may create, before any external
     /// create effect.
-    pub async fn reserve_probe_key(&self, record: ProbeKeyRecord) -> Result<ProbeKeyRecord, StateError> {
+    pub async fn reserve_probe_key(
+        &self,
+        record: ProbeKeyRecord,
+    ) -> Result<ProbeKeyRecord, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.reserve_probe_key(account, &record)).await
+        queue
+            .call(move |db| db.reserve_probe_key(account, &record))
+            .await
     }
 
     pub async fn set_probe_key_state(
@@ -1133,6 +1871,26 @@ impl AccountStore {
 
     // ---- settings and retention ---------------------------------
 
+    /// Writes account settings only while the caller's activation admission is
+    /// current inside the primary worker. `Ok(None)` means no durable mutation.
+    pub async fn set_settings_if<F>(
+        &self,
+        scope_id: String,
+        value: serde_json::Value,
+        expected_revision: Option<u64>,
+        admitted: F,
+    ) -> Result<Option<SettingsRow>, StateError>
+    where
+        F: FnOnce() -> bool + Send + 'static,
+    {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| {
+                db.set_settings_if(account, &scope_id, &value, expected_revision, admitted)
+            })
+            .await
+    }
+
     pub async fn set_settings(
         &self,
         scope_id: String,
@@ -1147,11 +1905,16 @@ impl AccountStore {
 
     pub async fn settings(&self, scope_id: String) -> Result<Option<SettingsRow>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.settings(Some(account), &scope_id)).await
+        queue
+            .call(move |db| db.settings(Some(account), &scope_id))
+            .await
     }
 
     /// Read-only retained reference accounting; no deletion method exists.
-    pub async fn retention_snapshot(&self, connection_id: ConnectionId) -> Result<RetentionSnapshot, StateError> {
+    pub async fn retention_snapshot(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<RetentionSnapshot, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
         queue
             .call(move |db| db.retention_snapshot(account, connection_id))
@@ -1171,7 +1934,9 @@ impl AccountStore {
         limit: u32,
     ) -> Result<Vec<OutboxWorkRow>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.list_outbox_rows(account, connection_id, after, limit)).await
+        queue
+            .call(move |db| db.list_outbox_rows(account, connection_id, after, limit))
+            .await
     }
 
     /// Unfinished journaled local actions with their durable creation
@@ -1184,7 +1949,9 @@ impl AccountStore {
         limit: u32,
     ) -> Result<Vec<ActionWorkRow>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.list_action_rows(account, connection_id, after, limit)).await
+        queue
+            .call(move |db| db.list_action_rows(account, connection_id, after, limit))
+            .await
     }
 
     /// Transfer journal rows still unfinished, with their durable creation
@@ -1197,7 +1964,9 @@ impl AccountStore {
         limit: u32,
     ) -> Result<Vec<TransferWorkRow>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.list_transfer_rows(account, connection_id, after, limit)).await
+        queue
+            .call(move |db| db.list_transfer_rows(account, connection_id, after, limit))
+            .await
     }
 
     /// Records the real failure classification and text captured at a failure
@@ -1214,7 +1983,14 @@ impl AccountStore {
         let (account, queue) = (self.account, self.queue.clone());
         queue
             .call(move |db| {
-                db.record_work_error(account, connection_id, kind, work_id, &error_code, &error_detail)
+                db.record_work_error(
+                    account,
+                    connection_id,
+                    kind,
+                    work_id,
+                    &error_code,
+                    &error_detail,
+                )
             })
             .await
     }
@@ -1229,7 +2005,9 @@ impl AccountStore {
         work_id: uuid::Uuid,
     ) -> Result<(), StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.clear_work_error(account, connection_id, kind, work_id)).await
+        queue
+            .call(move |db| db.clear_work_error(account, connection_id, kind, work_id))
+            .await
     }
 
     /// The recorded failure of one work item, if it is currently failed. A
@@ -1242,14 +2020,27 @@ impl AccountStore {
         work_id: uuid::Uuid,
     ) -> Result<Option<WorkErrorRow>, StateError> {
         let (account, queue) = (self.account, self.queue.clone());
-        queue.call(move |db| db.work_error(account, connection_id, kind, work_id)).await
+        queue
+            .call(move |db| db.work_error(account, connection_id, kind, work_id))
+            .await
     }
 }
 
 // Convenience constructors used by tests and callers.
 impl ProbeKeyRecord {
-    pub fn reserved(run_id: GenerationId, connection_id: ConnectionId, setup_id: Option<SetupId>, key: String) -> Self {
-        Self { run_id, connection_id, setup_id, key, state: ProbeKeyState::Reserved }
+    pub fn reserved(
+        run_id: GenerationId,
+        connection_id: ConnectionId,
+        setup_id: Option<SetupId>,
+        key: String,
+    ) -> Self {
+        Self {
+            run_id,
+            connection_id,
+            setup_id,
+            key,
+            state: ProbeKeyState::Reserved,
+        }
     }
 }
 
@@ -1279,5 +2070,315 @@ impl OutboxEntry {
             retry_class: RetryClass::None,
             next_attempt_at_ms: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hfdrive_core::ids::WorkspaceId;
+    use hfdrive_core::storage::{
+        BucketBinding, BucketId, BucketName, DriveBinding, Namespace, OwnerId, OwnerKind,
+        RemotePrefix,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[tokio::test]
+    async fn activation_change_after_enqueue_prevents_registry_mutation() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            StateStore::open(crate::StatePaths::new(directory.path().to_path_buf()))
+                .await
+                .unwrap(),
+        );
+        let account = AccountKey::from_subject("https://huggingface.co", "queued-activation");
+        state
+            .record_account(AccountRecord {
+                account_key: account,
+                issuer: "https://huggingface.co".to_owned(),
+                subject: "queued-activation".to_owned(),
+                namespace: "test-user".to_owned(),
+                credential_ref: CredentialRef("oauth.cred".to_owned()),
+                auth_epoch: 1,
+                status: AccountStatus::Active,
+            })
+            .await
+            .unwrap();
+        let reservation = state
+            .reserve_setup(SetupDraft {
+                operation_id: OperationId::new(),
+                account_key: account,
+                binding: DriveBinding {
+                    account_key: account,
+                    workspace_id: WorkspaceId::new(),
+                    bucket: BucketBinding {
+                        bucket_id: BucketId::new("queued-activation-bucket".to_owned()).unwrap(),
+                        bucket_name: BucketName::new("queued-activation".to_owned()).unwrap(),
+                        owner_id: OwnerId::new("queued-activation-owner".to_owned()).unwrap(),
+                        owner_kind: OwnerKind::Personal,
+                        owner_namespace: Namespace::new("test-user".to_owned()).unwrap(),
+                    },
+                    prefix: RemotePrefix::workspace(),
+                },
+                initialize: false,
+            })
+            .await
+            .unwrap();
+        let preview_id = SetupId::new();
+        let root = directory.path().join("root");
+        state
+            .attach_setup_preview(
+                reservation.setup_id,
+                serde_json::json!({"preview_id": preview_id.to_string()}),
+                root.clone(),
+                ConnectionMode::ReadOnly,
+            )
+            .await
+            .unwrap();
+
+        // Hold the worker with the mutation queued behind it, then model the
+        // activation revision changing before the worker is released.
+        let queue = state.queue();
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker_queue = queue.clone();
+        let blocker = tokio::spawn(async move {
+            blocker_queue
+                .call(move |_| {
+                    let _ = reached_tx.send(());
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .await
+        });
+        reached_rx.await.unwrap();
+        let admitted = Arc::new(AtomicBool::new(true));
+        let finalize_admitted = admitted.clone();
+        let finalize_state = state.clone();
+        let finalize_root = root.clone();
+        let finalize = tokio::spawn(async move {
+            finalize_state
+                .finalize_setup_preview(
+                    reservation.setup_id,
+                    preview_id,
+                    finalize_root,
+                    ConnectionMode::ReadOnly,
+                    0,
+                    move || finalize_admitted.load(Ordering::Acquire),
+                )
+                .await
+        });
+        while queue.capacity() == crate::worker::QUEUE_BOUND {
+            tokio::task::yield_now().await;
+        }
+        admitted.store(false, Ordering::Release);
+        release_tx.send(()).unwrap();
+
+        assert!(finalize.await.unwrap().unwrap().is_none());
+        blocker.await.unwrap().unwrap();
+        let account_store = state.open_account(account).await.unwrap();
+        assert!(
+            account_store
+                .get_connection(reservation.connection_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the displaced request changes no account connection"
+        );
+        assert_eq!(
+            state
+                .get_setup(reservation.setup_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            SetupStatus::Active
+        );
+        drop(account_store);
+        drop(queue);
+        Arc::try_unwrap(state).ok().unwrap().close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn canceled_runtime_mutation_waiter_cannot_release_queued_write_permit() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateStore::open(crate::StatePaths::new(directory.path().to_path_buf()))
+            .await
+            .unwrap();
+        let queue = state.queue();
+
+        // Keep the writer queued, then cancel only its async waiter. The job
+        // itself must later acquire and retain the write permit in the worker.
+        let (blocker_reached_tx, blocker_reached_rx) = tokio::sync::oneshot::channel();
+        let (release_blocker_tx, release_blocker_rx) = std::sync::mpsc::channel();
+        let blocker_queue = queue.clone();
+        let blocker = tokio::spawn(async move {
+            blocker_queue
+                .call(move |_| {
+                    let _ = blocker_reached_tx.send(());
+                    release_blocker_rx.recv().unwrap();
+                    Ok(())
+                })
+                .await
+        });
+        blocker_reached_rx.await.unwrap();
+        let (write_entered_tx, write_entered_rx) = tokio::sync::oneshot::channel();
+        let (finish_write_tx, finish_write_rx) = std::sync::mpsc::channel();
+        let writer_queue = queue.clone();
+        let writer = tokio::spawn(async move {
+            writer_queue
+                .call_runtime_release(move |_| {
+                    let _ = write_entered_tx.send(());
+                    finish_write_rx.recv().unwrap();
+                    Ok(())
+                })
+                .await
+        });
+        while queue.capacity() == crate::worker::QUEUE_BOUND {
+            tokio::task::yield_now().await;
+        }
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        release_blocker_tx.send(()).unwrap();
+        write_entered_rx.await.unwrap();
+
+        // Polling is deterministic: the worker has announced that it is inside
+        // the mutation. A read permit must remain unavailable until that job
+        // releases the guard, even though its original waiter was cancelled.
+        let mut read = Box::pin(acquire_runtime_release_permit());
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        assert!(Future::poll(read.as_mut(), &mut context).is_pending());
+        finish_write_tx.send(()).unwrap();
+        let permit = read.await;
+        drop(permit);
+
+        blocker.await.unwrap().unwrap();
+        drop(queue);
+        state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ordered_observations_return_setup_and_paired_counts() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateStore::open(crate::StatePaths::new(directory.path().to_path_buf()))
+            .await
+            .unwrap();
+        let account = AccountKey::from_subject("https://huggingface.co", "ordered-observations");
+        state
+            .record_account(AccountRecord {
+                account_key: account,
+                issuer: "https://huggingface.co".to_owned(),
+                subject: "ordered-observations".to_owned(),
+                namespace: "test-user".to_owned(),
+                credential_ref: CredentialRef("oauth.cred".to_owned()),
+                auth_epoch: 1,
+                status: AccountStatus::Active,
+            })
+            .await
+            .unwrap();
+        let reservation = state
+            .reserve_setup(SetupDraft {
+                operation_id: OperationId::new(),
+                account_key: account,
+                binding: DriveBinding {
+                    account_key: account,
+                    workspace_id: WorkspaceId::new(),
+                    bucket: BucketBinding {
+                        bucket_id: BucketId::new("ordered-observations-bucket".to_owned()).unwrap(),
+                        bucket_name: BucketName::new("ordered-observations".to_owned()).unwrap(),
+                        owner_id: OwnerId::new("ordered-observations-owner".to_owned()).unwrap(),
+                        owner_kind: OwnerKind::Personal,
+                        owner_namespace: Namespace::new("test-user".to_owned()).unwrap(),
+                    },
+                    prefix: RemotePrefix::workspace(),
+                },
+                initialize: false,
+            })
+            .await
+            .unwrap();
+        let root = directory.path().join("root");
+        state
+            .attach_setup_preview(
+                reservation.setup_id,
+                serde_json::json!({
+                    "preview_id": SetupId::new().to_string(),
+                    "visibility": "private",
+                }),
+                root.clone(),
+                ConnectionMode::ReadOnly,
+            )
+            .await
+            .unwrap();
+        state.finalize_setup(reservation.setup_id).await.unwrap();
+        let account_store = state.open_account(account).await.unwrap();
+
+        let (setup, setup_revision) = state
+            .observed_setup_by_connection(reservation.connection_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            setup.unwrap().preview_json.unwrap()["visibility"],
+            "private"
+        );
+        let (work, storage, counts_revision) = account_store
+            .observed_aggregate_counts(reservation.connection_id)
+            .await
+            .unwrap();
+        assert_eq!(work, ConnectionWorkCounts::default());
+        assert_eq!(storage, ConnectionStorageCounts::default());
+        assert!(counts_revision > setup_revision);
+
+        state
+            .attach_setup_preview(
+                reservation.setup_id,
+                serde_json::json!({
+                    "preview_id": SetupId::new().to_string(),
+                    "visibility": "public",
+                }),
+                root,
+                ConnectionMode::ReadOnly,
+            )
+            .await
+            .unwrap();
+        let (setup, latest_revision) = state
+            .observed_setup_by_connection(reservation.connection_id)
+            .await
+            .unwrap();
+        assert_eq!(setup.unwrap().preview_json.unwrap()["visibility"], "public");
+        assert!(latest_revision > counts_revision);
+
+        // Cold targeted and full status projections use independent workers.
+        // Hold their shared account reader, poll both into the FIFO wait order,
+        // then release: read-and-stamp order must match observation order.
+        let cold_state = StateStore::open(crate::StatePaths::new(directory.path().to_path_buf()))
+            .await
+            .unwrap();
+        let cold_account = cold_state.open_account(account).await.unwrap();
+        let (targeted_revision, full_revision) = {
+            let reader = crate::worker::aggregate_reader(account);
+            let permit = reader.lock_owned().await;
+            let targeted = account_store.observed_aggregate_counts(reservation.connection_id);
+            tokio::pin!(targeted);
+            let full = cold_account.observed_aggregate_counts(reservation.connection_id);
+            tokio::pin!(full);
+            let waker = std::task::Waker::noop();
+            let mut context = std::task::Context::from_waker(waker);
+            assert!(Future::poll(targeted.as_mut(), &mut context).is_pending());
+            assert!(Future::poll(full.as_mut(), &mut context).is_pending());
+            drop(permit);
+            let (targeted, full) = tokio::join!(targeted, full);
+            (targeted.unwrap().2, full.unwrap().2)
+            // Both pinned futures are dropped here, before either account.
+        };
+        assert!(targeted_revision < full_revision);
+        drop(cold_account);
+        cold_state.close().await.unwrap();
+
+        drop(account_store);
+        state.close().await.unwrap();
     }
 }

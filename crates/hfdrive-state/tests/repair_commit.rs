@@ -14,10 +14,11 @@ use hfdrive_state::{
 };
 
 /// Builds one connected connection whose config carries `root_item_id`.
-async fn connected_connection(store: &StateStore, key: hfdrive_core::ids::AccountKey, s3_ref: &str) -> (
-    hfdrive_core::ids::ConnectionId,
-    serde_json::Value,
-) {
+async fn connected_connection(
+    store: &StateStore,
+    key: hfdrive_core::ids::AccountKey,
+    s3_ref: &str,
+) -> (hfdrive_core::ids::ConnectionId, serde_json::Value) {
     let setup = store
         .reserve_setup(SetupDraft {
             operation_id: OperationId::new(),
@@ -42,7 +43,10 @@ async fn connected_connection(store: &StateStore, key: hfdrive_core::ids::Accoun
         .await
         .unwrap();
     store.finalize_setup(setup.setup_id).await.unwrap();
-    (setup.connection_id, serde_json::json!({ "root_item_id": root_item.to_string() }))
+    (
+        setup.connection_id,
+        serde_json::json!({ "root_item_id": root_item.to_string() }),
+    )
 }
 
 fn evidence(connection: hfdrive_core::ids::ConnectionId, marker: &str) -> serde_json::Value {
@@ -56,7 +60,9 @@ fn evidence(connection: hfdrive_core::ids::ConnectionId, marker: &str) -> serde_
 #[tokio::test]
 async fn guarded_commit_moves_reference_and_evidence_together() {
     let tmp = tempfile::tempdir().unwrap();
-    let store = StateStore::open(StatePaths::new(tmp.path().to_path_buf())).await.unwrap();
+    let store = StateStore::open(StatePaths::new(tmp.path().to_path_buf()))
+        .await
+        .unwrap();
     let key = account_key();
     store.record_account(account_record(key)).await.unwrap();
     let (connection, root_config) = connected_connection(&store, key, "s3-old.hfdcred").await;
@@ -86,7 +92,10 @@ async fn guarded_commit_moves_reference_and_evidence_together() {
         })
         .await
         .unwrap();
-    account.bump_observation(connection, dirty_item, Some(7)).await.unwrap();
+    account
+        .bump_observation(connection, dirty_item, Some(7))
+        .await
+        .unwrap();
 
     let fresh = evidence(connection, "fresh");
     let updated = store
@@ -100,26 +109,44 @@ async fn guarded_commit_moves_reference_and_evidence_together() {
         .unwrap()
         .expect("the guarded commit must succeed against the observed reference");
 
-    assert_eq!(updated.credential_ref, Some(CredentialRef("s3-repair-1".to_owned())));
+    assert_eq!(
+        updated.credential_ref,
+        Some(CredentialRef("s3-repair-1".to_owned()))
+    );
     assert_eq!(updated.probe_evidence_json, Some(fresh));
     let record = account.get_connection(connection).await.unwrap().unwrap();
     assert_eq!(record.s3_ref, Some(CredentialRef("s3-repair-1".to_owned())));
     // Root, workspace, mode and config are never part of a credential repair.
-    assert_eq!(record.root_path, std::path::PathBuf::from("C:\\hfdrive-repair-target"));
+    assert_eq!(
+        record.root_path,
+        std::path::PathBuf::from("C:\\hfdrive-repair-target")
+    );
     assert_eq!(record.mode, ConnectionMode::Writable);
-    assert_eq!(record.config_json.get("root_item_id"), root_config.get("root_item_id"));
+    assert_eq!(
+        record.config_json.get("root_item_id"),
+        root_config.get("root_item_id")
+    );
     // Pending work and dirty observations survive untouched.
     let pending = account.list_outbox(connection, None, 10).await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].item_id, Some(dirty_item));
-    assert!(account.observation(connection, dirty_item).await.unwrap().unwrap().dirty);
+    assert!(
+        account
+            .observation(connection, dirty_item)
+            .await
+            .unwrap()
+            .unwrap()
+            .dirty
+    );
     store.close().await.unwrap();
 }
 
 #[tokio::test]
 async fn lost_guard_race_commits_nothing() {
     let tmp = tempfile::tempdir().unwrap();
-    let store = StateStore::open(StatePaths::new(tmp.path().to_path_buf())).await.unwrap();
+    let store = StateStore::open(StatePaths::new(tmp.path().to_path_buf()))
+        .await
+        .unwrap();
     let key = account_key();
     store.record_account(account_record(key)).await.unwrap();
     let (connection, _) = connected_connection(&store, key, "s3-old.hfdcred").await;
@@ -147,13 +174,29 @@ async fn lost_guard_race_commits_nothing() {
         )
         .await
         .unwrap();
-    assert!(loser.is_none(), "the lost race must report itself, not commit");
+    assert!(
+        loser.is_none(),
+        "the lost race must report itself, not commit"
+    );
     let account = store.open_account(key).await.unwrap();
     let record = account.get_connection(connection).await.unwrap().unwrap();
-    assert_eq!(record.s3_ref, Some(CredentialRef("s3-concurrent.hfdcred".to_owned())));
-    let setup = store.get_setup_by_connection(connection).await.unwrap().unwrap();
-    assert_eq!(setup.credential_ref, Some(CredentialRef("s3-concurrent.hfdcred".to_owned())));
-    assert_eq!(setup.probe_evidence_json, Some(evidence(connection, "concurrent")));
+    assert_eq!(
+        record.s3_ref,
+        Some(CredentialRef("s3-concurrent.hfdcred".to_owned()))
+    );
+    let setup = store
+        .get_setup_by_connection(connection)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        setup.credential_ref,
+        Some(CredentialRef("s3-concurrent.hfdcred".to_owned()))
+    );
+    assert_eq!(
+        setup.probe_evidence_json,
+        Some(evidence(connection, "concurrent"))
+    );
     store.close().await.unwrap();
 }
 
@@ -162,7 +205,9 @@ async fn repair_commit_survives_reopen() {
     let tmp = tempfile::tempdir().unwrap();
     let key = account_key();
     {
-        let store = StateStore::open(StatePaths::new(tmp.path().to_path_buf())).await.unwrap();
+        let store = StateStore::open(StatePaths::new(tmp.path().to_path_buf()))
+            .await
+            .unwrap();
         store.record_account(account_record(key)).await.unwrap();
         let (connection, _) = connected_connection(&store, key, "s3-old.hfdcred").await;
         store
@@ -176,16 +221,25 @@ async fn repair_commit_survives_reopen() {
             .unwrap();
         store.close().await.unwrap();
     }
-    let reopened = StateStore::open(StatePaths::new(tmp.path().to_path_buf())).await.unwrap();
+    let reopened = StateStore::open(StatePaths::new(tmp.path().to_path_buf()))
+        .await
+        .unwrap();
     let account = reopened.open_account(key).await.unwrap();
     let connections = account.list_connections().await.unwrap();
-    let record = account.get_connection(connections[0].connection_id).await.unwrap().unwrap();
+    let record = account
+        .get_connection(connections[0].connection_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(record.s3_ref, Some(CredentialRef("s3-repair-1".to_owned())));
     let setup = reopened
         .get_setup_by_connection(record.connection_id)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(setup.probe_evidence_json, Some(evidence(record.connection_id, "fresh")));
+    assert_eq!(
+        setup.probe_evidence_json,
+        Some(evidence(record.connection_id, "fresh"))
+    );
     reopened.close().await.unwrap();
 }
