@@ -228,7 +228,9 @@ function Get-HfDrivePackageByIdentityName {
 }
 
 function Get-HfDriveProviderProcess {
-    return @(Get-Process -Name 'hfdrive-provider' -ErrorAction SilentlyContinue)
+    # PowerShell unrolls returned arrays; preserve the collection so `.Count`
+    # is valid for zero, one, or multiple provider processes under strict mode.
+    return , @(Get-Process -Name 'hfdrive-provider' -ErrorAction SilentlyContinue)
 }
 
 function Wait-HfDriveProviderExit {

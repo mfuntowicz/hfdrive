@@ -1,3 +1,4 @@
+using HfDrive.Desktop.Services;
 using HfDrive.Protocol;
 
 namespace HfDrive.Desktop.ViewModels;
@@ -62,9 +63,8 @@ public sealed partial class ConnectionViewModel
 
     public string RootPathDisplay => Status.RootPath;
 
-    /// <summary>Bucket and managed location as shown on the connection card.</summary>
-    public string LocationText =>
-        $"{Status.Bucket.Namespace}/{Status.Bucket.Name} · managed folder {Status.Prefix}";
+    /// <summary>Bucket web page as shown on the connection card.</summary>
+    public string LocationText => BucketWebUrl.For(Status.Bucket);
 
     public string CountsText =>
         $"{Status.PendingFiles} pending · {Status.DirtyFiles} local changes · {Status.ConflictFiles} conflicts · {Status.OnlineOnlyFiles} online-only · {Status.PinnedFiles} pinned";

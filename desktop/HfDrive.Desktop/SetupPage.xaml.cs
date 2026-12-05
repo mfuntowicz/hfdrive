@@ -13,7 +13,8 @@ namespace HfDrive.Desktop;
 /// Compact four-stage setup form. All displayed values come from observed
 /// provider responses; the page only collects the short-lived wizard input.
 /// Credential fields are cleared the moment they are read and passed once to
-/// <see cref="SetupViewModel.ContinueAsync"/>; the DPAPI ciphertext is never
+/// <see cref="SetupViewModel.ContinueAsync"/> or
+/// <see cref="SetupViewModel.RepairStorageAsync"/>; the DPAPI ciphertext is never
 /// displayed here. The folder picker is a native picker owned by
 /// <see cref="App.DesktopWindow"/>; manual path entry always remains available.
 /// </summary>
@@ -68,7 +69,7 @@ public sealed partial class SetupPage : Page
                 // Publication credentials are only needed while writable access
                 // is being set up; drop any typed values as soon as that changes.
                 if (ViewModel.IsCredentialsVisible != Visibility.Visible)
-                    ClearCredentialFields();
+                    ClearSetupCredentialFields();
                 break;
             case nameof(SetupViewModel.CreationErrorText):
                 if (ViewModel.HasCreationError)
@@ -177,7 +178,8 @@ public sealed partial class SetupPage : Page
     /// Single primary action: reads the credential fields (when present),
     /// clears them immediately, then hands the values to the view model's
     /// ContinueAsync exactly once. The primary label carries the current
-    /// meaning: Sign in / Continue / Check &amp; review / Connect / Open HF Drive.
+    /// meaning: Sign in / Continue / Check &amp; review / Enable HFDrive /
+    /// Connect / Open HF Drive.
     /// </summary>
     private async void OnPrimaryClick(object sender, RoutedEventArgs e)
     {
@@ -187,7 +189,7 @@ public sealed partial class SetupPage : Page
         string secretKey = S3SecretKeyBox.Password;
         // Clear before any await: immutable strings cannot be guaranteed
         // erased, so their lifetime is only minimized, never lengthened.
-        ClearCredentialFields();
+        ClearSetupCredentialFields();
 
         try
         {
@@ -196,6 +198,26 @@ public sealed partial class SetupPage : Page
         catch (Exception ex)
         {
             ViewModel.ErrorText = $"Setup could not continue: {ex.Message}";
+        }
+    }
+
+    /// <summary>Stages and verifies replacement keys on the selected existing drive.</summary>
+    private async void OnRepairStorageClick(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel?.SelectedRepairConnection is not { Status: { } target }) return;
+
+        string keyId = RepairKeyIdBox.Text;
+        string secretKey = RepairSecretKeyBox.Password;
+        ClearRepairCredentialFields();
+        try
+        {
+            Task repair = ViewModel.RepairStorageAsync(target, keyId, secretKey);
+            keyId = secretKey = string.Empty;
+            await repair;
+        }
+        catch (Exception ex)
+        {
+            ViewModel.ErrorText = $"Storage credential repair could not continue: {ex.Message}";
         }
     }
 
@@ -233,7 +255,19 @@ public sealed partial class SetupPage : Page
 
     private void ClearCredentialFields()
     {
+        ClearSetupCredentialFields();
+        ClearRepairCredentialFields();
+    }
+
+    private void ClearSetupCredentialFields()
+    {
         S3KeyIdBox.Text = string.Empty;
         S3SecretKeyBox.Password = string.Empty;
+    }
+
+    private void ClearRepairCredentialFields()
+    {
+        RepairKeyIdBox.Text = string.Empty;
+        RepairSecretKeyBox.Password = string.Empty;
     }
 }

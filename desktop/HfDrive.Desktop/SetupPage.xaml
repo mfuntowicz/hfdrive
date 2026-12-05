@@ -147,6 +147,42 @@
                       ZoomMode="Disabled">
             <StackPanel Spacing="16" MaxWidth="620" HorizontalAlignment="Stretch">
 
+                <!-- Replace keys on a drive that is already connected. This is
+                     independent of Add Drive: it reuses the selected drive's
+                     reservation and never creates another local root. -->
+                <ContentControl IsEnabled="{x:Bind ViewModel.CanEdit, Mode=OneWay}"
+                                HorizontalContentAlignment="Stretch"
+                                Visibility="{x:Bind ViewModel.IsRepairVisible, Mode=OneWay}">
+                    <Border Style="{StaticResource CardBorderStyle}">
+                        <StackPanel Spacing="10">
+                            <TextBlock Text="Replace storage access keys"
+                                       Style="{StaticResource BodyStrongTextBlockStyle}" />
+                            <TextBlock Text="Select a writable connected drive. HF Drive protects and stages the new pair, then verifies it on that same drive without creating another connection or changing its folder."
+                                       TextWrapping="Wrap" Opacity="0.8" />
+                            <ComboBox Header="Writable connected drive"
+                                      HorizontalAlignment="Stretch"
+                                      ItemsSource="{x:Bind ViewModel.RepairConnections, Mode=OneWay}"
+                                      SelectedItem="{x:Bind ViewModel.SelectedRepairConnection, Mode=TwoWay}"
+                                      DisplayMemberPath="TitleDisplay" />
+                            <TextBox x:Name="RepairKeyIdBox"
+                                     Header="Replacement access key ID"
+                                     HorizontalAlignment="Stretch" />
+                            <PasswordBox x:Name="RepairSecretKeyBox"
+                                         Header="Replacement secret access key"
+                                         HorizontalAlignment="Stretch" />
+                            <Button Content="Replace and verify keys"
+                                    HorizontalAlignment="Left"
+                                    IsEnabled="{x:Bind ViewModel.RepairActionEnabled, Mode=OneWay}"
+                                    Click="OnRepairStorageClick" />
+                            <TextBlock Text="{x:Bind ViewModel.RepairStatusText, Mode=OneWay}"
+                                       TextWrapping="Wrap"
+                                       AutomationProperties.LiveSetting="Polite" />
+                            <TextBlock Text="The fields are cleared before the request starts. The existing pair remains active until verification succeeds."
+                                       TextWrapping="Wrap" Opacity="0.8" />
+                        </StackPanel>
+                    </Border>
+                </ContentControl>
+
                 <!-- Global state: error, provider retry, login instructions.
                      The login panel is deliberately global so the device-code
                      alternative is available on the Folder &amp; access step too. -->
@@ -196,7 +232,7 @@
                     </StackPanel>
                 </InfoBar>
 
-                    <!-- Probe outputs: expandable, never normal body. -->
+                    <!-- Storage capability evidence from connect: expandable, never normal body. -->
                     <Expander HorizontalAlignment="Stretch"
                               IsExpanded="False"
                               Visibility="{x:Bind ViewModel.StorageCheckDetailsVisibility, Mode=OneWay}"
@@ -308,11 +344,6 @@
                                 <ProgressRing IsActive="{x:Bind ViewModel.IsBucketsLoading, Mode=OneWay}"
                                               Width="20" Height="20" />
                             </StackPanel>
-                            <ComboBox Header="Drive source"
-                                      HorizontalAlignment="Stretch"
-                                      ItemsSource="{x:Bind ViewModel.SourceChoices, Mode=OneWay}"
-                                      SelectedItem="{x:Bind ViewModel.SelectedSource, Mode=TwoWay}"
-                                      DisplayMemberPath="Display" />
                         </StackPanel>
                     </Border>
 
@@ -348,26 +379,18 @@
                         </StackPanel>
                     </Expander>
 
-                    <!-- Advanced: drive source and prefix. -->
+                    <!-- Technical identity details. -->
                     <Expander HorizontalAlignment="Stretch"
                               IsExpanded="False"
-                              Header="Drive location &amp; details">
+                              Header="Technical identity">
                         <StackPanel Spacing="10">
-                            <TextBlock Text="A new drive uses a separate location inside your bucket. Existing bucket files aren't imported or changed."
+                            <TextBlock Text="HF Drive keeps its bookkeeping under .hfdrive/ in this bucket. Every other bucket path stays a user file at its ordinary key."
                                        TextWrapping="Wrap" Opacity="0.8" />
-                            <TextBox Header="Managed prefix inside the bucket"
-                                     HorizontalAlignment="Stretch"
-                                     Text="{x:Bind ViewModel.PrefixText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-                            <TextBlock Text="HF Drive manages this prefix; its raw bucket layout differs from your Explorer folders."
-                                       TextWrapping="Wrap"
-                                       Opacity="0.8" />
                             <TextBlock Text="{x:Bind ViewModel.WorkspaceIdText, Mode=OneWay}"
                                        TextWrapping="Wrap"
                                        IsTextSelectionEnabled="True"
                                        FontFamily="Consolas"
                                        FontSize="12" />
-                            <TextBlock Text="Technical identity"
-                                       Style="{StaticResource BodyStrongTextBlockStyle}" />
                             <TextBlock Text="{x:Bind ViewModel.SelectedOwnerIdentityText, Mode=OneWay}"
                                        TextWrapping="Wrap"
                                        IsTextSelectionEnabled="True"
@@ -411,14 +434,26 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- Publication credentials: only for writable connections,
-                         shown once write permission is granted. -->
+                    <Border Style="{StaticResource CardBorderStyle}">
+                        <StackPanel Spacing="6">
+                            <TextBlock Text="What Check &amp; review does"
+                                       Style="{StaticResource BodyStrongTextBlockStyle}" />
+                            <TextBlock Text="Review shows the bucket web page, the local folder and every planned action or collision. Storage capability checks run only after your final confirmation; their results appear under Storage check details."
+                                       TextWrapping="Wrap" Opacity="0.8" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- ══ Step 3: Review / Connected ═══════════════════════ -->
+                <StackPanel Spacing="12" Visibility="{x:Bind ViewModel.IsReviewStepVisible, Mode=OneWay}">
+                    <!-- Writable credentials are collected only after the read-only
+                         review and stored as part of the final consented action. -->
                     <Border Style="{StaticResource CardBorderStyle}"
                             Visibility="{x:Bind ViewModel.IsCredentialsVisible, Mode=OneWay}">
                         <StackPanel Spacing="10">
                             <TextBlock Text="Storage access keys"
                                        Style="{StaticResource BodyStrongTextBlockStyle}" />
-                            <TextBlock Text="Two-way sync needs an S3-compatible access key from Hugging Face. Its permissions may cover the whole bucket."
+                            <TextBlock Text="Two-way sync needs an S3-compatible access key from Hugging Face. Its permissions may cover the whole bucket. Preview did not require or use these keys."
                                        TextWrapping="Wrap" Opacity="0.8" />
                             <HyperlinkButton Content="How to get storage access keys"
                                              NavigateUri="https://huggingface.co/docs/hub/storage-buckets-s3"
@@ -434,18 +469,6 @@
                         </StackPanel>
                     </Border>
 
-                    <Border Style="{StaticResource CardBorderStyle}">
-                        <StackPanel Spacing="6">
-                            <TextBlock Text="What Check &amp; review does"
-                                       Style="{StaticResource BodyStrongTextBlockStyle}" />
-                            <TextBlock Text="Two-way checks upload temporary test data before you review. Failed checks block sync; uncertain test data may be retained for recovery."
-                                       TextWrapping="Wrap" Opacity="0.8" />
-                        </StackPanel>
-                    </Border>
-                </StackPanel>
-
-                <!-- ══ Step 3: Review / Connected ═══════════════════════ -->
-                <StackPanel Spacing="12" Visibility="{x:Bind ViewModel.IsReviewStepVisible, Mode=OneWay}">
                     <!-- Visibility-gated: shows only after the provider accepted
                          the connection. IsSuccessVisible is Visibility, so the
                          panel itself is wrapped rather than bound to IsOpen. -->
@@ -490,26 +513,35 @@
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
                                 </Grid.RowDefinitions>
                                 <TextBlock Text="Bucket" Opacity="0.7" />
                                 <TextBlock Grid.Column="1" Text="{x:Bind ViewModel.ReviewBucketText, Mode=OneWay}" TextWrapping="Wrap" />
-                                <TextBlock Grid.Row="1" Text="Location" Opacity="0.7" />
-                                <TextBlock Grid.Row="1" Grid.Column="1" Text="{x:Bind ViewModel.ReviewLocationText, Mode=OneWay}" TextWrapping="Wrap" />
+                                <TextBlock Grid.Row="1" Text="Web" Opacity="0.7" />
+                                <TextBlock Grid.Row="1" Grid.Column="1" Text="{x:Bind ViewModel.ReviewBucketUrlText, Mode=OneWay}" TextWrapping="Wrap" />
                                 <TextBlock Grid.Row="2" Text="Folder" Opacity="0.7" />
                                 <TextBlock Grid.Row="2" Grid.Column="1" Text="{x:Bind ViewModel.ReviewFolderText, Mode=OneWay}" TextWrapping="Wrap" />
                                 <TextBlock Grid.Row="3" Text="Access" Opacity="0.7" />
                                 <TextBlock Grid.Row="3" Grid.Column="1" Text="{x:Bind ViewModel.ReviewModeText, Mode=OneWay}" TextWrapping="Wrap" />
+                                <TextBlock Grid.Row="4" Text="Ordinary bucket files" Opacity="0.7" />
+                                <TextBlock Grid.Row="4" Grid.Column="1" Text="{x:Bind ViewModel.ReviewOrdinaryFilesText, Mode=OneWay}" TextWrapping="Wrap" />
                             </Grid>
                         </StackPanel>
                     </Border>
 
-                    <!-- Explicit initialization consent for new drives. -->
+                    <!-- Explicit public-bucket disclosure and consent. -->
                     <Border Style="{StaticResource CardBorderStyle}"
-                            Visibility="{x:Bind ViewModel.IsInitializeVisible, Mode=OneWay}">
-                        <CheckBox IsChecked="{x:Bind ViewModel.InitializeConsent, Mode=TwoWay}" HorizontalAlignment="Stretch">
-                            <TextBlock Text="Create an HF Drive workspace at this bucket location. Existing bucket files stay untouched."
-                                       TextWrapping="Wrap" />
-                        </CheckBox>
+                            Visibility="{x:Bind ViewModel.IsPublicHistoryConsentVisible, Mode=OneWay}">
+                        <StackPanel Spacing="10">
+                            <TextBlock Text="This bucket is public"
+                                       Style="{StaticResource BodyStrongTextBlockStyle}" />
+                            <TextBlock Text="Current files and retained history are accessible under the bucket's permissions. .hfdrive/ is not private storage. Credentials are never stored there."
+                                       TextWrapping="Wrap" Opacity="0.8" />
+                            <CheckBox IsChecked="{x:Bind ViewModel.PublicHistoryConsent, Mode=TwoWay}" HorizontalAlignment="Stretch">
+                                <TextBlock Text="I understand that current files and retained history stay accessible to anyone under this bucket's permissions."
+                                           TextWrapping="Wrap" />
+                            </CheckBox>
+                        </StackPanel>
                     </Border>
 
                     <!-- Explicit collision-handling consent, only when review is required. -->
@@ -559,13 +591,20 @@
                                     </ListView>
                                 </StackPanel>
                             </Expander>
-                            <CheckBox IsChecked="{x:Bind ViewModel.ReviewConsent, Mode=TwoWay}" HorizontalAlignment="Stretch">
+                            <CheckBox IsChecked="{x:Bind ViewModel.ReviewConsent, Mode=TwoWay}" HorizontalAlignment="Stretch"
+                                      Visibility="{x:Bind ViewModel.IsCollisionConsentVisible, Mode=OneWay}">
                                 <TextBlock Text="I've reviewed the collisions and agree to the proposed actions."
                                            TextWrapping="Wrap" />
                             </CheckBox>
                         </StackPanel>
                     </Border>
 
+
+                    <!-- Why the final action is unavailable, when it is. -->
+                    <TextBlock Text="{x:Bind ViewModel.FinalActionBlockedReason, Mode=OneWay}"
+                               TextWrapping="Wrap"
+                               Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                               Visibility="{x:Bind ViewModel.HasFinalActionBlockedReason, Mode=OneWay, Converter={StaticResource BoolToVisibility}}" />
 
                     <!-- Technical IDs and inspected records: expandable details. -->
                     <Expander HorizontalAlignment="Stretch"

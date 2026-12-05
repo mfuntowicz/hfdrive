@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using HfDrive.Desktop.Interop;
@@ -7,26 +8,9 @@ using HfDrive.Protocol;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using XamlVisibility = Microsoft.UI.Xaml.Visibility;
+using ProtocolVisibility = HfDrive.Protocol.Visibility;
 
 namespace HfDrive.Desktop.ViewModels;
-
-/// <summary>Which binding source the user selected on the inspection step.</summary>
-public enum SetupSource
-{
-    /// <summary>Attach to a managed drive that already exists at the prefix.</summary>
-    ExistingManagedDrive,
-
-    /// <summary>Initialize a new managed drive inside an empty prefix.</summary>
-    InitializeNewManagedDrive,
-}
-
-/// <summary>Combo-box entry for the binding source.</summary>
-public sealed class SourceChoice
-{
-    public required SetupSource Source { get; init; }
-    public required string Display { get; init; }
-    public required string Description { get; init; }
-}
 
 /// <summary>Combo-box entry for the connection access mode.</summary>
 public sealed class ModeChoice
@@ -36,7 +20,7 @@ public sealed class ModeChoice
     public required string Description { get; init; }
 }
 
-/// <summary>One probe check returned by <c>probe_storage</c>.</summary>
+/// <summary>One probe check from the capability evidence attached to <c>connect</c>.</summary>
 public sealed class ProbeCheckRow
 {
     public ProbeCheckRow(ProbeCheck check) => Check = check;
@@ -116,12 +100,12 @@ public sealed class InspectItemRow
 /// The setup wizard. Every value it shows comes from a real provider response
 /// (<c>get_status</c>, <c>list_owners</c>, <c>list_buckets</c>,
 /// <c>create_bucket</c>, <c>inspect_drive</c>, <c>begin_setup</c>,
-/// <c>set_publication_credentials</c>, <c>probe_storage</c>,
-/// <c>preview_connect</c>, <c>connect</c>). The only identifier this class
-/// generates is the workspace UUID required to initialize a new empty managed
-/// prefix, and that only happens after explicit user consent. No owner, bucket,
-/// workspace or connection identifier is invented, and no credential material
-/// is kept after the protected request is sent.
+/// <c>set_publication_credentials</c>, <c>preview_connect</c>, <c>connect</c>).
+/// The only identifier this class generates is the workspace UUID used when
+/// the inspection finds no existing workspace; it stays stable across
+/// refreshes. No owner, bucket, workspace or connection identifier is
+/// invented, and no credential material is kept after the protected request
+/// is sent.
 /// </summary>
 public sealed partial class SetupViewModel : ObservableObject, IDisposable
 {
@@ -132,35 +116,30 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
     private readonly MainViewModel _main;
     private readonly DispatcherQueue _dispatcher = DispatcherQueue.GetForCurrentThread();
     private readonly CancellationTokenSource _lifetime = new();
-    private readonly List<SourceChoice> _sourceChoices;
     private readonly List<ModeChoice> _modeChoices;
     private CancellationTokenSource? _ownersRequest;
     private CancellationTokenSource? _bucketsRequest;
     private CancellationTokenSource? _inspectRequest;
     private string? _accountKey;
     private bool _accountObserved;
-    private bool _settingPrefix;
     private bool _disposed;
     private bool _isContinuing;
     private AuthenticationState _authenticationState = AuthenticationState.SignedOut;
     private IReadOnlyList<string>? _grantedScopes;
     private string? _accountNamespace;
 
-    // Inspect evidence for the current owner/bucket/prefix/source.
+    // Inspect evidence for the current owner/bucket.
     private bool _inspectValid;
     private RemoteBinding? _inspectedBinding;
-    private bool _inspectedManaged;
-    private bool _inspectedPrefixEmpty;
-    private Guid _newWorkspaceId;
+    private Guid _workspaceId;
 
     // Durable setup reservation from begin_setup.
     private bool _setupValid;
     private Guid _connectionId;
     private PublicationProtectionContext? _protectionContext;
 
-    // Publication credentials and capability probe (writable mode only).
+    // Publication credentials (writable mode only).
     private bool _credentialsStored;
-    private bool _probePassed;
 
     // Persisted connect preview.
     private bool _previewValid;
@@ -172,27 +151,12 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
     private Bucket? _createdBucket;
 
     private bool _connected;
-    private bool _probeAttempted;
+    private bool _capabilityEvidenceObserved;
 
     public SetupViewModel(ProviderSession session, MainViewModel main)
     {
         _session = session;
         _main = main;
-        _sourceChoices =
-        [
-            new SourceChoice
-            {
-                Source = SetupSource.ExistingManagedDrive,
-                Display = "Use an existing HF Drive",
-                Description = "Connect a workspace that has already been set up in this bucket.",
-            },
-            new SourceChoice
-            {
-                Source = SetupSource.InitializeNewManagedDrive,
-                Display = "Create a new HF Drive",
-                Description = "Use a separate, empty location inside your bucket. Existing bucket files stay untouched.",
-            },
-        ];
         _modeChoices =
         [
             new ModeChoice
@@ -208,25 +172,19 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
                 Description = "Keep local changes and your bucket in sync. Requires write permission and storage access keys.",
             },
         ];
-        _newWorkspaceId = Guid.NewGuid();
-        SelectedSource = _sourceChoices[1];
+        ResetWorkspaceIdentity();
         SelectedMode = _modeChoices[1];
         _session.StateChanged += OnSessionChanged;
         _main.PropertyChanged += OnMainPropertyChanged;
+        _main.Connections.CollectionChanged += OnMainConnectionsChanged;
         UpdateStepText();
-        // Seed the new-managed-drive workspace/prefix defaults without
-        // contradicting the currently selected source.
-        RegenerateWorkspaceId(resetPrefix: true);
-        if (SelectedSource.Source == SetupSource.ExistingManagedDrive)
-            WorkspaceIdText = "The workspace identifier is discovered by the inspection and is never assumed.";
         OnPropertyChanged(nameof(StepProgressText));
+        RefreshRepairConnections();
     }
 
     public ObservableCollection<OwnerViewModel> Owners { get; } = new();
 
     public ObservableCollection<Bucket> Buckets { get; } = new();
-
-    public IReadOnlyList<SourceChoice> SourceChoices => _sourceChoices;
 
     public IReadOnlyList<ModeChoice> ModeChoices => _modeChoices;
 
@@ -239,6 +197,15 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
     public ObservableCollection<CollisionRow> Collisions { get; } = new();
 
     public ObservableCollection<ProposedActionRow> ProposedActions { get; } = new();
+
+    /// <summary>Writable connected drives eligible for replacement credential repair.</summary>
+    public ObservableCollection<ConnectionViewModel> RepairConnections { get; } = new();
+
+    [ObservableProperty]
+    private ConnectionViewModel? _selectedRepairConnection;
+
+    [ObservableProperty]
+    private string _repairStatusText = string.Empty;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(
@@ -264,7 +231,7 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         nameof(BackCommand), nameof(RefreshAccountCommand),
         nameof(LoadMoreOwnersCommand), nameof(LoadMoreBucketsCommand), nameof(CreateBucketCommand),
         nameof(InspectCommand), nameof(LoadMoreInspectItemsCommand), nameof(BeginSetupCommand),
-        nameof(ProbeCommand), nameof(PreviewCommand), nameof(ConnectCommand))]
+        nameof(PreviewCommand), nameof(ConnectCommand))]
     private bool _isBusy;
 
     [ObservableProperty]
@@ -276,9 +243,16 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
     public XamlVisibility IsReviewStepVisible => StepVisible(3);
     public XamlVisibility IsCredentialsVisible => IsWritable && !NeedsWriteConsent && !_connected
         ? XamlVisibility.Visible : XamlVisibility.Collapsed;
-    public XamlVisibility IsInitializeVisible => SelectedSource.Source == SetupSource.InitializeNewManagedDrive && !_connected
+    public XamlVisibility IsRepairVisible => RepairConnections.Count != 0
         ? XamlVisibility.Visible : XamlVisibility.Collapsed;
-    public XamlVisibility IsCollisionReviewVisible => RequiresReview && !_connected
+    public bool RepairActionEnabled => !IsWorking
+        && SelectedRepairConnection?.Status.Mode == ConnectionMode.Writable
+        && _main.Account is { State: AuthenticationState.SignedIn };
+    public XamlVisibility IsPublicHistoryConsentVisible => _preview is { Visibility: ProtocolVisibility.Public } && !_connected
+        ? XamlVisibility.Visible : XamlVisibility.Collapsed;
+    public XamlVisibility IsCollisionReviewVisible => _previewValid && !_connected
+        ? XamlVisibility.Visible : XamlVisibility.Collapsed;
+    public XamlVisibility IsCollisionConsentVisible => RequiresReview
         ? XamlVisibility.Visible : XamlVisibility.Collapsed;
     public XamlVisibility IsSuccessVisible => _connected ? XamlVisibility.Visible : XamlVisibility.Collapsed;
 
@@ -305,34 +279,63 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         2 when NeedsWriteConsent => "Allow write access",
         2 => "Check & review",
         3 when _connected => "Open HF Drive",
-        3 => "Connect drive",
+        3 when _preview is { Enable: true } => "Enable HFDrive",
+        3 => "Connect",
         _ => "Continue",
     };
     public string AccountSummaryText => AccountReady
         ? $"Signed in as {_accountNamespace}"
         : _main.AccountStateText;
     public string ReviewBucketText => SelectedBucket is { } bucket ? $"{bucket.Namespace}/{bucket.Name}" : string.Empty;
+    public string ReviewBucketUrlText => _preview is { } preview
+        ? BucketWebUrl.For(preview.Binding.OwnerNamespace, preview.Binding.Bucket)
+        : SelectedBucket is { } bucket ? BucketWebUrl.For(bucket) : string.Empty;
     public string ReviewFolderText => RootPathText.Trim();
-    public string ReviewLocationText => _preview?.Binding.Prefix ?? PrefixText.Trim();
     public string ReviewModeText => SelectedMode?.Display ?? string.Empty;
+    public string ReviewOrdinaryFilesText => _preview is { } preview ? preview.OrdinaryFileCount.ToString() : string.Empty;
     public string PreviewSummaryText => _preview is { } preview
-        ? $"{preview.ProposedActionCount} planned actions · {preview.CollisionSummary.Aggregate(0UL, (total, category) => total + category.Count)} collisions"
+        ? $"{(preview.Enable ? "Enables HF Drive in this bucket" : "Connects to the existing HF Drive")}"
+          + $" · {preview.OrdinaryFileCount} ordinary bucket files"
+          + $" · {preview.ProposedActionCount} planned actions"
+          + $" · {preview.CollisionSummary.Aggregate(0UL, (total, category) => total + category.Count)} collisions"
         : "Your files download when you open them in File Explorer.";
+
+    /// <summary>Why the final action is unavailable for the accepted preview; empty when it is available.</summary>
+    public string FinalActionBlockedReason
+    {
+        get
+        {
+            if (_preview is not { } preview || _connected) return string.Empty;
+            if (preview.Enable && !IsWritable)
+                return "This bucket has no HF Drive workspace yet, so enabling it needs Two-way sync. "
+                    + "Choose Two-way sync on the previous step, or select a bucket that already has an HF Drive to browse it read-only.";
+            if (preview.Visibility == ProtocolVisibility.Public && !PublicHistoryConsent)
+                return "Confirm the public bucket disclosure above to continue.";
+            return string.Empty;
+        }
+    }
+
+    public bool HasFinalActionBlockedReason => FinalActionBlockedReason.Length != 0;
 
     public event EventHandler? Finished;
 
     partial void OnIsBusyChanged(bool value) => WizardStateChanged();
+    partial void OnSelectedRepairConnectionChanged(ConnectionViewModel? value)
+    {
+        RepairStatusText = string.Empty;
+        OnPropertyChanged(nameof(RepairActionEnabled));
+    }
     partial void OnErrorTextChanged(string? value) => OnPropertyChanged(nameof(HasError));
-    partial void OnInitializeConsentChanged(bool value) => WizardStateChanged();
     partial void OnReviewConsentChanged(bool value) => WizardStateChanged();
+    partial void OnPublicHistoryConsentChanged(bool value) => WizardStateChanged();
     partial void OnIsOwnersLoadingChanged(bool value) => WizardStateChanged();
     partial void OnIsBucketsLoadingChanged(bool value) => WizardStateChanged();
     public XamlVisibility OwnerPagingVisibility => HasMoreOwners || IsOwnersLoading || Owners.Count == 0 ? XamlVisibility.Visible : XamlVisibility.Collapsed;
     public XamlVisibility BucketPagingVisibility => HasMoreBuckets || IsBucketsLoading || (SelectedOwner is not null && Buckets.Count == 0) ? XamlVisibility.Visible : XamlVisibility.Collapsed;
     public XamlVisibility InspectPagingVisibility => HasMoreInspectItems ? XamlVisibility.Visible : XamlVisibility.Collapsed;
-    public XamlVisibility StorageCheckDetailsVisibility => _probeAttempted ? XamlVisibility.Visible : XamlVisibility.Collapsed;
+    public XamlVisibility StorageCheckDetailsVisibility => _capabilityEvidenceObserved ? XamlVisibility.Visible : XamlVisibility.Collapsed;
 
-    // ── Step 0: account ────────────────────────────────────────────────────
+    // ── Account ────────────────────────────────────────────────────
 
     [ObservableProperty]
     private string _accountStateText = "Account status has not been read from the provider.";
@@ -343,7 +346,7 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
     /// <summary>The signed-in command surface is shared with the Account page.</summary>
     public MainViewModel Main => _main;
 
-    // ── Step 1: owner and bucket ───────────────────────────────────────────
+    // ── Owner and bucket ───────────────────────────────────────────
 
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(LoadMoreOwnersCommand))]
@@ -395,24 +398,13 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
 
     public bool HasCreationError => !string.IsNullOrWhiteSpace(CreationErrorText);
 
-    // ── Step 2: inspection ─────────────────────────────────────────────────
-
-    [ObservableProperty]
-    [NotifyCanExecuteChangedFor(nameof(InspectCommand))]
-    private SourceChoice _selectedSource = null!;
-
-    [ObservableProperty]
-    private string _prefixText = string.Empty;
+    // ── Inspection ────────────────────────────────────────────────────────
 
     [ObservableProperty]
     private string _workspaceIdText = string.Empty;
 
     [ObservableProperty]
-    [NotifyCanExecuteChangedFor(nameof(BeginSetupCommand))]
-    private bool _initializeConsent;
-
-    [ObservableProperty]
-    private string _inspectStatusText = "No prefix has been inspected yet.";
+    private string _inspectStatusText = "No bucket has been inspected yet.";
 
     [ObservableProperty]
     private string _inspectItemsEmptyText = string.Empty;
@@ -421,31 +413,31 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
     [NotifyCanExecuteChangedFor(nameof(LoadMoreInspectItemsCommand))]
     private bool _hasMoreInspectItems;
 
-    // ── Step 3: durable setup ──────────────────────────────────────────────
+    // ── Durable setup reservation ─────────────────────────────────────────
 
     [ObservableProperty]
     private string _setupStatusText = "No setup has been reserved yet.";
 
-    // ── Step 4: publication credentials ────────────────────────────────────
+    // ── Publication credentials ───────────────────────────────────────────
 
     [ObservableProperty]
     private string _credentialsStatusText = "No supplemental publication credentials have been stored.";
 
-    // ── Step 5: capability probe ───────────────────────────────────────────
+    // ── Storage capability evidence (returned by connect) ─────────────────
 
     [ObservableProperty]
-    private string _probeRunIdText = "A fresh run UUID is generated each time the probe starts.";
+    private string _probeRunIdText = "No probe run identifier has been reported.";
 
     [ObservableProperty]
-    private string _probeStatusText = "No storage probe has been run for this setup.";
+    private string _probeStatusText = "No storage checks have run for this setup.";
 
     [ObservableProperty]
-    private string _probeCapabilityText = "Capability: not probed.";
+    private string _probeCapabilityText = "Capability: not checked.";
 
     [ObservableProperty]
     private string _probeReportPathText = "Report path: none.";
 
-    // ── Step 6: local root, mode and preview ───────────────────────────────
+    // ── Local root, mode and preview ──────────────────────────────────────
 
     [ObservableProperty]
     private string _rootPathText = string.Empty;
@@ -460,7 +452,7 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private string _collisionSummaryEmptyText = string.Empty;
 
-    // ── Step 7: review ─────────────────────────────────────────────────────
+    // ── Review ────────────────────────────────────────────────────────────
 
     [ObservableProperty]
     private string _reviewText = "Nothing to review yet.";
@@ -471,7 +463,14 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private bool _reviewConsent;
 
-    // ── Step 8: connect ────────────────────────────────────────────────────
+    /// <summary>
+    /// Explicit consent for a public bucket: checked only after the disclosure
+    /// was shown; <c>AcceptPublicHistory</c> is sent only while it is checked.
+    /// </summary>
+    [ObservableProperty]
+    private bool _publicHistoryConsent;
+
+    // ── Connect ───────────────────────────────────────────────────────────
 
     [ObservableProperty]
     private string _connectStatusText = "The folder has not been connected yet.";
@@ -501,35 +500,14 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         InvalidateFrom(2);
     }
 
-    partial void OnSelectedSourceChanged(SourceChoice value)
-    {
-        if (value.Source == SetupSource.InitializeNewManagedDrive)
-        {
-            RegenerateWorkspaceId(resetPrefix: true);
-            SelectedMode = _modeChoices[1];
-        }
-        else
-        {
-            WorkspaceIdText = "Discovered from the existing drive.";
-            SelectedMode = _modeChoices[0];
-        }
-        InvalidateFrom(2);
-    }
-
-    partial void OnPrefixTextChanged(string value)
-    {
-        if (_settingPrefix) return;
-        InvalidateFrom(2);
-    }
-
     partial void OnSelectedModeChanged(ModeChoice value)
     {
-        // Credentials and probe evidence belong to the reserved connection, so
-        // they survive a mode change; only the local preview is mode-specific.
-        InvalidateFrom(6);
+        // Credentials belong to the reserved connection, so they survive a mode
+        // change; only the local preview is mode-specific.
+        InvalidateFrom(5);
     }
 
-    partial void OnRootPathTextChanged(string value) => InvalidateFrom(6);
+    partial void OnRootPathTextChanged(string value) => InvalidateFrom(5);
 
     partial void OnCurrentStepChanged(int value)
     {
@@ -573,8 +551,6 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         && !_grantedScopes.Contains("write-repos");
     private bool NeedsCreateConsent => AccountReady && _grantedScopes is not null
         && !_grantedScopes.Contains("manage-repos");
-    private bool InspectionIsCompatible => _inspectValid
-        && (SelectedSource.Source == SetupSource.ExistingManagedDrive ? _inspectedManaged : _inspectedPrefixEmpty);
 
     private bool CanContinue() => !_disposed && !IsWorking && !_main.IsLoginPending && (CurrentStep switch
     {
@@ -623,11 +599,9 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
                     break;
                 case 1:
                     if (!_inspectValid) await InspectAsync(_lifetime.Token).ConfigureAwait(true);
-                    if (!InspectionIsCompatible)
+                    if (!_inspectValid)
                     {
-                        ErrorText ??= SelectedSource.Source == SetupSource.ExistingManagedDrive
-                            ? "No HF Drive was found here. Check the drive location under Advanced, or create a new drive."
-                            : "This location isn't empty. Choose a different drive location under Advanced.";
+                        ErrorText ??= "The bucket contents could not be inspected. Select the bucket again and continue.";
                         return;
                     }
                     CurrentStep = 2;
@@ -638,11 +612,6 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
                         ErrorText = "Choose a folder using its full Windows path.";
                         return;
                     }
-                    if (SelectedSource.Source == SetupSource.InitializeNewManagedDrive && !IsWritable)
-                    {
-                        ErrorText = "Creating a new drive needs two-way access. Browse-only is available for an existing HF Drive.";
-                        return;
-                    }
                     if (NeedsWriteConsent)
                     {
                         await RequestStorageLoginAsync(LoginFlow.Pkce, LoginPurpose.WriteStorage).ConfigureAwait(true);
@@ -650,27 +619,6 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
                     }
                     if (!_setupValid) await BeginSetupAsync(_lifetime.Token).ConfigureAwait(true);
                     if (!_setupValid) return;
-                    if (IsWritable && (!_credentialsStored || keyId.Length != 0 || secretKey.Length != 0))
-                    {
-                        if (string.IsNullOrWhiteSpace(keyId) || string.IsNullOrEmpty(secretKey))
-                        {
-                            ErrorText = "Enter your Hugging Face storage access key and secret to enable two-way sync.";
-                            return;
-                        }
-                        Task store = StoreCredentialsAsync(keyId.Trim(), secretKey);
-                        keyId = secretKey = string.Empty;
-                        await store.ConfigureAwait(true);
-                        if (!_credentialsStored) return;
-                    }
-                    if (IsWritable && !_probePassed)
-                    {
-                        await ProbeAsync(_lifetime.Token).ConfigureAwait(true);
-                        if (!_probePassed)
-                        {
-                            ErrorText ??= "Storage checks couldn't confirm safe two-way sync. Expand check details for the result.";
-                            return;
-                        }
-                    }
                     Directory.CreateDirectory(RootPathText.Trim());
                     if (!_previewValid) await PreviewAsync(_lifetime.Token).ConfigureAwait(true);
                     if (_previewValid) CurrentStep = 3;
@@ -679,6 +627,27 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
                     Finished?.Invoke(this, EventArgs.Empty);
                     break;
                 case 3:
+                    if (IsWritable && (!_credentialsStored || keyId.Length != 0 || secretKey.Length != 0))
+                    {
+                        if (string.IsNullOrWhiteSpace(keyId) || string.IsNullOrEmpty(secretKey))
+                        {
+                            ErrorText = "Enter your Hugging Face storage access key and secret to enable two-way sync.";
+                            return;
+                        }
+                        bool replacingCredentials = SetupCredentialReview.NeedsNewReview(_credentialsStored, _previewValid);
+                        Task store = StoreCredentialsAsync(keyId.Trim(), secretKey);
+                        keyId = secretKey = string.Empty;
+                        await store.ConfigureAwait(true);
+                        if (!_credentialsStored) return;
+                        if (replacingCredentials)
+                        {
+                            // The provider invalidated the old consent ID.
+                            // StoreCredentialsAsync has requested a fresh
+                            // preview; the user must review it explicitly
+                            // rather than connecting in this same click.
+                            return;
+                        }
+                    }
                     await ConnectAsync(_lifetime.Token).ConfigureAwait(true);
                     break;
             }
@@ -715,8 +684,7 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         if (IsBusy || _isContinuing) return;
         InvalidateFrom(1);
         SelectedOwner = null;
-        SelectedSource = _sourceChoices[1];
-        RegenerateWorkspaceId(resetPrefix: true);
+        ResetWorkspaceIdentity();
         SelectedMode = _modeChoices[1];
         RootPathText = string.Empty;
         ErrorText = null;
@@ -731,8 +699,8 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
     private string NextBlockedReason(int step) => step switch
     {
         0 => "Sign in to continue. Your existing local files are kept.",
-        1 => "Choose a bucket, then continue to check its drive location.",
-        2 => "Choose a local folder and complete the storage checks.",
+        1 => "Choose a bucket, then continue to check its contents.",
+        2 => "Choose a local folder to preview the connection.",
         3 => "Review the choices above before connecting.",
         _ => string.Empty,
     };
@@ -747,7 +715,6 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         InspectCommand.NotifyCanExecuteChanged();
         LoadMoreInspectItemsCommand.NotifyCanExecuteChanged();
         BeginSetupCommand.NotifyCanExecuteChanged();
-        ProbeCommand.NotifyCanExecuteChanged();
         PreviewCommand.NotifyCanExecuteChanged();
         ConnectCommand.NotifyCanExecuteChanged();
         UseDeviceLoginCommand.NotifyCanExecuteChanged();
@@ -757,8 +724,10 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(PrimaryActionEnabled));
         OnPropertyChanged(nameof(PrimaryActionText));
         OnPropertyChanged(nameof(IsCredentialsVisible));
-        OnPropertyChanged(nameof(IsInitializeVisible));
+        OnPropertyChanged(nameof(RepairActionEnabled));
+        OnPropertyChanged(nameof(IsPublicHistoryConsentVisible));
         OnPropertyChanged(nameof(IsCollisionReviewVisible));
+        OnPropertyChanged(nameof(IsCollisionConsentVisible));
         OnPropertyChanged(nameof(IsSuccessVisible));
         OnPropertyChanged(nameof(IsComplete));
         OnPropertyChanged(nameof(IsSetupWorking));
@@ -766,10 +735,13 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(StepProgressText));
         OnPropertyChanged(nameof(AccountSummaryText));
         OnPropertyChanged(nameof(ReviewBucketText));
+        OnPropertyChanged(nameof(ReviewBucketUrlText));
         OnPropertyChanged(nameof(ReviewFolderText));
         OnPropertyChanged(nameof(ReviewModeText));
-        OnPropertyChanged(nameof(ReviewLocationText));
+        OnPropertyChanged(nameof(ReviewOrdinaryFilesText));
         OnPropertyChanged(nameof(PreviewSummaryText));
+        OnPropertyChanged(nameof(FinalActionBlockedReason));
+        OnPropertyChanged(nameof(HasFinalActionBlockedReason));
         OnPropertyChanged(nameof(OwnerPagingVisibility));
         OnPropertyChanged(nameof(BucketPagingVisibility));
         OnPropertyChanged(nameof(InspectPagingVisibility));
@@ -795,14 +767,11 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         {
             _inspectValid = false;
             _inspectedBinding = null;
-            _inspectedManaged = false;
-            _inspectedPrefixEmpty = false;
-            InspectStatusText = "No prefix has been inspected yet.";
+            InspectStatusText = "No bucket has been inspected yet.";
             InspectItems.Clear();
             InspectItemsEmptyText = string.Empty;
             _inspectCursor = null;
             HasMoreInspectItems = false;
-            InitializeConsent = false;
         }
         if (step <= 3)
         {
@@ -818,16 +787,6 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         }
         if (step <= 5)
         {
-            _probePassed = false;
-            _probeAttempted = false;
-            ProbeChecks.Clear();
-            ProbeRunIdText = "A fresh run UUID is generated each time the probe starts.";
-            ProbeStatusText = "No storage probe has been run for this setup.";
-            ProbeCapabilityText = "Capability: not probed.";
-            ProbeReportPathText = "Report path: none.";
-        }
-        if (step <= 6)
-        {
             _previewValid = false;
             _previewId = Guid.Empty;
             _preview = null;
@@ -837,16 +796,23 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
             ProposedActions.Clear();
             CollisionSummaryEmptyText = string.Empty;
         }
-        if (step <= 7)
+        if (step <= 6)
         {
             RequiresReview = false;
             ReviewConsent = false;
+            PublicHistoryConsent = false;
             ReviewText = "Nothing to review yet.";
         }
-        if (step <= 8)
+        if (step <= 7)
         {
             _connected = false;
             ConnectStatusText = "The folder has not been connected yet.";
+            _capabilityEvidenceObserved = false;
+            ProbeChecks.Clear();
+            ProbeRunIdText = "No probe run identifier has been reported.";
+            ProbeStatusText = "No storage checks have run for this setup.";
+            ProbeCapabilityText = "Capability: not checked.";
+            ProbeReportPathText = "Report path: none.";
         }
         WizardStateChanged();
     }
@@ -858,7 +824,7 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
     private bool IsScopeStale((long Generation, string? AccountKey) scope) =>
         _disposed || scope.Generation != _session.Generation || scope.AccountKey != _accountKey;
 
-    // ── Step 0: account status ─────────────────────────────────────────────
+    // ── Account status ─────────────────────────────────────────────
 
     [RelayCommand]
     private Task RefreshAccountAsync(CancellationToken cancellationToken) => RefreshAccountCoreAsync(cancellationToken);
@@ -965,10 +931,11 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         RootPathText = string.Empty;
         CurrentStep = 0;
         InvalidateFrom(1);
+        ResetWorkspaceIdentity();
         StatusText = "The signed-in account changed; the setup wizard state was reset.";
     }
 
-    // ── Step 1: owners and buckets ─────────────────────────────────────────
+    // ── Owners and buckets ─────────────────────────────────────────
 
     private string? _ownersCursor;
     private string? _bucketsCursor;
@@ -1160,7 +1127,7 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         WizardStateChanged();
     }
 
-    // ── Step 2: inspection ─────────────────────────────────────────────────
+    // ── Inspection ─────────────────────────────────────────────────
 
     [RelayCommand(CanExecute = nameof(CanInspect))]
     private async Task InspectAsync(CancellationToken cancellationToken)
@@ -1172,12 +1139,12 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
             return;
         }
         var scope = BeginScope();
-        var locationKey = (location.OwnerId, location.BucketId, location.Prefix);
+        var locationKey = (location.OwnerId, location.BucketId);
         _inspectRequest?.Cancel();
         using var request = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, cancellationToken);
         _inspectRequest = request;
         IsBusy = true;
-        BusyText = "Inspecting the target prefix…";
+        BusyText = "Inspecting the bucket…";
         ErrorText = null;
         try
         {
@@ -1191,7 +1158,7 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
                 }, request.Token)
                 .ConfigureAwait(true);
             if (IsScopeStale(scope) || !ReferenceEquals(request, _inspectRequest)) return;
-            if (locationKey != (SelectedOwner?.Owner.OwnerId, SelectedBucket?.BucketId, PrefixText.Trim())) return;
+            if (locationKey != (SelectedOwner?.Owner.OwnerId, SelectedBucket?.BucketId)) return;
             ApplyInspection(result);
         }
         catch (OperationCanceledException) when (request.IsCancellationRequested) { }
@@ -1226,12 +1193,6 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
             validationError = "Select a bucket before inspecting.";
             return false;
         }
-        string prefix = PrefixText.Trim();
-        if (prefix.Contains('\\') || prefix.StartsWith('/') || prefix.Contains(".."))
-        {
-            validationError = "The prefix must be a relative key prefix without root, backslashes or traversal segments.";
-            return false;
-        }
         location = new RemoteLocation
         {
             OwnerNamespace = ownerNamespace,
@@ -1239,7 +1200,6 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
             OwnerKind = owner.Owner.OwnerKind,
             Bucket = bucket.Name,
             BucketId = bucket.BucketId,
-            Prefix = prefix,
         };
         return true;
     }
@@ -1247,62 +1207,42 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
     private void ApplyInspection(InspectDriveResult result)
     {
         _inspectedBinding = result.Binding;
-        _inspectedManaged = result.IsManagedDrive;
-        _inspectedPrefixEmpty = result.PrefixEmpty;
         _inspectCursor = result.NextCursor;
         HasMoreInspectItems = result.NextCursor is not null;
         InspectItems.Clear();
         foreach (InspectItem item in result.Items) InspectItems.Add(new InspectItemRow(item));
-        InspectItemsEmptyText = InspectItems.Count == 0 ? "The provider returned no item records for this prefix." : string.Empty;
+        InspectItemsEmptyText = InspectItems.Count == 0 ? "The provider returned no item records for this bucket." : string.Empty;
 
         var summary = new List<string>();
         if (result.IsManagedDrive)
         {
-            summary.Add("A compatible managed drive exists at this prefix.");
+            summary.Add("An HF Drive workspace already exists in this bucket; continuing connects it.");
             if (result.Binding is { } binding)
                 summary.Add(
-                    $"Managed identity: owner {binding.OwnerId} ({binding.OwnerKind}, {binding.OwnerNamespace}), "
-                    + $"bucket {binding.Bucket} (ID {binding.BucketId}), prefix \"{binding.Prefix}\", workspace {binding.WorkspaceId}.");
+                    $"Workspace identity: owner {binding.OwnerId} ({binding.OwnerKind}, {binding.OwnerNamespace}), "
+                    + $"bucket {binding.Bucket} (ID {binding.BucketId}), workspace {binding.WorkspaceId}.");
             summary.Add(result.HeadGeneration is { } generation
                 ? $"Remote HEAD generation: {generation}."
-                : "No HEAD generation was reported for this managed drive.");
+                : "No HEAD generation was reported for this workspace.");
+            WorkspaceIdText = result.Binding is { } discovered
+                ? $"Workspace ID: {discovered.WorkspaceId} (discovered by the inspection)."
+                : $"Workspace ID: {_workspaceId} (generated for this setup; the inspection reported no workspace identity).";
         }
         else if (result.PrefixEmpty)
         {
-            summary.Add("The prefix is empty and has no managed drive.");
+            summary.Add("The bucket is empty. Enabling HF Drive adds only its control workspace under .hfdrive/; the first file you add appears at its ordinary bucket path.");
+            WorkspaceIdText = GeneratedWorkspaceIdText;
         }
         else
         {
-            summary.Add("The prefix contains ordinary objects and is not a managed drive.");
-            summary.Add("HF Drive manages a prefix whose raw bucket layout differs from your Explorer folders. Ordinary objects are never imported automatically into a managed drive. To upload selected files or folders into a bucket, right-click them in Explorer and choose Hugging Face Drive, then the destination bucket. Raw imports go under hfdrive-imports/<import-id> and do not create a managed workspace.");
+            summary.Add("The bucket contains ordinary files and no HF Drive workspace yet.");
+            summary.Add("Enabling HF Drive adopts the existing files in place: their keys and bytes are kept, never moved or re-uploaded.");
+            WorkspaceIdText = GeneratedWorkspaceIdText;
         }
         InspectStatusText = string.Join("\n", summary);
         _inspectValid = true;
         ErrorText = null;
         StatusText = "Inspection finished.";
-
-        // The inspection can contradict or update the selection the user picked.
-        if (SelectedSource.Source == SetupSource.InitializeNewManagedDrive && result.IsManagedDrive)
-        {
-            summary.Add("An HF Drive already exists here. Choose \"Use an existing HF Drive\" to connect it.");
-            InspectStatusText = string.Join("\n", summary);
-        }
-        else if (SelectedSource.Source == SetupSource.ExistingManagedDrive && !result.IsManagedDrive && result.PrefixEmpty)
-        {
-            summary.Add("No HF Drive exists here yet. Choose \"Create a new HF Drive\" to set one up.");
-            InspectStatusText = string.Join("\n", summary);
-        }
-        if (SelectedSource.Source == SetupSource.ExistingManagedDrive && result.IsManagedDrive && result.Binding is not null)
-        {
-            _settingPrefix = true;
-            PrefixText = result.Binding.Prefix;
-            WorkspaceIdText = $"Workspace ID: {result.Binding.WorkspaceId} (discovered by the inspection).";
-            _settingPrefix = false;
-        }
-        else if (SelectedSource.Source == SetupSource.InitializeNewManagedDrive && result.PrefixEmpty)
-        {
-            WorkspaceIdText = $"Workspace ID: {_newWorkspaceId} (generated for this new managed drive; the provider initializes it at Connect).";
-        }
         WizardStateChanged();
     }
 
@@ -1332,7 +1272,7 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
             foreach (InspectItem item in result.Items) InspectItems.Add(new InspectItemRow(item));
             _inspectCursor = result.NextCursor;
             HasMoreInspectItems = result.NextCursor is not null;
-            InspectItemsEmptyText = InspectItems.Count == 0 ? "The provider returned no item records for this prefix." : string.Empty;
+            InspectItemsEmptyText = InspectItems.Count == 0 ? "The provider returned no item records for this bucket." : string.Empty;
         }
         catch (OperationCanceledException) when (request.IsCancellationRequested) { }
         catch (Exception ex)
@@ -1350,19 +1290,21 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
 
     private bool CanLoadMoreInspectItems() => !IsBusy && HasMoreInspectItems;
 
-    private void RegenerateWorkspaceId(bool resetPrefix)
+    /// <summary>
+    /// One generated workspace identity per wizard session, reused across
+    /// inspection refreshes so a reviewed identity never changes underneath the
+    /// user. Only a fresh setup or a different account starts a new one.
+    /// </summary>
+    private void ResetWorkspaceIdentity()
     {
-        _newWorkspaceId = Guid.NewGuid();
-        if (resetPrefix)
-        {
-            _settingPrefix = true;
-            PrefixText = $"hfdrive/{_newWorkspaceId:D}";
-            _settingPrefix = false;
-        }
-        WorkspaceIdText = $"Workspace ID: {_newWorkspaceId} (generated for this new managed drive; the provider initializes it at Connect).";
+        _workspaceId = Guid.NewGuid();
+        WorkspaceIdText = GeneratedWorkspaceIdText;
     }
 
-    // ── Step 3: durable setup reservation ──────────────────────────────────
+    private string GeneratedWorkspaceIdText =>
+        $"Workspace ID: {_workspaceId} (generated for this setup; the provider creates the workspace when HF Drive is enabled).";
+
+    // ── Durable setup reservation ─────────────────────────────────────────
 
     [RelayCommand(CanExecute = nameof(CanBeginSetup))]
     private async Task BeginSetupAsync(CancellationToken cancellationToken)
@@ -1391,7 +1333,6 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
                     OperationId = Guid.NewGuid(),
                     AccountKey = accountKey,
                     Binding = binding,
-                    Initialize = SelectedSource.Source == SetupSource.InitializeNewManagedDrive,
                     BucketCreationOperationId = _createdBucketOperationId,
                 }, request.Token)
                 .ConfigureAwait(true);
@@ -1403,11 +1344,11 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
             SetupStatusText =
                 $"Setup reserved.\nSetup ID: {result.SetupId}\nReserved connection ID: {result.ConnectionId}\n"
                 + $"Binding: owner {result.Binding.OwnerId} ({result.Binding.OwnerKind}, {result.Binding.OwnerNamespace}), "
-                + $"bucket {result.Binding.Bucket} (ID {result.Binding.BucketId}), prefix \"{result.Binding.Prefix}\", workspace {result.Binding.WorkspaceId}\n"
+                + $"bucket {result.Binding.Bucket} (ID {result.Binding.BucketId}), workspace {result.Binding.WorkspaceId}\n"
+                + $"Bucket web: {BucketWebUrl.For(result.Binding.OwnerNamespace, result.Binding.Bucket)}\n"
                 + $"Protection context (nonsecret confirmation only): connection {context.ConnectionId}, account {context.AccountKey}, "
                 + $"issuer {context.Issuer}, subject {context.Subject}, owner {context.OwnerId} ({context.OwnerKind}), "
-                + $"bucket {context.BucketId}, workspace {context.WorkspaceId}, prefix \"{context.Prefix}\".\n"
-                + $"Initialized by this setup: {(SelectedSource.Source == SetupSource.InitializeNewManagedDrive ? "yes, at Connect" : "no, existing managed drive")}";
+                + $"bucket {context.BucketId}, workspace {context.WorkspaceId}, provider control namespace evidence \"{context.Prefix}\".";
             StatusText = "Setup reserved durably in the provider.";
         }
         catch (OperationCanceledException) when (request.IsCancellationRequested) { }
@@ -1423,19 +1364,19 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         }
     }
 
-    private bool CanBeginSetup() => !IsBusy && InspectionIsCompatible && AccountReady;
+    private bool CanBeginSetup() => !IsBusy && _inspectValid && AccountReady;
 
+    /// <summary>
+    /// The discovered binding when the inspection found an existing workspace;
+    /// otherwise the reviewed location plus the one stable generated workspace
+    /// identity, which the provider creates only at the final action.
+    /// </summary>
     private bool TryBuildBinding(out RemoteBinding binding, out string? validationError)
     {
         binding = null!;
         validationError = null;
-        if (SelectedSource.Source == SetupSource.ExistingManagedDrive)
+        if (_inspectedBinding is { } inspected)
         {
-            if (_inspectedBinding is not { } inspected)
-            {
-                validationError = "The inspection did not return a managed binding; inspect the prefix again.";
-                return false;
-            }
             binding = inspected;
             return true;
         }
@@ -1448,13 +1389,12 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
             OwnerKind = location.OwnerKind,
             Bucket = location.Bucket,
             BucketId = location.BucketId,
-            Prefix = location.Prefix,
-            WorkspaceId = _newWorkspaceId,
+            WorkspaceId = _workspaceId,
         };
         return true;
     }
 
-    // ── Step 4: supplemental publication credentials ───────────────────────
+    // ── Supplemental publication credentials ──────────────────────────────
 
     /// <summary>
     /// Protects the form input and sends it to the provider. The caller clears
@@ -1466,8 +1406,12 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
     {
         if (IsBusy || !_setupValid || _protectionContext is not { } context) return;
         var scope = BeginScope();
-        _credentialsStored = false;
-        InvalidateFrom(5);
+        // The first pair is fenced into the existing review for the fast path.
+        // Replacing a denied pair invalidates that consent ID, so after the
+        // protected write we must obtain and present a fresh review.
+        bool credentialsWereStored = _credentialsStored;
+        bool refreshReplacedReview = SetupCredentialReview.NeedsNewReview(credentialsWereStored, _previewValid);
+        bool currentAttemptStored = false;
         IsBusy = true;
         BusyText = "Protecting and storing the publication credentials…";
         ErrorText = null;
@@ -1481,11 +1425,15 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
                 .SendAsync(Commands.SetPublicationCredentials, request, _lifetime.Token)
                 .ConfigureAwait(true);
             if (IsScopeStale(scope)) return;
-            _credentialsStored = result.Stored;
+            currentAttemptStored = result.Stored;
+            _credentialsStored = SetupCredentialReview.CredentialsAfterStorageAttempt(
+                credentialsWereStored, currentAttemptStored);
             CredentialsStatusText = result.Stored
                 ? $"Supplemental publication credentials stored for connection {context.ConnectionId}. Capability: {result.Capability}. The ciphertext is never displayed."
                 : "The provider did not store the protected credential record.";
             StatusText = result.Stored ? "Publication credentials stored." : "Publication credentials were not stored.";
+            if (result.Stored && refreshReplacedReview)
+                InvalidateFrom(5);
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -1498,63 +1446,144 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
             BusyText = string.Empty;
             WizardStateChanged();
         }
+        if (SetupCredentialReview.ShouldRefreshReview(refreshReplacedReview, currentAttemptStored)
+            && _setupValid && !IsScopeStale(scope))
+        {
+            await PreviewAsync(_lifetime.Token).ConfigureAwait(true);
+            if (_previewValid)
+                StatusText = "Replacement credentials stored. Review the refreshed preview before connecting.";
+        }
     }
 
-    // ── Step 5: capability probe ───────────────────────────────────────────
-
-    [RelayCommand(CanExecute = nameof(CanProbe))]
-    private async Task ProbeAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Stages a brand-new protected pair on an existing writable drive, then
+    /// invokes the provider's fresh verification/probe repair on that same
+    /// drive. No second setup reservation, preview, root admission or remote
+    /// prefix admission is involved. The old pair remains active until the
+    /// provider's guarded repair commit succeeds.
+    /// </summary>
+    public async Task<RepairStorageResult?> RepairStorageAsync(
+        ConnectionStatus target, string keyId, string secretKey)
     {
-        if (IsBusy || !_setupValid) return;
-        using var request = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, cancellationToken);
+        if (IsBusy || target.Mode != ConnectionMode.Writable) return null;
+        ConnectionViewModel? current = _main.Connections.FirstOrDefault(candidate =>
+            candidate.Status.ConnectionId == target.ConnectionId
+            && candidate.Status.Mode == ConnectionMode.Writable);
+        if (current is null)
+        {
+            ErrorText = "The selected writable drive is no longer connected. Refresh its status before replacing credentials.";
+            return null;
+        }
+        target = current.Status;
+        if (_main.Account is not { State: AuthenticationState.SignedIn, Profile: { } profile })
+        {
+            ErrorText = "Sign in before replacing storage credentials.";
+            return null;
+        }
+        if (string.IsNullOrWhiteSpace(keyId) || string.IsNullOrEmpty(secretKey))
+        {
+            ErrorText = "Enter the replacement Hugging Face storage access key and secret.";
+            return null;
+        }
+
         var scope = BeginScope();
-        Guid runId = Guid.NewGuid();
         IsBusy = true;
-        BusyText = "Running the full storage probe…";
+        BusyText = "Verifying replacement storage credentials…";
         ErrorText = null;
-        ProbeRunIdText = $"Probe run ID: {runId}";
-        _probeAttempted = true;
-        OnPropertyChanged(nameof(StorageCheckDetailsVisibility));
+        RepairStatusText = string.Empty;
+        WizardStateChanged();
         try
         {
-            ProbeStorageResult result = await _session
-                .SendAsync(Commands.ProbeStorage, new ProbeStorageRequest
-                {
-                    OperationId = Guid.NewGuid(),
-                    ConnectionId = _connectionId,
-                    RunId = runId,
-                }, request.Token)
+            var context = new PublicationProtectionContext
+            {
+                ConnectionId = target.ConnectionId,
+                AccountKey = profile.AccountKey,
+                Issuer = profile.Issuer,
+                Subject = profile.Subject,
+                OwnerId = target.Owner.OwnerId,
+                OwnerKind = target.Owner.OwnerKind,
+                BucketId = target.Bucket.BucketId,
+                WorkspaceId = target.WorkspaceId,
+                Prefix = ".hfdrive",
+            };
+            Guid stagingOperation = Guid.NewGuid();
+            SetPublicationCredentialsRequest staged =
+                PublicationCredentialProtection.CreateRequest(context, stagingOperation, keyId, secretKey);
+            keyId = secretKey = string.Empty;
+            RepairStorageResult? repaired = await SetupCredentialReview
+                .StageAndVerifyReplacementAsync<RepairStorageResult>(
+                    async () =>
+                    {
+                        SetPublicationCredentialsResult stored = await _session
+                            .SendAsync(Commands.SetPublicationCredentials, staged, _lifetime.Token)
+                            .ConfigureAwait(true);
+                        return stored.Stored && !IsScopeStale(scope);
+                    },
+                    async () =>
+                    {
+                        if (IsScopeStale(scope)) return null;
+                        return await _session.SendAsync(Commands.RepairStorage, new RepairStorageRequest
+                        {
+                            OperationId = Guid.NewGuid(),
+                            ConnectionId = target.ConnectionId,
+                            CredentialsFromConnectionId = target.ConnectionId,
+                            StagingOperationId = stagingOperation,
+                        }, _lifetime.Token).ConfigureAwait(true);
+                    })
                 .ConfigureAwait(true);
-            if (IsScopeStale(scope)) return;
-            ProbeChecks.Clear();
-            foreach (ProbeCheck check in result.Checks) ProbeChecks.Add(new ProbeCheckRow(check));
-            ProbeCapabilityText = $"Capability after the probe: {result.Capability}";
-            ProbeReportPathText = string.IsNullOrEmpty(result.ReportPath)
-                ? "Report path: the provider did not report one."
-                : $"Report path: {result.ReportPath}";
-            bool allPassed = result.Checks.Count != 0 && result.Checks.All(check => check.Outcome == ProbeOutcome.Passed);
-            _probePassed = result.RunId == runId && allPassed && result.Capability == CapabilityState.Writable;
-            ProbeStatusText = _probePassed
-                ? "All probe checks passed; this connection can publish."
-                : "The probe did not prove writable publication. Writable mode cannot be used until every check passes.";
-            StatusText = _probePassed ? "Storage probe passed." : "Storage probe finished without proving writable publication.";
+            if (IsScopeStale(scope)) return null;
+            if (repaired is null)
+            {
+                ErrorText = "The provider did not stage the replacement credentials; the existing pair was preserved.";
+                return null;
+            }
+            RepairStatusText = repaired.Repaired
+                ? "Replacement storage credentials verified and connected."
+                : "Replacement credentials were saved, but the drive has not reconnected.";
+            StatusText = RepairStatusText;
+            await RefreshSharedStatusAsync(_lifetime.Token).ConfigureAwait(true);
+            return repaired;
         }
-        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+        catch (OperationCanceledException) { return null; }
         catch (Exception ex)
         {
             if (!IsScopeStale(scope)) ShowError(ex);
+            return null;
         }
         finally
         {
+            keyId = secretKey = string.Empty;
             IsBusy = false;
             BusyText = string.Empty;
             WizardStateChanged();
         }
     }
 
-    private bool CanProbe() => !IsBusy && _setupValid && _credentialsStored && IsWritable;
+    // ── Storage capability evidence (returned by connect) ─────────────────
 
-    // ── Step 6: local root, mode and preview ───────────────────────────────
+    /// <summary>
+    /// Fills the storage check details from the post-consent capability
+    /// evidence the provider attached to the connect result. The provider runs
+    /// the checks after the final consent; none run before the preview.
+    /// </summary>
+    private void ApplyCapabilityEvidence(ProbeStorageResult evidence)
+    {
+        _capabilityEvidenceObserved = true;
+        ProbeChecks.Clear();
+        foreach (ProbeCheck check in evidence.Checks) ProbeChecks.Add(new ProbeCheckRow(check));
+        ProbeRunIdText = $"Probe run ID: {evidence.RunId}";
+        ProbeCapabilityText = $"Capability after the checks: {evidence.Capability}";
+        ProbeReportPathText = string.IsNullOrEmpty(evidence.ReportPath)
+            ? "Report path: the provider did not report one."
+            : $"Report path: {evidence.ReportPath}";
+        bool allPassed = evidence.Checks.Count != 0 && evidence.Checks.All(check => check.Outcome == ProbeOutcome.Passed);
+        ProbeStatusText = allPassed
+            ? "All capability checks passed."
+            : "The capability checks did not all pass; expand the details above for each expectation and observation.";
+        OnPropertyChanged(nameof(StorageCheckDetailsVisibility));
+    }
+
+    // ── Local root, mode and preview ──────────────────────────────────────
 
     [RelayCommand(CanExecute = nameof(CanPreview))]
     private async Task PreviewAsync(CancellationToken cancellationToken)
@@ -1569,11 +1598,6 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         if (!Path.IsPathRooted(rootPath))
         {
             ErrorText = "The local folder must be an absolute path.";
-            return;
-        }
-        if (IsWritable && !_probePassed)
-        {
-            ErrorText = "Writable mode requires supplemental publication credentials and a successful full probe first.";
             return;
         }
         using var request = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, cancellationToken);
@@ -1613,7 +1637,7 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         }
     }
 
-    private bool CanPreview() => !IsBusy && _setupValid && RootPathText.Trim().Length != 0 && (!IsWritable || _probePassed);
+    private bool CanPreview() => !IsBusy && _setupValid && RootPathText.Trim().Length != 0;
 
     private void ApplyPreview(PreviewConnectResult result)
     {
@@ -1622,6 +1646,7 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         _previewValid = true;
         RequiresReview = result.RequiresReview;
         ReviewConsent = false;
+        PublicHistoryConsent = false;
 
         CollisionSummary.Clear();
         foreach (CollisionCategorySummary summary in result.CollisionSummary) CollisionSummary.Add(new CollisionSummaryRow(summary));
@@ -1630,13 +1655,15 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         ProposedActions.Clear();
         foreach (ProposedActionRecord action in result.ProposedActions) ProposedActions.Add(new ProposedActionRow(action));
         CollisionSummaryEmptyText = result.CollisionSummary.Count == 0
-            ? "The preview recorded no collisions between the local folder and the remote drive."
+            ? "The preview recorded no collisions between the local folder and the bucket."
             : string.Empty;
 
         PreviewStatusText =
             $"Preview ID: {result.PreviewId}\n"
-            + $"HEAD generation: {(result.HeadGeneration is { } generation ? generation.ToString() : "none — this setup explicitly initializes a new managed drive")}\n"
+            + $"Action: {(result.Enable ? "Enable HFDrive in this bucket" : "Connect to the existing HF Drive")}\n"
+            + $"HEAD generation: {(result.HeadGeneration is { } generation ? generation.ToString() : "none — this setup creates the workspace at enable")}\n"
             + $"Local scan generation: {result.LocalScanGeneration}\n"
+            + $"Ordinary bucket files observed: {result.OrdinaryFileCount}\n"
             + $"Proposed actions: {result.ProposedActionCount} total, {result.ProposedActions.Count} shown\n"
             + $"Collisions: {result.Collisions.Count} shown of the recorded categories below\n"
             + $"Visibility: {result.Visibility}\n"
@@ -1645,17 +1672,20 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         ReviewText =
             $"Owner ID: {result.Binding.OwnerId} · kind: {result.Binding.OwnerKind} · namespace: {result.Binding.OwnerNamespace}\n"
             + $"Bucket ID: {result.Binding.BucketId} · name: {result.Binding.Bucket}\n"
-            + $"Managed prefix: \"{result.Binding.Prefix}\" · workspace: {result.Binding.WorkspaceId}\n"
+            + $"Bucket web: {BucketWebUrl.For(result.Binding.OwnerNamespace, result.Binding.Bucket)}\n"
+            + $"Workspace: {result.Binding.WorkspaceId}\n"
             + $"Visibility: {result.Visibility}\n"
+            + $"Action: {(result.Enable ? "Enable HFDrive in this bucket" : "Connect to the existing HF Drive")}\n"
+            + $"Ordinary bucket files observed: {result.OrdinaryFileCount}\n"
             + $"Local folder: {RootPathText.Trim()}\n"
             + $"Access mode: {(SelectedMode.Mode == ConnectionMode.ReadOnly ? "Read-only" : "Writable")}\n"
-            + $"HEAD generation: {(result.HeadGeneration is { } g ? g.ToString() : "none — explicit initialization")}\n"
-            + "HF Drive manages this prefix; its raw bucket layout differs from your Explorer folders.";
+            + $"HEAD generation: {(result.HeadGeneration is { } g ? g.ToString() : "none — this setup creates the workspace at enable")}\n"
+            + "Ordinary files stay at their literal bucket keys; HF Drive bookkeeping lives under .hfdrive/.";
 
         StatusText = "Connect preview produced from the persisted scan.";
     }
 
-    // ── Step 8: connect ────────────────────────────────────────────────────
+    // ── Connect ───────────────────────────────────────────────────────────
 
     [RelayCommand(CanExecute = nameof(CanConnect))]
     private async Task ConnectAsync(CancellationToken cancellationToken)
@@ -1664,8 +1694,9 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         using var request = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, cancellationToken);
         var scope = BeginScope();
         Guid previewId = _previewId;
+        bool acceptPublicHistory = PublicHistoryConsent;
         IsBusy = true;
-        BusyText = "Connecting the local folder…";
+        BusyText = _preview is { Enable: true } ? "Enabling HF Drive…" : "Connecting the local folder…";
         ErrorText = null;
         try
         {
@@ -1674,9 +1705,11 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
                 {
                     OperationId = Guid.NewGuid(),
                     PreviewId = previewId,
+                    AcceptPublicHistory = acceptPublicHistory,
                 }, request.Token)
                 .ConfigureAwait(true);
             if (IsScopeStale(scope)) return;
+            if (result.CapabilityEvidence is { } evidence) ApplyCapabilityEvidence(evidence);
             _connected = true;
             ConnectStatusText = "Connected. Provider-returned connection status:\n" + DescribeStatus(result.Status);
             StatusText = string.Empty;
@@ -1703,9 +1736,9 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         }
     }
 
-    private bool CanConnect() => !IsBusy && _previewValid && (!IsWritable || _probePassed)
+    private bool CanConnect() => !IsBusy && _previewValid && !_connected
         && (!RequiresReview || ReviewConsent)
-        && (SelectedSource.Source != SetupSource.InitializeNewManagedDrive || InitializeConsent) && !_connected;
+        && FinalActionBlockedReason.Length == 0;
 
     private async Task RefreshPreviewAfterChangeAsync(CancellationToken cancellationToken)
     {
@@ -1737,6 +1770,7 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         {
             // Stale consent must never survive a refreshed preview.
             ReviewConsent = false;
+            PublicHistoryConsent = false;
             CurrentStep = 3;
             WizardStateChanged();
         }
@@ -1764,7 +1798,7 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
             + $"Workspace: {status.WorkspaceId}\n"
             + $"Owner: {owner}\n"
             + $"Bucket: {status.Bucket.Name} (ID {status.Bucket.BucketId}, {status.Bucket.Visibility})\n"
-            + $"Managed prefix: \"{status.Prefix}\"\n"
+            + $"Bucket web: {BucketWebUrl.For(status.Bucket)}\n"
             + $"Local folder: {status.RootPath}\n"
             + $"Mode: {(status.Mode == ConnectionMode.ReadOnly ? "Read-only" : "Writable")}\n"
             + $"Capability: {status.Capability}\n"
@@ -1778,6 +1812,34 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
     }
 
     // ── Session events ─────────────────────────────────────────────────────
+
+    private void OnMainConnectionsChanged(object? sender, NotifyCollectionChangedEventArgs args) =>
+        RefreshRepairConnections();
+
+    private void RefreshRepairConnections()
+    {
+        for (int index = RepairConnections.Count - 1; index >= 0; index--)
+        {
+            Guid connectionId = RepairConnections[index].Status.ConnectionId;
+            bool stillWritable = _main.Connections.Any(candidate =>
+                candidate.Status.ConnectionId == connectionId
+                && candidate.Status.Mode == ConnectionMode.Writable);
+            if (!stillWritable) RepairConnections.RemoveAt(index);
+        }
+        foreach (ConnectionViewModel connection in _main.Connections)
+        {
+            if (connection.Status.Mode != ConnectionMode.Writable
+                || RepairConnections.Any(candidate => candidate.Status.ConnectionId == connection.Status.ConnectionId))
+                continue;
+            RepairConnections.Add(connection);
+        }
+        Guid? selectedId = SelectedRepairConnection?.Status.ConnectionId;
+        if (selectedId is null
+            || !RepairConnections.Any(connection => connection.Status.ConnectionId == selectedId))
+            SelectedRepairConnection = RepairConnections.FirstOrDefault();
+        OnPropertyChanged(nameof(IsRepairVisible));
+        OnPropertyChanged(nameof(RepairActionEnabled));
+    }
 
     private void OnSessionChanged(object? sender, EventArgs args) =>
         _dispatcher.TryEnqueue(() =>
@@ -1815,6 +1877,7 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         _disposed = true;
         _session.StateChanged -= OnSessionChanged;
         _main.PropertyChanged -= OnMainPropertyChanged;
+        _main.Connections.CollectionChanged -= OnMainConnectionsChanged;
         _lifetime.Cancel();
         _ownersRequest?.Cancel();
         _bucketsRequest?.Cancel();
