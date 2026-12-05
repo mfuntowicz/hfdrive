@@ -8,7 +8,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 
-use hfdrive_protocol::{read_frame, Body, Envelope, EnvelopeKind, ProtocolCodecError, Request};
+use hfdrive_protocol::{Body, Envelope, EnvelopeKind, ProtocolCodecError, Request, read_frame};
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/fixtures")
@@ -97,13 +97,16 @@ fn golden_frames_decode_and_reencode_byte_identically() {
             .expect("frame io")
             .expect("frame present");
         assert_eq!(frame, fixture.payload, "frame payload for {}", fixture.name);
-        assert!(source.is_empty(), "frame fully consumed for {}", fixture.name);
+        assert!(
+            source.is_empty(),
+            "frame fully consumed for {}",
+            fixture.name
+        );
 
         // Envelope layer: strict parse, then canonical re-encode must be
         // byte-identical to the golden payload.
-        let envelope = Envelope::parse(&frame).unwrap_or_else(|error| {
-            panic!("golden {} must parse, got {error}", fixture.name)
-        });
+        let envelope = Envelope::parse(&frame)
+            .unwrap_or_else(|error| panic!("golden {} must parse, got {error}", fixture.name));
         let reencoded = envelope
             .encode_canonical()
             .expect("canonical re-encode")
@@ -236,7 +239,10 @@ fn every_wire_method_has_typed_request_and_result_variants() {
         let method = fixture.envelope["method"].as_str().unwrap();
         if fixture.envelope["kind"].as_str() == Some("event") {
             assert!(
-                matches!(method, "status_changed" | "activity_changed" | "conflicts_changed"),
+                matches!(
+                    method,
+                    "status_changed" | "activity_changed" | "conflicts_changed"
+                ),
                 "unknown event {method}"
             );
         } else {

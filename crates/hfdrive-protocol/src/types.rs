@@ -367,7 +367,11 @@ pub struct ProgressUpdate {
     #[serde(with = "crate::dec_u64")]
     pub completed: u64,
     /// Total units, when known.
-    #[serde(default, with = "crate::dec_u64::option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "crate::dec_u64::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub total: Option<u64>,
     /// Display-only phase label.
     pub phase: String,
@@ -407,7 +411,7 @@ pub struct Bucket {
     pub visibility: Visibility,
 }
 
-/// Bucket/prefix selector before the managed workspace identity has been discovered.
+/// Bucket selector before the managed workspace identity has been discovered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteLocation {
@@ -421,11 +425,10 @@ pub struct RemoteLocation {
     pub bucket: String,
     /// Stable bucket identity.
     pub bucket_id: String,
-    /// Exact selected prefix.
-    pub prefix: String,
 }
 
-/// The validated remote binding selected for a connection.
+/// The validated remote binding selected for a connection. The managed
+/// namespace is always the fixed `.hfdrive` root key of the bound bucket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct RemoteBinding {
@@ -439,9 +442,7 @@ pub struct RemoteBinding {
     pub bucket: String,
     /// Stable bucket identifier.
     pub bucket_id: String,
-    /// Managed prefix inside the bucket.
-    pub prefix: String,
-    /// Workspace identifier of the managed namespace at that prefix.
+    /// Workspace identifier of the managed namespace at `.hfdrive`.
     pub workspace_id: Uuid,
 }
 
@@ -598,7 +599,11 @@ pub struct ActivityRecord {
     #[serde(with = "crate::dec_u64")]
     pub bytes_completed: u64,
     /// Logical bytes total, when known.
-    #[serde(default, with = "crate::dec_u64::option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "crate::dec_u64::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub bytes_total: Option<u64>,
     /// Display-only RFC 3339 timestamp.
     pub started_at: String,
@@ -618,8 +623,6 @@ pub struct ConnectionStatus {
     pub owner: Owner,
     /// Selected bucket.
     pub bucket: Bucket,
-    /// Managed prefix.
-    pub prefix: String,
     /// Absolute local root path.
     pub root_path: String,
     /// Access mode.
@@ -639,7 +642,11 @@ pub struct ConnectionStatus {
     /// Last commit applied locally.
     pub applied_commit: Option<Uuid>,
     /// Persisted observed generation counter, when known.
-    #[serde(default, with = "crate::dec_u64::option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "crate::dec_u64::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub observed_generation: Option<u64>,
     /// Files waiting to be uploaded.
     pub pending_files: u32,
@@ -681,7 +688,11 @@ pub struct ErrorObject {
     /// Human-readable, non-secret message.
     pub message: String,
     /// Retry hint in milliseconds (decimal string), when applicable.
-    #[serde(default, with = "crate::dec_u64::option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "crate::dec_u64::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub retry_after_ms: Option<u64>,
 }
 
@@ -749,7 +760,11 @@ pub struct GetStatusResult {
 pub struct SubscribeStatusRequest {
     /// Last event sequence the client observed; resubscribe after a gap
     /// delivers a full snapshot instead of deltas.
-    #[serde(default, with = "crate::dec_u64::option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "crate::dec_u64::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_sequence: Option<u64>,
 }
 request_method!(SubscribeStatusRequest, "subscribe_status");
@@ -1005,8 +1020,6 @@ pub struct BeginSetupRequest {
     pub account_key: String,
     /// Existing validated workspace or explicit new-workspace intent.
     pub binding: RemoteBinding,
-    /// Explicit permission to initialize this new empty prefix at final Connect.
-    pub initialize: bool,
     /// Acknowledged bucket-creation operation whose provenance this draft adopts.
     pub bucket_creation_operation_id: Option<Uuid>,
 }
@@ -1042,7 +1055,10 @@ pub struct SetPublicationCredentialsRequest {
     /// Base64 DPAPI ciphertext containing the complete credential pair and binding.
     pub protected_credentials: String,
 }
-request_method!(SetPublicationCredentialsRequest, "set_publication_credentials");
+request_method!(
+    SetPublicationCredentialsRequest,
+    "set_publication_credentials"
+);
 
 impl core::fmt::Debug for SetPublicationCredentialsRequest {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1107,6 +1123,11 @@ pub struct RepairStorageRequest {
     pub connection_id: Uuid,
     /// Source setup reservation whose verified protected credentials are reused.
     pub credentials_from_connection_id: Uuid,
+    /// Caller operation that staged a replacement on the target itself.
+    /// Required whenever a pending self-source replacement exists; repairs
+    /// from a separate source reservation omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_operation_id: Option<Uuid>,
 }
 request_method!(RepairStorageRequest, "repair_storage");
 
@@ -1153,10 +1174,17 @@ pub struct PreviewConnectResult {
     pub connection_id: Uuid,
     /// The validated binding the preview inspected.
     pub binding: RemoteBinding,
+    /// True when this preview enables HFDrive on an ordinary bucket whose
+    /// `.hfdrive` namespace does not exist yet; false when it connects an
+    /// existing validated workspace.
+    pub enable: bool,
     /// Visibility freshly observed for this preview, not an old picker hint.
     pub visibility: Visibility,
-    /// Actual HEAD generation, absent only for explicit empty-prefix initialization.
+    /// Actual HEAD generation, absent when no managed workspace exists yet.
     pub head_generation: Option<Uuid>,
+    /// Ordinary bucket files observed at their literal bucket paths.
+    #[serde(with = "crate::dec_u64")]
+    pub ordinary_file_count: u64,
     /// Local scan generation observed during the preview.
     #[serde(with = "crate::dec_u64")]
     pub local_scan_generation: u64,
@@ -1181,6 +1209,10 @@ pub struct ConnectRequest {
     pub operation_id: Uuid,
     /// Preview identifier from `preview_connect`.
     pub preview_id: Uuid,
+    /// Explicit consent that both the bucket's current files and its retained
+    /// history are accessible under the bucket's permissions; required when
+    /// the preview reports a public bucket.
+    pub accept_public_history: bool,
 }
 request_method!(ConnectRequest, "connect");
 
@@ -1192,6 +1224,8 @@ pub struct ConnectResult {
     pub connection_id: Uuid,
     /// Final status of the new connection.
     pub status: ConnectionStatus,
+    /// Evidence of the provider's post-consent capability check, when one ran.
+    pub capability_evidence: Option<ProbeStorageResult>,
 }
 
 /// `pause` request.

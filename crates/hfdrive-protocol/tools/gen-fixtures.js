@@ -42,7 +42,9 @@ const SAMPLE_ACCOUNT_KEY = require("crypto").createHash("sha256")
 function stringFor(name) {
   switch (name) {
     case "root_path": return "C:\\Users\\Public\\HFDriveTest";
-    case "prefix": return "hfdrive/0e5f6c4a-1111-4c2a-8b3b-0f9f2d6c7a01";
+    // The only remaining `prefix` field is PublicationProtectionContext's
+    // fixed provider-issued credential-binding evidence for `.hfdrive`.
+    case "prefix": return ".hfdrive";
     case "build_version": return "0.1.0";
     case "provider_version": return "0.1.0";
     case "expires_at": case "created_at": case "detected_at": case "started_at": case "updated_at":
@@ -388,7 +390,7 @@ gold("update_settings_request", "update_settings request with nested settings pa
 gold("preview_connect_request", "preview_connect request for a previously reserved binding",
   requestEnvelope(REQUEST_ID, "preview_connect", requestBody("preview_connect")));
 
-gold("begin_setup_request", "explicit initialization intent before credentials or root registration",
+gold("begin_setup_request", "durable setup reservation for the inspected binding before credentials or a local root (enable versus connect is decided by the provider's own inspection)",
   requestEnvelope(REQUEST_ID, "begin_setup", requestBody("begin_setup")));
 
 gold("begin_setup_response_result", "reserved setup and connection with exact public DPAPI protection context",
@@ -413,11 +415,56 @@ gold("list_history_response_result", "list_history result with nested history ch
     },
   }));
 
-gold("connect_response_result", "connect result carrying the new connection status",
+gold("connect_response_result", "connect result carrying the new connection status (capability evidence omitted when the connect ran no post-consent check)",
   responseEnvelope(REQUEST_ID, "connect", {
     result: {
       connection_id: uuidFor("connection_id"),
       status: sampleObject("connection_status"),
+    },
+  }));
+
+gold("preview_connect_response_result_enable",
+  "preview_connect result for an ordinary bucket without a managed workspace: enable is true, ordinary_file_count counts the observed ordinary bucket files and no HEAD generation exists yet",
+  responseEnvelope(REQUEST_ID, "preview_connect", {
+    result: resultBody("preview_connect", {
+      enable: true,
+      ordinary_file_count: "3",
+    }),
+  }));
+
+gold("preview_connect_response_result_connect",
+  "preview_connect result for an existing managed workspace: enable is false and the observed HEAD generation is reported",
+  responseEnvelope(REQUEST_ID, "preview_connect", {
+    result: resultBody("preview_connect", {
+      enable: false,
+      head_generation: uuidFor("head_generation"),
+      ordinary_file_count: "0",
+    }),
+  }));
+
+gold("connect_request_public_history_consent",
+  "connect request accepting the reviewed preview with explicit public-history consent (fresh mutation operation id, never the preview id)",
+  requestEnvelope(REQUEST_ID, "connect", {
+    operation_id: uuidFor("operation_id"),
+    preview_id: uuidFor("preview_id"),
+    accept_public_history: true,
+  }));
+
+gold("connect_request_no_public_history_consent",
+  "connect request for a private preview without public-history consent",
+  requestEnvelope(REQUEST_ID, "connect", {
+    operation_id: uuidFor("operation_id"),
+    preview_id: uuidFor("preview_id"),
+    accept_public_history: false,
+  }));
+
+gold("connect_response_result_capability_evidence",
+  "connect result carrying the provider's post-consent capability-check evidence alongside the new connection status",
+  responseEnvelope(REQUEST_ID, "connect", {
+    result: {
+      connection_id: uuidFor("connection_id"),
+      status: sampleObject("connection_status"),
+      capability_evidence: sampleObject("probe_storage_result"),
     },
   }));
 
@@ -507,7 +554,9 @@ gold("set_publication_credentials_response_result", "set_publication_credentials
 
 gold("repair_storage_request",
   "repair_storage request reusing one source setup reservation's verified publication credentials for an existing connected drive; no secret material travels on the wire",
-  requestEnvelope(REQUEST_ID, "repair_storage", requestBody("repair_storage")));
+  requestEnvelope(REQUEST_ID, "repair_storage", requestBody("repair_storage", {
+    staging_operation_id: uuidFor("staging_operation_id"),
+  })));
 
 gold("repair_storage_response_result",
   "repair_storage result with the repaired connection status and the fresh probe/report identity (no secret material)",
@@ -853,6 +902,55 @@ for (const [name, description, raw] of unlinkInvalids) {
   inv(name, description, "envelope", "malformed_frame", frameHex(toBytes(raw)), description);
 }
 
+// Ordinary-layout contract fixtures: the removed prefix/initialize members are
+// rejected even as legacy spellings (no prefix aliases), and the public-history
+// consent field is mandatory on connect. Bodies are built through the canonical
+// writer so only the injected member is wrong.
+const rawEnvelope = (kind, method, body) =>
+  "{\"protocol_major\":1,\"protocol_minor\":0,\"request_id\":\"" + REQUEST_ID +
+  "\",\"kind\":\"" + kind + "\",\"method\":\"" + method + "\",\"body\":" + canonicalValue(body) + "}";
+const beginSetupBody = (extra = {}) => ({
+  operation_id: uuidFor("operation_id"),
+  account_key: SAMPLE_ACCOUNT_KEY,
+  binding: sampleObject("remote_binding"),
+  ...extra,
+});
+const connectBody = (extra = {}) => ({
+  operation_id: uuidFor("operation_id"),
+  preview_id: uuidFor("preview_id"),
+  ...extra,
+});
+const layoutInvalids = [
+  ["reject_begin_setup_initialize_member",
+    "begin_setup request carrying the removed initialize member is rejected: enable versus connect is decided by the provider's own inspection",
+    rawEnvelope("request", "begin_setup", beginSetupBody({ initialize: true }))],
+  ["reject_remote_binding_prefix_member",
+    "begin_setup request whose binding carries the removed prefix member is rejected: the managed namespace is implicitly .hfdrive",
+    rawEnvelope("request", "begin_setup",
+      beginSetupBody({ binding: { ...sampleObject("remote_binding"), prefix: "hfdrive/x" } }))],
+  ["reject_remote_location_prefix_member",
+    "inspect_drive request whose location carries the removed prefix member is rejected",
+    rawEnvelope("request", "inspect_drive",
+      { location: { ...sampleObject("remote_location"), prefix: "hfdrive/x" }, limit: 200 })],
+  ["reject_status_prefix_member",
+    "connect response whose connection status carries the removed prefix member is rejected",
+    rawEnvelope("response", "connect", {
+      result: {
+        connection_id: uuidFor("connection_id"),
+        status: { ...sampleObject("connection_status"), prefix: "hfdrive/x" },
+      },
+    })],
+  ["reject_connect_consent_missing",
+    "connect request without the required accept_public_history consent field is rejected",
+    rawEnvelope("request", "connect", connectBody())],
+  ["reject_connect_consent_string",
+    "connect request whose accept_public_history consent is a string instead of a bool is rejected",
+    rawEnvelope("request", "connect", connectBody({ accept_public_history: "true" }))],
+];
+for (const [name, description, raw] of layoutInvalids) {
+  inv(name, description, "envelope", "malformed_frame", frameHex(toBytes(raw)), description);
+}
+
 // ---------------------------------------------------------------------------
 // spec/ipc-v1.schema.json
 // ---------------------------------------------------------------------------
@@ -1041,10 +1139,12 @@ fs.writeFileSync(path.join(SPEC, "ipc-v1.schema.json"), JSON.stringify(schema, n
 console.log(`wrote ${goldens.length} golden + ${invalids.length} invalid fixtures and spec/ipc-v1.schema.json`);
 
 // Cross-language DPAPI entropy vectors catch UUID mixed-endian and Unicode drift.
+// Both vectors use the fixed `.hfdrive` credential-binding evidence; the Unicode
+// regression lives in the non-identity-shape `subject` field.
 const protectionContext = sampleObject("publication_protection_context");
 const protectionVectors = [
   { context: protectionContext, operation_id: "00112233-4455-4677-8899-aabbccddeeff" },
-  { context: { ...protectionContext, prefix: "hfdrive/é/測試" }, operation_id: "ffeeddcc-bbaa-4988-8776-554433221100" },
+  { context: { ...protectionContext, subject: "é/測試" }, operation_id: "ffeeddcc-bbaa-4988-8776-554433221100" },
 ].map((value) => ({
   ...value,
   entropy: Array.from(require("crypto").createHash("sha256")

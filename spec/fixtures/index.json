@@ -143,7 +143,7 @@
     {
       "name": "begin_setup_request",
       "file": "golden/begin_setup_request.json",
-      "description": "explicit initialization intent before credentials or root registration",
+      "description": "durable setup reservation for the inspected binding before credentials or a local root (enable versus connect is decided by the provider's own inspection)",
       "expectation": {
         "parse": "accept"
       }
@@ -183,7 +183,47 @@
     {
       "name": "connect_response_result",
       "file": "golden/connect_response_result.json",
-      "description": "connect result carrying the new connection status",
+      "description": "connect result carrying the new connection status (capability evidence omitted when the connect ran no post-consent check)",
+      "expectation": {
+        "parse": "accept"
+      }
+    },
+    {
+      "name": "preview_connect_response_result_enable",
+      "file": "golden/preview_connect_response_result_enable.json",
+      "description": "preview_connect result for an ordinary bucket without a managed workspace: enable is true, ordinary_file_count counts the observed ordinary bucket files and no HEAD generation exists yet",
+      "expectation": {
+        "parse": "accept"
+      }
+    },
+    {
+      "name": "preview_connect_response_result_connect",
+      "file": "golden/preview_connect_response_result_connect.json",
+      "description": "preview_connect result for an existing managed workspace: enable is false and the observed HEAD generation is reported",
+      "expectation": {
+        "parse": "accept"
+      }
+    },
+    {
+      "name": "connect_request_public_history_consent",
+      "file": "golden/connect_request_public_history_consent.json",
+      "description": "connect request accepting the reviewed preview with explicit public-history consent (fresh mutation operation id, never the preview id)",
+      "expectation": {
+        "parse": "accept"
+      }
+    },
+    {
+      "name": "connect_request_no_public_history_consent",
+      "file": "golden/connect_request_no_public_history_consent.json",
+      "description": "connect request for a private preview without public-history consent",
+      "expectation": {
+        "parse": "accept"
+      }
+    },
+    {
+      "name": "connect_response_result_capability_evidence",
+      "file": "golden/connect_response_result_capability_evidence.json",
+      "description": "connect result carrying the provider's post-consent capability-check evidence alongside the new connection status",
       "expectation": {
         "parse": "accept"
       }
@@ -693,6 +733,48 @@
       "stage": "envelope",
       "error_code": "malformed_frame",
       "description": "prepare_unlink result without the required preview_id is rejected"
+    },
+    {
+      "name": "reject_begin_setup_initialize_member",
+      "file": "invalid/reject_begin_setup_initialize_member.json",
+      "stage": "envelope",
+      "error_code": "malformed_frame",
+      "description": "begin_setup request carrying the removed initialize member is rejected: enable versus connect is decided by the provider's own inspection"
+    },
+    {
+      "name": "reject_remote_binding_prefix_member",
+      "file": "invalid/reject_remote_binding_prefix_member.json",
+      "stage": "envelope",
+      "error_code": "malformed_frame",
+      "description": "begin_setup request whose binding carries the removed prefix member is rejected: the managed namespace is implicitly .hfdrive"
+    },
+    {
+      "name": "reject_remote_location_prefix_member",
+      "file": "invalid/reject_remote_location_prefix_member.json",
+      "stage": "envelope",
+      "error_code": "malformed_frame",
+      "description": "inspect_drive request whose location carries the removed prefix member is rejected"
+    },
+    {
+      "name": "reject_status_prefix_member",
+      "file": "invalid/reject_status_prefix_member.json",
+      "stage": "envelope",
+      "error_code": "malformed_frame",
+      "description": "connect response whose connection status carries the removed prefix member is rejected"
+    },
+    {
+      "name": "reject_connect_consent_missing",
+      "file": "invalid/reject_connect_consent_missing.json",
+      "stage": "envelope",
+      "error_code": "malformed_frame",
+      "description": "connect request without the required accept_public_history consent field is rejected"
+    },
+    {
+      "name": "reject_connect_consent_string",
+      "file": "invalid/reject_connect_consent_string.json",
+      "stage": "envelope",
+      "error_code": "malformed_frame",
+      "description": "connect request whose accept_public_history consent is a string instead of a bool is rejected"
     }
   ]
 }

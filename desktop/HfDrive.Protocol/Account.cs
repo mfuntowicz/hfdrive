@@ -45,7 +45,7 @@ public sealed record AccountStatus
     public static AccountStatus SignedOut { get; } = new() { State = AuthenticationState.SignedOut };
 }
 
-/// <summary>Bucket and prefix before a workspace identity has been discovered.</summary>
+/// <summary>Bucket before a workspace identity has been discovered.</summary>
 public sealed record RemoteLocation
 {
     public required string OwnerNamespace { get; init; }
@@ -53,7 +53,6 @@ public sealed record RemoteLocation
     public required OwnerKind OwnerKind { get; init; }
     public required string Bucket { get; init; }
     public required string BucketId { get; init; }
-    public required string Prefix { get; init; }
 }
 
 /// <summary>Canonical JSON plus operation UUID RFC bytes is hashed for DPAPI IPC entropy.</summary>
@@ -83,13 +82,15 @@ public sealed record PublicationProtectionContext
     }
 }
 
-/// <summary>Reserve an exact setup binding; initialization still requires final Connect.</summary>
+/// <summary>
+/// Reserve an exact setup binding; enable versus connect is decided by the
+/// provider's own inspection.
+/// </summary>
 public sealed record BeginSetupRequest
 {
     public required Guid OperationId { get; init; }
     public required string AccountKey { get; init; }
     public required RemoteBinding Binding { get; init; }
-    public required bool Initialize { get; init; }
     public Guid? BucketCreationOperationId { get; init; }
 }
 

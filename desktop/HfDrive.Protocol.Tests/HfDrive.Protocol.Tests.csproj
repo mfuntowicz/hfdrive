@@ -36,6 +36,7 @@
     <Compile Include="..\HfDrive.Desktop\ViewModels\SettingsQuantity.cs" Link="SettingsQuantity.cs" />
     <Compile Include="..\HfDrive.Desktop\Services\TrayMenuPlacement.cs" Link="TrayMenuPlacement.cs" />
     <Compile Include="..\HfDrive.Desktop\ViewModels\TrayActivityTabSelection.cs" Link="TrayActivityTabSelection.cs" />
+    <Compile Include="..\HfDrive.Desktop\ViewModels\SetupCredentialReview.cs" Link="SetupCredentialReview.cs" />
   </ItemGroup>
 
 </Project>

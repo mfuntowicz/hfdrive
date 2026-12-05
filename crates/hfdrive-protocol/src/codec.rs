@@ -105,7 +105,9 @@ where
 ///
 /// The caller inspects `protocol_major`/`protocol_minor` and replies with the
 /// supported versions before closing when they differ.
-pub async fn read_envelope_handshake<R>(reader: &mut R) -> Result<Option<Envelope>, ProtocolCodecError>
+pub async fn read_envelope_handshake<R>(
+    reader: &mut R,
+) -> Result<Option<Envelope>, ProtocolCodecError>
 where
     R: AsyncRead + Unpin,
 {
@@ -116,7 +118,10 @@ where
 }
 
 /// Encodes and writes one envelope frame.
-pub async fn write_envelope<W>(writer: &mut W, envelope: &Envelope) -> Result<(), ProtocolCodecError>
+pub async fn write_envelope<W>(
+    writer: &mut W,
+    envelope: &Envelope,
+) -> Result<(), ProtocolCodecError>
 where
     W: AsyncWrite + Unpin,
 {
@@ -224,9 +229,11 @@ mod tests {
     async fn write_rejects_empty_and_oversized_payloads() {
         let mut sink = Sink(Vec::new());
         assert!(write_frame(&mut sink, b"").await.is_err());
-        assert!(write_frame(&mut sink, &vec![0u8; MAX_FRAME_BYTES + 1])
-            .await
-            .is_err());
+        assert!(
+            write_frame(&mut sink, &vec![0u8; MAX_FRAME_BYTES + 1])
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

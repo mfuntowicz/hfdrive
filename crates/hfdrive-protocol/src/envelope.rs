@@ -369,11 +369,7 @@ impl Envelope {
     }
 
     /// Builds a response envelope at protocol 1.0.
-    pub fn response(
-        request_id: Uuid,
-        request_method: &str,
-        outcome: Response,
-    ) -> Self {
+    pub fn response(request_id: Uuid, request_method: &str, outcome: Response) -> Self {
         Envelope {
             protocol_major: PROTOCOL_MAJOR,
             protocol_minor: PROTOCOL_MINOR,
@@ -613,7 +609,10 @@ fn decode_request(method: &str, value: Value) -> Result<Request, ProtocolCodecEr
     )
 }
 
-pub(crate) fn decode_result(method: &str, value: Value) -> Result<ResponseResult, ProtocolCodecError> {
+pub(crate) fn decode_result(
+    method: &str,
+    value: Value,
+) -> Result<ResponseResult, ProtocolCodecError> {
     let result = dispatch!(
         value,
         method,
@@ -686,7 +685,8 @@ fn decode_error(value: Value) -> Result<ProtocolError, ProtocolCodecError> {
     // Accept the typed ErrorObject shape ("code","message","retry_after_ms").
     let mut map = map;
     let code_text = take_string(&mut map, "code")?;
-    let code = ProtocolErrorCode::from_wire(&code_text).ok_or(ProtocolCodecError::InvalidField("code"))?;
+    let code =
+        ProtocolErrorCode::from_wire(&code_text).ok_or(ProtocolCodecError::InvalidField("code"))?;
     let message = take_string(&mut map, "message")?;
     let retry_after_ms = match map.remove("retry_after_ms") {
         None | Some(Value::Null) => None,
@@ -721,7 +721,10 @@ fn take_value(map: &mut Map<String, Value>, key: &str) -> Result<Value, Protocol
         .ok_or(ProtocolCodecError::InvalidField("missing member"))
 }
 
-fn take_string(map: &mut Map<String, Value>, key: &'static str) -> Result<String, ProtocolCodecError> {
+fn take_string(
+    map: &mut Map<String, Value>,
+    key: &'static str,
+) -> Result<String, ProtocolCodecError> {
     match take_value(map, key)? {
         Value::String(text) => Ok(text),
         _ => Err(ProtocolCodecError::InvalidField(key)),
@@ -934,7 +937,8 @@ mod parse {
             }
             let text = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
                 .map_err(|_| ProtocolCodecError::InvalidJson)?;
-            let value = u16::from_str_radix(text, 16).map_err(|_| ProtocolCodecError::InvalidJson)?;
+            let value =
+                u16::from_str_radix(text, 16).map_err(|_| ProtocolCodecError::InvalidJson)?;
             self.pos += 4;
             Ok(value)
         }
@@ -983,9 +987,10 @@ mod parse {
             let text = std::str::from_utf8(&self.bytes[start..self.pos])
                 .map_err(|_| ProtocolCodecError::InvalidJson)?;
             if is_float {
-                serde_json::Number::from_f64(text.parse::<f64>().map_err(|_| {
-                    ProtocolCodecError::InvalidJson
-                })?)
+                serde_json::Number::from_f64(
+                    text.parse::<f64>()
+                        .map_err(|_| ProtocolCodecError::InvalidJson)?,
+                )
                 .map(Value::Number)
                 .ok_or(ProtocolCodecError::InvalidJson)
             } else {
@@ -1117,10 +1122,7 @@ mod tests {
         let bytes = br#"{"protocol_major":2,"protocol_minor":7,"request_id":"00000000-0000-4000-8000-000000000000","kind":"request","method":"hello","body":{"protocol_major":2,"protocol_minor":7,"role":"cli","build_version":"x"}}"#;
         assert!(matches!(
             Envelope::parse(bytes),
-            Err(ProtocolCodecError::VersionMismatch {
-                major: 2,
-                minor: 7
-            })
+            Err(ProtocolCodecError::VersionMismatch { major: 2, minor: 7 })
         ));
         let parsed = Envelope::parse_handshake(bytes).unwrap();
         assert!(matches!(parsed.body, Body::Request(Request::Hello(_))));
@@ -1168,7 +1170,11 @@ mod tests {
         );
         let bytes = err.encode_canonical().unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
-        assert!(text.contains(r#""body":{"error":{"code":"busy","message":"retry","retry_after_ms":"50""#));
+        assert!(
+            text.contains(
+                r#""body":{"error":{"code":"busy","message":"retry","retry_after_ms":"50""#
+            )
+        );
         assert_eq!(Envelope::parse(&bytes).unwrap(), err);
     }
 

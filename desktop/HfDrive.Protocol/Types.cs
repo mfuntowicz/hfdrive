@@ -54,7 +54,10 @@ public sealed record Bucket
     public required Visibility Visibility { get; init; }
 }
 
-/// <summary>The validated remote binding selected for a connection.</summary>
+/// <summary>
+/// The validated remote binding selected for a connection. The managed
+/// namespace is always the fixed .hfdrive root key of the bound bucket.
+/// </summary>
 public sealed record RemoteBinding
 {
     /// <summary>Canonical owner namespace.</summary>
@@ -72,10 +75,7 @@ public sealed record RemoteBinding
     /// <summary>Stable bucket identifier.</summary>
     public required string BucketId { get; init; }
 
-    /// <summary>Managed prefix inside the bucket.</summary>
-    public required string Prefix { get; init; }
-
-    /// <summary>Workspace identifier of the managed namespace at that prefix.</summary>
+    /// <summary>Workspace identifier of the managed namespace at .hfdrive.</summary>
     public required Guid WorkspaceId { get; init; }
 }
 
@@ -241,9 +241,6 @@ public sealed record ConnectionStatus
 
     /// <summary>Selected bucket.</summary>
     public required Bucket Bucket { get; init; }
-
-    /// <summary>Managed prefix.</summary>
-    public required string Prefix { get; init; }
 
     /// <summary>Absolute local root path.</summary>
     public required string RootPath { get; init; }

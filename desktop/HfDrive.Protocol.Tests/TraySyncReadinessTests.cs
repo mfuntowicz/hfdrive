@@ -54,7 +54,6 @@ public sealed class TraySyncReadinessTests
             Namespace = "owner-ns",
             Visibility = Visibility.Private,
         },
-        Prefix = "hfdrive/workspace",
         RootPath = $@"C:\sync\{connectionId:N}",
         Mode = mode,
         Capability = capability,

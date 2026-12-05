@@ -52,7 +52,6 @@ public sealed class TrayIssueProjectionTests
             Namespace = "owner-ns",
             Visibility = Visibility.Private,
         },
-        Prefix = "hfdrive/workspace",
         RootPath = $@"C:\sync\{connectionId:N}",
         Mode = ConnectionMode.Writable,
         Capability = CapabilityState.Writable,

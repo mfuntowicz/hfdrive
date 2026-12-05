@@ -138,7 +138,11 @@ pub struct ProtocolError {
     /// Human-readable, non-secret message.
     pub message: String,
     /// Retry hint in milliseconds (decimal string), when applicable.
-    #[serde(default, with = "crate::dec_u64::option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "crate::dec_u64::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub retry_after_ms: Option<u64>,
 }
 
@@ -226,8 +230,14 @@ mod tests {
     fn oauth_client_error_has_one_canonical_wire_spelling() {
         let code = ProtocolErrorCode::OAuthClientNotConfigured;
         assert_eq!(code.wire(), "oauth_client_not_configured");
-        assert_eq!(serde_json::to_string(&code).unwrap(), "\"oauth_client_not_configured\"");
-        assert_eq!(serde_json::from_str::<ProtocolErrorCode>("\"oauth_client_not_configured\"").unwrap(), code);
+        assert_eq!(
+            serde_json::to_string(&code).unwrap(),
+            "\"oauth_client_not_configured\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ProtocolErrorCode>("\"oauth_client_not_configured\"").unwrap(),
+            code
+        );
         assert_eq!(ProtocolErrorCode::from_wire(code.wire()), Some(code));
     }
 }

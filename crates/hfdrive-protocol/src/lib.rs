@@ -34,12 +34,10 @@ mod errors;
 mod types;
 
 pub use account::*;
-pub use codec::{
-    read_envelope, read_envelope_handshake, read_frame, write_envelope, write_frame,
-};
+pub use codec::{read_envelope, read_envelope_handshake, read_frame, write_envelope, write_frame};
 pub use envelope::{
-    Body, Envelope, EnvelopeKind, Event, Request, Response, ResponseResult, ALL_METHODS,
-    MAX_FRAME_BYTES, MAX_JSON_DEPTH, MAX_PAGE_LIMIT, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    ALL_METHODS, Body, Envelope, EnvelopeKind, Event, MAX_FRAME_BYTES, MAX_JSON_DEPTH,
+    MAX_PAGE_LIMIT, PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response, ResponseResult,
 };
 pub use errors::{ProtocolCodecError, ProtocolError, ProtocolErrorCode};
 pub use types::*;

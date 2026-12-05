@@ -343,6 +343,9 @@ public sealed record RepairStorageRequest
 
     /// <summary>Source setup reservation whose verified protected credentials are reused.</summary>
     public required Guid CredentialsFromConnectionId { get; init; }
+
+    /// <summary>Caller operation that staged a replacement on the target itself.</summary>
+    public Guid? StagingOperationId { get; init; }
 }
 
 /// <summary>repair_storage result.</summary>
@@ -396,11 +399,21 @@ public sealed record PreviewConnectResult
     /// <summary>The validated binding the preview inspected.</summary>
     public required RemoteBinding Binding { get; init; }
 
+    /// <summary>
+    /// True when this preview enables HFDrive on an ordinary bucket whose
+    /// .hfdrive namespace does not exist yet; false when it connects an
+    /// existing validated workspace.
+    /// </summary>
+    public required bool Enable { get; init; }
+
     /// <summary>Freshly observed visibility, included in final consent.</summary>
     public required Visibility Visibility { get; init; }
 
-    /// <summary>Actual HEAD generation, absent for explicit empty-prefix initialization.</summary>
+    /// <summary>Actual HEAD generation, absent when no managed workspace exists yet.</summary>
     public Guid? HeadGeneration { get; init; }
+
+    /// <summary>Ordinary bucket files observed at their literal bucket paths (decimal string on the wire).</summary>
+    public required ulong OrdinaryFileCount { get; init; }
 
     /// <summary>Local scan generation observed during the preview (decimal string on the wire).</summary>
     public required ulong LocalScanGeneration { get; init; }
@@ -429,6 +442,13 @@ public sealed record ConnectRequest
 
     /// <summary>Preview identifier from preview_connect.</summary>
     public required Guid PreviewId { get; init; }
+
+    /// <summary>
+    /// Explicit consent that both the bucket's current files and its retained
+    /// history are accessible under the bucket's permissions; required when
+    /// the preview reports a public bucket.
+    /// </summary>
+    public required bool AcceptPublicHistory { get; init; }
 }
 
 /// <summary>connect result.</summary>
@@ -439,6 +459,9 @@ public sealed record ConnectResult
 
     /// <summary>Final status of the new connection.</summary>
     public required ConnectionStatus Status { get; init; }
+
+    /// <summary>Evidence of the provider's post-consent capability check, when one ran.</summary>
+    public ProbeStorageResult? CapabilityEvidence { get; init; }
 }
 
 /// <summary>pause request.</summary>
