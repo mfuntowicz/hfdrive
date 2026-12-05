@@ -6,49 +6,50 @@
 //! dispatch trait. No handwritten ABI: every struct, union and function
 //! comes from the generated `windows` 0.62.2 projection.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use hfdrive_core::ids::WorkspaceId;
 use windows::Win32::Foundation::NTSTATUS;
 use windows::Win32::Storage::CloudFilters::{
-    CfConnectSyncRoot, CfConvertToPlaceholder, CfCreatePlaceholders, CfDehydratePlaceholder,
-    CfDisconnectSyncRoot, CfExecute, CfGetPlaceholderInfo, CfGetPlaceholderRangeInfo,
+    CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION,
+    CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, CF_CALLBACK_TYPE_CANCEL_FETCH_PLACEHOLDERS,
+    CF_CALLBACK_TYPE_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS, CF_CALLBACK_TYPE_NONE,
+    CF_CALLBACK_TYPE_NOTIFY_DELETE, CF_CALLBACK_TYPE_NOTIFY_DELETE_COMPLETION,
+    CF_CALLBACK_TYPE_NOTIFY_RENAME, CF_CALLBACK_TYPE_NOTIFY_RENAME_COMPLETION, CF_CONNECTION_KEY,
+    CF_CONVERT_FLAG_MARK_IN_SYNC, CF_CREATE_FLAG_NONE, CF_DEHYDRATE_FLAG_NONE, CF_FILE_RANGE,
+    CF_FS_METADATA, CF_HYDRATE_FLAG_NONE, CF_IN_SYNC_STATE_IN_SYNC, CF_OPEN_FILE_FLAG_EXCLUSIVE,
+    CF_OPEN_FILE_FLAG_FOREGROUND, CF_OPEN_FILE_FLAG_WRITE_ACCESS,
+    CF_OPERATION_ACK_DELETE_FLAG_NONE, CF_OPERATION_ACK_RENAME_FLAG_NONE, CF_OPERATION_INFO,
+    CF_OPERATION_PARAMETERS, CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
+    CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION,
+    CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE, CF_OPERATION_TYPE, CF_OPERATION_TYPE_ACK_DELETE,
+    CF_OPERATION_TYPE_ACK_RENAME, CF_OPERATION_TYPE_TRANSFER_DATA,
+    CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS, CF_PIN_STATE_EXCLUDED, CF_PIN_STATE_PINNED,
+    CF_PIN_STATE_UNPINNED, CF_PLACEHOLDER_BASIC_INFO, CF_PLACEHOLDER_CREATE_FLAGS,
+    CF_PLACEHOLDER_CREATE_INFO, CF_PLACEHOLDER_INFO_BASIC, CF_PLACEHOLDER_MAX_FILE_IDENTITY_LENGTH,
+    CF_PLACEHOLDER_RANGE_INFO_ONDISK, CF_REVERT_FLAG_NONE, CF_SET_IN_SYNC_FLAG_NONE,
+    CF_SET_PIN_FLAG_NONE, CF_SYNC_ROOT_BASIC_INFO, CF_SYNC_ROOT_INFO_BASIC,
+    CF_SYNC_ROOT_INFO_STANDARD, CF_SYNC_ROOT_STANDARD_INFO, CF_UPDATE_FLAG_DEHYDRATE,
+    CF_UPDATE_FLAG_MARK_IN_SYNC, CF_UPDATE_FLAG_VERIFY_IN_SYNC, CfConnectSyncRoot,
+    CfConvertToPlaceholder, CfCreatePlaceholders, CfDehydratePlaceholder, CfDisconnectSyncRoot,
+    CfExecute, CfGetPlaceholderInfo, CfGetPlaceholderRangeInfo,
     CfGetPlaceholderStateFromAttributeTag, CfGetSyncRootInfoByPath, CfHydratePlaceholder,
-    CfOpenFileWithOplock, CfReportProviderProgress, CfRevertPlaceholder,
-    CfSetInSyncState, CfSetPinState, CfUpdatePlaceholder, CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS,
-    CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_CANCEL_FETCH_DATA,
-    CF_CALLBACK_TYPE_CANCEL_FETCH_PLACEHOLDERS, CF_CALLBACK_TYPE_FETCH_DATA,
-    CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS, CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DELETE,
-    CF_CALLBACK_TYPE_NOTIFY_DELETE_COMPLETION, CF_CALLBACK_TYPE_NOTIFY_RENAME,
-    CF_CALLBACK_TYPE_NOTIFY_RENAME_COMPLETION, CF_CONNECTION_KEY, CF_CONVERT_FLAG_MARK_IN_SYNC,
-    CF_CREATE_FLAG_NONE, CF_DEHYDRATE_FLAG_NONE, CF_FILE_RANGE, CF_FS_METADATA,
-    CF_HYDRATE_FLAG_NONE, CF_IN_SYNC_STATE_IN_SYNC, CF_OPEN_FILE_FLAG_EXCLUSIVE,
-    CF_OPEN_FILE_FLAG_FOREGROUND, CF_OPEN_FILE_FLAG_WRITE_ACCESS, CF_OPERATION_ACK_DELETE_FLAG_NONE,
-    CF_OPERATION_ACK_RENAME_FLAG_NONE, CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
-    CF_OPERATION_TRANSFER_DATA_FLAG_NONE, CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION,
-    CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE,
-    CF_OPERATION_TYPE, CF_OPERATION_TYPE_ACK_DELETE, CF_OPERATION_TYPE_ACK_RENAME,
-    CF_OPERATION_TYPE_TRANSFER_DATA, CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS,
-    CF_PLACEHOLDER_BASIC_INFO, CF_PLACEHOLDER_CREATE_FLAGS, CF_PLACEHOLDER_CREATE_INFO,
-    CF_PLACEHOLDER_INFO_BASIC, CF_PLACEHOLDER_MAX_FILE_IDENTITY_LENGTH,
-    CF_SYNC_ROOT_BASIC_INFO, CF_SYNC_ROOT_INFO_BASIC,
-    CF_PLACEHOLDER_RANGE_INFO_ONDISK, CF_PIN_STATE_PINNED,
-    CF_PIN_STATE_EXCLUDED, CF_PIN_STATE_UNPINNED, CF_REVERT_FLAG_NONE, CF_SET_IN_SYNC_FLAG_NONE,
-    CF_SET_PIN_FLAG_NONE, CF_UPDATE_FLAG_MARK_IN_SYNC, CF_UPDATE_FLAG_VERIFY_IN_SYNC,
+    CfOpenFileWithOplock, CfReportProviderProgress, CfRevertPlaceholder, CfSetInSyncState,
+    CfSetPinState, CfUpdatePlaceholder,
 };
 
+use super::handle::{CfaHandle, ProtectedHandle};
 use crate::cfapi::events::{
     AckToken, CancelRanges, DeleteCompletion, DeleteNotification, FetchFailure, FetchRequest,
     PlaceholdersRequest, ProviderEvent, RenameCompletion, RenameNotification, TransferStatus,
 };
 use crate::cfapi::identity::PlaceholderIdentity;
-use super::handle::{CfaHandle, ProtectedHandle};
 
 // ---------------------------------------------------------------------------
 // EventSink: the safe side of the boundary
@@ -134,9 +135,13 @@ fn ntstatus(status: TransferStatus) -> NTSTATUS {
             FetchFailure::NeedsSignIn => {
                 windows::Win32::Foundation::STATUS_CLOUD_FILE_AUTHENTICATION_FAILED
             }
-            FetchFailure::Offline => windows::Win32::Foundation::STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE,
+            FetchFailure::Offline => {
+                windows::Win32::Foundation::STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE
+            }
             FetchFailure::Missing => windows::Win32::Foundation::STATUS_OBJECT_NAME_NOT_FOUND,
-            FetchFailure::Cancelled => windows::Win32::Foundation::STATUS_CLOUD_FILE_REQUEST_CANCELED,
+            FetchFailure::Cancelled => {
+                windows::Win32::Foundation::STATUS_CLOUD_FILE_REQUEST_CANCELED
+            }
             FetchFailure::PermissionDenied => {
                 windows::Win32::Foundation::STATUS_CLOUD_FILE_ACCESS_DENIED
             }
@@ -218,7 +223,9 @@ fn dispatch(
             return;
         }
         let ctx = {
-            let contexts = CALLBACK_CONTEXTS.lock().unwrap_or_else(|error| error.into_inner());
+            let contexts = CALLBACK_CONTEXTS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             let Some(context) = contexts.get(&(info.CallbackContext as usize)).cloned() else {
                 return;
             };
@@ -301,9 +308,9 @@ fn handle_fetch_data(
         file_size,
         required,
         optional,
-        explicit_hydration: fetch
-            .Flags
-            .contains(windows::Win32::Storage::CloudFilters::CF_CALLBACK_FETCH_DATA_FLAG_EXPLICIT_HYDRATION),
+        explicit_hydration: fetch.Flags.contains(
+            windows::Win32::Storage::CloudFilters::CF_CALLBACK_FETCH_DATA_FLAG_EXPLICIT_HYDRATION,
+        ),
         recovery: fetch
             .Flags
             .contains(windows::Win32::Storage::CloudFilters::CF_CALLBACK_FETCH_DATA_FLAG_RECOVERY),
@@ -533,8 +540,11 @@ fn copy_identity(info: &CF_CALLBACK_INFO) -> Vec<u8> {
     // SAFETY: the OS points at a live identity buffer of the given length
     // for the duration of the callback.
     unsafe {
-        std::slice::from_raw_parts(info.FileIdentity as *const u8, info.FileIdentityLength as usize)
-            .to_vec()
+        std::slice::from_raw_parts(
+            info.FileIdentity as *const u8,
+            info.FileIdentityLength as usize,
+        )
+        .to_vec()
     }
 }
 
@@ -805,7 +815,10 @@ fn device_designator(path: &[u16]) -> Option<(VolumeDesignator<'_>, usize)> {
     if !is_harddisk_volume(volume) {
         return None;
     }
-    Some((VolumeDesignator::Device(volume), designator_start(path, end)?))
+    Some((
+        VolumeDesignator::Device(volume),
+        designator_start(path, end)?,
+    ))
 }
 
 fn bare_volume_relative(path: &[u16]) -> Option<(VolumeDesignator<'_>, usize)> {
@@ -853,7 +866,9 @@ fn is_harddisk_volume(span: &[u16]) -> bool {
     ];
     span.len() > VOLUME.len()
         && super::nls::equal_ordinal_ignore_case(&span[..VOLUME.len()], &VOLUME)
-        && span[VOLUME.len()..].iter().all(|&unit| is_ascii_digit(unit))
+        && span[VOLUME.len()..]
+            .iter()
+            .all(|&unit| is_ascii_digit(unit))
 }
 
 /// A component is a real name: non-empty, not `.`/`..`, and free of the
@@ -1013,7 +1028,10 @@ pub(crate) fn connect(
             return Err(super::error_code(&error));
         }
     };
-    Ok(Connected { key: key.0, context })
+    Ok(Connected {
+        key: key.0,
+        context,
+    })
 }
 
 /// Marks callbacks closed, disconnects while their context remains
@@ -1024,7 +1042,8 @@ pub(crate) fn connect(
 pub(crate) fn disconnect(connected: &Connected) -> Result<(), u32> {
     connected.context.closed.store(true, Ordering::SeqCst);
     unsafe {
-        CfDisconnectSyncRoot(CF_CONNECTION_KEY(connected.key)).map_err(|e| super::error_code(&e))?;
+        CfDisconnectSyncRoot(CF_CONNECTION_KEY(connected.key))
+            .map_err(|e| super::error_code(&e))?;
     }
     CALLBACK_CONTEXTS
         .lock()
@@ -1041,8 +1060,10 @@ pub(crate) fn disconnect(connected: &Connected) -> Result<(), u32> {
 // ---------------------------------------------------------------------------
 
 fn operation_param_size<T>() -> u32 {
-    (offset_of!(windows::Win32::Storage::CloudFilters::CF_OPERATION_PARAMETERS, Anonymous)
-        + size_of::<T>()) as u32
+    (offset_of!(
+        windows::Win32::Storage::CloudFilters::CF_OPERATION_PARAMETERS,
+        Anonymous
+    ) + size_of::<T>()) as u32
 }
 
 /// Complete (or fail) one `FETCH_DATA` request chunk. `bytes` stays alive
@@ -1056,7 +1077,9 @@ pub(crate) fn transfer_data(
     bytes: &[u8],
 ) -> Result<(), u32> {
     let mut parameters = default_operation_parameters();
-    parameters.ParamSize = operation_param_size::<windows::Win32::Storage::CloudFilters::CF_OPERATION_PARAMETERS_0_0>();
+    parameters.ParamSize = operation_param_size::<
+        windows::Win32::Storage::CloudFilters::CF_OPERATION_PARAMETERS_0_0,
+    >();
     // Writing the active union member of a zeroed parameters struct is safe;
     // `bytes` outlives the synchronous `execute` call below.
     parameters.Anonymous.TransferData =
@@ -1067,11 +1090,7 @@ pub(crate) fn transfer_data(
             Offset: offset,
             Length: bytes.len() as i64,
         };
-    execute(
-        ack,
-        CF_OPERATION_TYPE_TRANSFER_DATA,
-        &mut parameters,
-    )
+    execute(ack, CF_OPERATION_TYPE_TRANSFER_DATA, &mut parameters)
 }
 
 /// Fail a FETCH_DATA request over the exact OS-required range. Failure length
@@ -1083,7 +1102,9 @@ pub(crate) fn fail_transfer(
     length: i64,
 ) -> Result<(), u32> {
     let mut parameters = default_operation_parameters();
-    parameters.ParamSize = operation_param_size::<windows::Win32::Storage::CloudFilters::CF_OPERATION_PARAMETERS_0_0>();
+    parameters.ParamSize = operation_param_size::<
+        windows::Win32::Storage::CloudFilters::CF_OPERATION_PARAMETERS_0_0,
+    >();
     parameters.Anonymous.TransferData =
         windows::Win32::Storage::CloudFilters::CF_OPERATION_PARAMETERS_0_0 {
             Flags: CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
@@ -1154,7 +1175,9 @@ pub(crate) fn transfer_placeholders(
         .map(|(i, entry)| placeholder_create_info(entry, &mut wide_names[i], &identities[i]))
         .collect();
     let mut parameters = default_operation_parameters();
-    parameters.ParamSize = operation_param_size::<windows::Win32::Storage::CloudFilters::CF_OPERATION_PARAMETERS_0_4>();
+    parameters.ParamSize = operation_param_size::<
+        windows::Win32::Storage::CloudFilters::CF_OPERATION_PARAMETERS_0_4,
+    >();
     // Writing the active union member is safe; the name/identity arrays stay
     // alive until `execute` returns. `PlaceholderArray` is NULL for an empty
     // batch (a dangling non-null pointer is not a valid buffer) and
@@ -1177,7 +1200,11 @@ pub(crate) fn transfer_placeholders(
             PlaceholderCount: array.len() as u32,
             EntriesProcessed: 0,
         };
-    execute(ack, CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS, &mut parameters)?;
+    execute(
+        ack,
+        CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS,
+        &mut parameters,
+    )?;
     // SAFETY: reading the output member back after `CfExecute` returned.
     let processed = unsafe { parameters.Anonymous.TransferPlaceholders.EntriesProcessed };
     Ok(entry_results(&array, processed))
@@ -1192,9 +1219,7 @@ pub(crate) fn transfer_placeholders(
 /// `PlaceholderTotalCount`; only the terminal call may carry the
 /// fully-populated mark, decided from the observed per-entry outcomes by
 /// [`directory_populated_mark`].
-pub(crate) fn population_calls(
-    entry_count: usize,
-) -> impl Iterator<Item = std::ops::Range<usize>> {
+pub(crate) fn population_calls(entry_count: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
     (0..entry_count)
         .step_by(POPULATION_BATCH_MAX)
         .map(move |start| start..entry_count.min(start + POPULATION_BATCH_MAX))
@@ -1271,13 +1296,11 @@ fn placeholder_create_info(
         FsMetadata: fs_metadata(&entry.metadata),
         FileIdentity: identity.as_ptr() as *const c_void,
         FileIdentityLength: identity.len() as u32,
-        Flags: CF_PLACEHOLDER_CREATE_FLAGS(
-            if entry.mark_in_sync {
-                windows::Win32::Storage::CloudFilters::CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC.0
-            } else {
-                0
-            },
-        ),
+        Flags: CF_PLACEHOLDER_CREATE_FLAGS(if entry.mark_in_sync {
+            windows::Win32::Storage::CloudFilters::CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC.0
+        } else {
+            0
+        }),
         Result: windows::core::HRESULT(0),
         CreateUsn: 0,
     }
@@ -1299,7 +1322,9 @@ fn fs_metadata(metadata: &MetadataBytes) -> CF_FS_METADATA {
 /// Acknowledge a `NOTIFY_RENAME` observation after it is durably queued.
 pub(crate) fn ack_rename(ack: AckToken, status: TransferStatus) -> Result<(), u32> {
     let mut parameters = default_operation_parameters();
-    parameters.ParamSize = operation_param_size::<windows::Win32::Storage::CloudFilters::CF_OPERATION_PARAMETERS_0_6>();
+    parameters.ParamSize = operation_param_size::<
+        windows::Win32::Storage::CloudFilters::CF_OPERATION_PARAMETERS_0_6,
+    >();
     // Writing the active union member is safe.
     parameters.Anonymous.AckRename =
         windows::Win32::Storage::CloudFilters::CF_OPERATION_PARAMETERS_0_6 {
@@ -1312,7 +1337,9 @@ pub(crate) fn ack_rename(ack: AckToken, status: TransferStatus) -> Result<(), u3
 /// Acknowledge a `NOTIFY_DELETE` observation after it is durably queued.
 pub(crate) fn ack_delete(ack: AckToken, status: TransferStatus) -> Result<(), u32> {
     let mut parameters = default_operation_parameters();
-    parameters.ParamSize = operation_param_size::<windows::Win32::Storage::CloudFilters::CF_OPERATION_PARAMETERS_0_7>();
+    parameters.ParamSize = operation_param_size::<
+        windows::Win32::Storage::CloudFilters::CF_OPERATION_PARAMETERS_0_7,
+    >();
     // Writing the active union member is safe.
     parameters.Anonymous.AckDelete =
         windows::Win32::Storage::CloudFilters::CF_OPERATION_PARAMETERS_0_7 {
@@ -1453,12 +1480,20 @@ pub(crate) fn update_placeholder(
     unsafe {
         CfUpdatePlaceholder(
             handle.as_cfa(),
-            metadata.as_ref().map(|metadata| metadata as *const CF_FS_METADATA),
+            metadata
+                .as_ref()
+                .map(|metadata| metadata as *const CF_FS_METADATA),
             Some(identity.as_ptr() as *const c_void),
             identity.len() as u32,
-            if ranges.is_empty() { None } else { Some(ranges.as_slice()) },
+            if ranges.is_empty() {
+                None
+            } else {
+                Some(ranges.as_slice())
+            },
             if verify_in_sync {
-                CF_UPDATE_FLAG_VERIFY_IN_SYNC | CF_UPDATE_FLAG_MARK_IN_SYNC
+                CF_UPDATE_FLAG_VERIFY_IN_SYNC
+                    | CF_UPDATE_FLAG_MARK_IN_SYNC
+                    | CF_UPDATE_FLAG_DEHYDRATE
             } else {
                 CF_UPDATE_FLAG_MARK_IN_SYNC
             },
@@ -1498,12 +1533,8 @@ pub(crate) fn convert_to_placeholder(handle: &impl CfaHandle, identity: &[u8]) -
 pub(crate) fn revert_to_normal(handle: &impl CfaHandle) -> Result<(), u32> {
     // SAFETY: handle is a live placeholder handle; synchronous completion.
     unsafe {
-        CfRevertPlaceholder(
-            handle.as_cfa(),
-            CF_REVERT_FLAG_NONE,
-            None,
-        )
-        .map_err(|e| super::error_code(&e))
+        CfRevertPlaceholder(handle.as_cfa(), CF_REVERT_FLAG_NONE, None)
+            .map_err(|e| super::error_code(&e))
     }
 }
 
@@ -1541,27 +1572,16 @@ pub(crate) fn set_pin(handle: &impl CfaHandle, pin: PinRequest) -> Result<(), u3
     };
     // SAFETY: handle is live; synchronous completion.
     unsafe {
-        CfSetPinState(
-            handle.as_cfa(),
-            state,
-            CF_SET_PIN_FLAG_NONE,
-            None,
-        )
-        .map_err(|e| super::error_code(&e))
+        CfSetPinState(handle.as_cfa(), state, CF_SET_PIN_FLAG_NONE, None)
+            .map_err(|e| super::error_code(&e))
     }
 }
 
 pub(crate) fn hydrate(handle: &impl CfaHandle, start: i64, length: i64) -> Result<(), u32> {
     // SAFETY: handle is live; synchronous completion.
     unsafe {
-        CfHydratePlaceholder(
-            handle.as_cfa(),
-            start,
-            length,
-            CF_HYDRATE_FLAG_NONE,
-            None,
-        )
-        .map_err(|e| super::error_code(&e))
+        CfHydratePlaceholder(handle.as_cfa(), start, length, CF_HYDRATE_FLAG_NONE, None)
+            .map_err(|e| super::error_code(&e))
     }
 }
 
@@ -1570,14 +1590,8 @@ pub(crate) fn hydrate(handle: &impl CfaHandle, start: i64, length: i64) -> Resul
 pub(crate) fn dehydrate(handle: &impl CfaHandle) -> Result<(), u32> {
     // SAFETY: handle is live; synchronous completion.
     unsafe {
-        CfDehydratePlaceholder(
-            handle.as_cfa(),
-            0,
-            0,
-            CF_DEHYDRATE_FLAG_NONE,
-            None,
-        )
-        .map_err(|e| super::error_code(&e))
+        CfDehydratePlaceholder(handle.as_cfa(), 0, 0, CF_DEHYDRATE_FLAG_NONE, None)
+            .map_err(|e| super::error_code(&e))
     }
 }
 
@@ -1606,10 +1620,77 @@ pub(crate) fn sync_root_registered(path: &Path) -> Result<bool, u32> {
     .or_else(|error| {
         let code = super::error_code(&error);
         match code {
-            2 | 3 | ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT | ERROR_NOT_A_CLOUD_SYNC_ROOT => Ok(false),
+            // Packaged processes can report ERROR_INVALID_FUNCTION for an
+            // ordinary path outside every sync root. Registration itself
+            // remains the authority on whether CFAPI is supported.
+            1 | 2 | 3 | ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT | ERROR_NOT_A_CLOUD_SYNC_ROOT => {
+                Ok(false)
+            }
             _ => Err(code),
         }
     })
+}
+
+/// The live sync root's opaque identity at exactly `path`. Unlike the basic
+/// query's boolean, this distinguishes a replacement registration at the same
+/// path. Absence is proved only by the same native not-under-sync-root codes.
+pub(crate) fn sync_root_identity(path: &Path) -> Result<Option<Vec<u8>>, u32> {
+    let path = wide(path);
+    // u64 storage meets the native structure's alignment; its byte length is
+    // passed separately for the variable-length identity tail.
+    let mut buffer = vec![0u64; (size_of::<CF_SYNC_ROOT_STANDARD_INFO>() + 1024).div_ceil(8)];
+    loop {
+        let buffer_bytes = buffer.len() * size_of::<u64>();
+        let mut returned = 0u32;
+        let result = unsafe {
+            // SAFETY: `path` is NUL-terminated and the writable buffer has the
+            // exact length passed to this standard-info query.
+            CfGetSyncRootInfoByPath(
+                windows::core::PCWSTR(path.as_ptr()),
+                CF_SYNC_ROOT_INFO_STANDARD,
+                buffer.as_mut_ptr().cast::<c_void>(),
+                buffer_bytes as u32,
+                Some(&mut returned),
+            )
+        };
+        if let Err(error) = result {
+            let code = super::error_code(&error);
+            // ERROR_MORE_DATA supplies the required size. Bound a malformed
+            // native answer rather than allocating without limit.
+            if code == 234 && (returned as usize) > buffer_bytes && returned <= 64 * 1024 {
+                buffer.resize((returned as usize).div_ceil(size_of::<u64>()), 0);
+                continue;
+            }
+            return match code {
+                1 | 2 | 3 | ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT | ERROR_NOT_A_CLOUD_SYNC_ROOT => {
+                    Ok(None)
+                }
+                _ => Err(code),
+            };
+        }
+        let identity_offset = offset_of!(CF_SYNC_ROOT_STANDARD_INFO, SyncRootIdentity);
+        let returned = returned as usize;
+        let info = unsafe {
+            // SAFETY: a successful standard-info query initialized at least
+            // the fixed prefix; the variable identity is bounds-checked below.
+            &*(buffer.as_ptr().cast::<CF_SYNC_ROOT_STANDARD_INFO>())
+        };
+        let identity_length = info.SyncRootIdentityLength as usize;
+        if returned < identity_offset || returned > buffer_bytes {
+            return Err(13); // ERROR_INVALID_DATA: inconsistent native record size
+        }
+        if identity_length > returned - identity_offset {
+            return Err(13);
+        }
+        let bytes = unsafe {
+            // SAFETY: the aligned allocation is live for `buffer_bytes`; the
+            // native identity range was checked against `returned` above.
+            std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), buffer_bytes)
+        };
+        return Ok(Some(
+            bytes[identity_offset..identity_offset + identity_length].to_vec(),
+        ));
+    }
 }
 
 /// Pin/in-sync state of a placeholder.
@@ -1723,7 +1804,13 @@ pub(crate) fn on_disk_ranges(
     start: i64,
     length: i64,
 ) -> Result<Vec<(u64, u64)>, u32> {
-    let mut ranges = vec![CF_FILE_RANGE { StartingOffset: 0, Length: 0 }; 256];
+    let mut ranges = vec![
+        CF_FILE_RANGE {
+            StartingOffset: 0,
+            Length: 0
+        };
+        256
+    ];
     let mut returned = 0u32;
     // SAFETY: `ranges` is a valid output array.
     unsafe {
@@ -1784,20 +1871,20 @@ use ProviderEvent as _EVENT_CONTRACT;
 #[cfg(test)]
 mod tests {
     use super::{
-        entry_results, handle_fetch_placeholders, handle_notify_rename, operation_param_size,
-        owned_relative, rename_spellings, CallbackContext, EventSink, RootPrefix,
-        UNPROCESSED_ENTRY_HRESULT,
+        CallbackContext, EventSink, RootPrefix, UNPROCESSED_ENTRY_HRESULT, entry_results,
+        handle_fetch_placeholders, handle_notify_rename, operation_param_size, owned_relative,
+        rename_spellings,
     };
     use std::sync::{Arc, Mutex};
-    use windows::core::PCWSTR;
     use windows::Win32::Storage::CloudFilters::{
         CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS, CF_CALLBACK_PARAMETERS_0,
-        CF_CALLBACK_PARAMETERS_0_10, CF_CALLBACK_PARAMETERS_0_3,
+        CF_CALLBACK_PARAMETERS_0_3, CF_CALLBACK_PARAMETERS_0_10,
         CF_CALLBACK_RENAME_FLAG_IS_DIRECTORY, CF_CALLBACK_RENAME_FLAG_TARGET_IN_SCOPE,
         CF_OPERATION_PARAMETERS_0_0, CF_OPERATION_PARAMETERS_0_4, CF_OPERATION_PARAMETERS_0_6,
         CF_OPERATION_PARAMETERS_0_7, CF_PLACEHOLDER_BASIC_INFO, CF_PLACEHOLDER_CREATE_INFO,
     };
     use windows::core::HRESULT;
+    use windows::core::PCWSTR;
 
     /// The live sync root of the acceptance drive.
     const ROOT: &str = "C:\\Users\\momo-\\HF Drive\\drive-dev";
@@ -1858,7 +1945,10 @@ mod tests {
     fn sibling_prefix_and_ancestors_are_not_owned() {
         // String-prefix neighbours of the root never borrow its ownership.
         assert_eq!(owned(ROOT, "\\Users\\momo-\\HF Drive\\drive-dev2\\x"), None);
-        assert_eq!(owned(ROOT, "\\Users\\momo-\\HF Drive\\drive-dev-old\\x"), None);
+        assert_eq!(
+            owned(ROOT, "\\Users\\momo-\\HF Drive\\drive-dev-old\\x"),
+            None
+        );
         assert_eq!(owned(ROOT, "\\Users\\momo-\\HF Drive\\drive-dev2"), None);
         // The root's ancestors are outside the root.
         assert_eq!(owned(ROOT, "\\Users\\momo-\\HF Drive"), None);
@@ -1866,7 +1956,10 @@ mod tests {
 
     #[test]
     fn other_volume_with_the_same_tail_is_not_owned() {
-        assert_eq!(owned(ROOT, "D:\\Users\\momo-\\HF Drive\\drive-dev\\x"), None);
+        assert_eq!(
+            owned(ROOT, "D:\\Users\\momo-\\HF Drive\\drive-dev\\x"),
+            None
+        );
     }
 
     #[test]
@@ -1876,12 +1969,18 @@ mod tests {
             Some("a".to_owned())
         );
         assert_eq!(
-            owned(ROOT, "\\Device\\HarddiskVolume7\\Users\\momo-\\HF Drive\\drive-dev\\a"),
+            owned(
+                ROOT,
+                "\\Device\\HarddiskVolume7\\Users\\momo-\\HF Drive\\drive-dev\\a"
+            ),
             Some("a".to_owned())
         );
         // The root itself may be spelled extended while the callback is not.
         assert_eq!(
-            owned("\\\\?\\C:\\Users\\momo-\\HF Drive\\drive-dev", "C:\\Users\\momo-\\HF Drive\\drive-dev\\a"),
+            owned(
+                "\\\\?\\C:\\Users\\momo-\\HF Drive\\drive-dev",
+                "C:\\Users\\momo-\\HF Drive\\drive-dev\\a"
+            ),
             Some("a".to_owned())
         );
     }
@@ -1890,11 +1989,17 @@ mod tests {
     fn same_shape_volume_guid_mismatch_is_not_owned() {
         let guid_root = "\\\\?\\Volume{1234}\\Users\\momo-\\HF Drive\\drive-dev";
         assert_eq!(
-            owned(guid_root, "\\\\?\\Volume{1234}\\Users\\momo-\\HF Drive\\drive-dev\\a"),
+            owned(
+                guid_root,
+                "\\\\?\\Volume{1234}\\Users\\momo-\\HF Drive\\drive-dev\\a"
+            ),
             Some("a".to_owned())
         );
         assert_eq!(
-            owned(guid_root, "\\\\?\\Volume{9999}\\Users\\momo-\\HF Drive\\drive-dev\\a"),
+            owned(
+                guid_root,
+                "\\\\?\\Volume{9999}\\Users\\momo-\\HF Drive\\drive-dev\\a"
+            ),
             None
         );
     }
@@ -1903,30 +2008,48 @@ mod tests {
     fn same_shape_device_mismatch_is_not_owned() {
         let device_root = "\\Device\\HarddiskVolume1\\Users\\momo-\\HF Drive\\drive-dev";
         assert_eq!(
-            owned(device_root, "\\Device\\HarddiskVolume1\\Users\\momo-\\HF Drive\\drive-dev\\a"),
+            owned(
+                device_root,
+                "\\Device\\HarddiskVolume1\\Users\\momo-\\HF Drive\\drive-dev\\a"
+            ),
             Some("a".to_owned())
         );
         assert_eq!(
-            owned(device_root, "\\Device\\HarddiskVolume2\\Users\\momo-\\HF Drive\\drive-dev\\a"),
+            owned(
+                device_root,
+                "\\Device\\HarddiskVolume2\\Users\\momo-\\HF Drive\\drive-dev\\a"
+            ),
             None
         );
     }
 
     #[test]
     fn traversal_and_malformed_paths_never_become_root_or_child() {
-        assert_eq!(owned(ROOT, "\\Users\\momo-\\HF Drive\\drive-dev\\..\\..\\secret"), None);
-        assert_eq!(owned(ROOT, "\\Users\\momo-\\HF Drive\\drive-dev\\.\\x"), None);
+        assert_eq!(
+            owned(ROOT, "\\Users\\momo-\\HF Drive\\drive-dev\\..\\..\\secret"),
+            None
+        );
+        assert_eq!(
+            owned(ROOT, "\\Users\\momo-\\HF Drive\\drive-dev\\.\\x"),
+            None
+        );
         assert_eq!(owned(ROOT, "\\..\\Users\\momo-\\HF Drive\\drive-dev"), None);
         assert_eq!(owned(ROOT, ""), None);
         assert_eq!(owned(ROOT, "\\"), None);
-        assert_eq!(owned(ROOT, "\\Users\\momo-\\HF Drive\\drive-dev\\a:b"), None);
+        assert_eq!(
+            owned(ROOT, "\\Users\\momo-\\HF Drive\\drive-dev\\a:b"),
+            None
+        );
         assert_eq!(owned(ROOT, "\\\\server\\share\\x"), None);
         assert_eq!(owned(ROOT, "\\Users\\\\momo-"), None);
     }
 
     #[test]
     fn one_trailing_separator_is_the_same_subject() {
-        assert_eq!(owned(ROOT, "\\Users\\momo-\\HF Drive\\drive-dev\\"), Some(String::new()));
+        assert_eq!(
+            owned(ROOT, "\\Users\\momo-\\HF Drive\\drive-dev\\"),
+            Some(String::new())
+        );
         assert_eq!(
             owned(ROOT, "\\Users\\momo-\\HF Drive\\drive-dev\\docs\\"),
             Some("docs".to_owned())
@@ -2055,12 +2178,19 @@ mod tests {
     fn population_calls_are_bounded_and_never_truncate() {
         let calls: Vec<_> = super::population_calls(2500).collect();
         assert_eq!(calls, vec![0..1000, 1000..2000, 2000..2500, 2500..2500]);
-        assert_eq!(super::population_calls(1).collect::<Vec<_>>(), vec![0..1, 1..1]);
+        assert_eq!(
+            super::population_calls(1).collect::<Vec<_>>(),
+            vec![0..1, 1..1]
+        );
         assert_eq!(
             super::population_calls(1000).collect::<Vec<_>>(),
             vec![0..1000, 1000..1000]
         );
-        assert!(calls.iter().all(|call| call.len() <= super::POPULATION_BATCH_MAX));
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.len() <= super::POPULATION_BATCH_MAX)
+        );
     }
 
     #[test]
@@ -2081,15 +2211,18 @@ mod tests {
         let all_created = [entry(0), entry(0)];
         assert!(super::directory_populated_mark(true, &all_created));
         // The OS not processing an entry (batch tail) is a missing name.
-        assert!(!super::directory_populated_mark(true, &[
-            entry(0),
-            entry(UNPROCESSED_ENTRY_HRESULT),
-        ]));
+        assert!(!super::directory_populated_mark(
+            true,
+            &[entry(0), entry(UNPROCESSED_ENTRY_HRESULT),]
+        ));
         // A real per-entry failure is a missing name too.
-        assert!(!super::directory_populated_mark(true, &[
-            entry(0),
-            entry(0x8007_0070u32 as i32), // HRESULT_FROM_WIN32(ERROR_DISK_FULL)
-        ]));
+        assert!(!super::directory_populated_mark(
+            true,
+            &[
+                entry(0),
+                entry(0x8007_0070u32 as i32), // HRESULT_FROM_WIN32(ERROR_DISK_FULL)
+            ]
+        ));
         // A subset delivery is never complete, however clean its entries.
         assert!(!super::directory_populated_mark(false, &all_created));
     }
@@ -2109,10 +2242,10 @@ mod tests {
         assert!(!super::entry_present(0x8007_0005u32 as i32)); // E_ACCESSDENIED
         // A complete delivery whose entries are all occupied names is still
         // a complete listing (occupied names are preserved, never overwritten).
-        assert!(super::directory_populated_mark(true, &[
-            entry(0),
-            entry(0xC000_0035u32 as i32),
-        ]));
+        assert!(super::directory_populated_mark(
+            true,
+            &[entry(0), entry(0xC000_0035u32 as i32),]
+        ));
     }
 
     // -- placeholder identity buffer contract --------------------------
@@ -2201,7 +2334,9 @@ mod tests {
             self.0
                 .lock()
                 .unwrap()
-                .push(crate::cfapi::events::ProviderEvent::FetchPlaceholders(request));
+                .push(crate::cfapi::events::ProviderEvent::FetchPlaceholders(
+                    request,
+                ));
         }
         fn on_cancel_fetch_placeholders(&self, cancel: crate::cfapi::events::CancelRanges) {
             let _ = cancel;
@@ -2210,13 +2345,17 @@ mod tests {
             self.0
                 .lock()
                 .unwrap()
-                .push(crate::cfapi::events::ProviderEvent::NotifyRename(notification));
+                .push(crate::cfapi::events::ProviderEvent::NotifyRename(
+                    notification,
+                ));
         }
         fn on_delete(&self, notification: crate::cfapi::events::DeleteNotification) {
             self.0
                 .lock()
                 .unwrap()
-                .push(crate::cfapi::events::ProviderEvent::NotifyDelete(notification));
+                .push(crate::cfapi::events::ProviderEvent::NotifyDelete(
+                    notification,
+                ));
         }
         fn on_rename_completion(&self, completion: crate::cfapi::events::RenameCompletion) {
             let _ = completion;
@@ -2226,7 +2365,9 @@ mod tests {
         }
     }
 
-    fn context(events: Arc<Mutex<Vec<crate::cfapi::events::ProviderEvent>>>) -> Arc<CallbackContext> {
+    fn context(
+        events: Arc<Mutex<Vec<crate::cfapi::events::ProviderEvent>>>,
+    ) -> Arc<CallbackContext> {
         CallbackContext::new(
             hfdrive_core::ids::WorkspaceId::new(),
             root(ROOT),
@@ -2288,7 +2429,10 @@ mod tests {
         assert_eq!(captured.len(), 1);
         match &captured[0] {
             crate::cfapi::events::ProviderEvent::NotifyRename(notification) => {
-                assert_eq!(notification.normalized_path, "\\Device\\HarddiskVolume3\\Elsewhere\\old");
+                assert_eq!(
+                    notification.normalized_path,
+                    "\\Device\\HarddiskVolume3\\Elsewhere\\old"
+                );
                 assert_eq!(notification.target_path, "new");
                 assert!(!notification.source_in_scope);
                 assert!(notification.target_in_scope);

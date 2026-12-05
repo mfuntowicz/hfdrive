@@ -49,7 +49,9 @@ pub struct UsnChange {
 pub enum ResetReason {
     #[error("journal identity changed (was {previous}, now {current})")]
     JournalIdChanged { previous: u64, current: u64 },
-    #[error("journal records at or below the cursor were lost (cursor {cursor}, lowest valid {lowest_valid})")]
+    #[error(
+        "journal records at or below the cursor were lost (cursor {cursor}, lowest valid {lowest_valid})"
+    )]
     RecordsLost { cursor: i64, lowest_valid: i64 },
     #[error("the volume's USN journal is not active")]
     JournalNotActive,
@@ -84,10 +86,14 @@ impl UsnReader {
     /// fall back to directory enumeration and must then track USN evidence
     /// as unavailable (never as a wildcard match).
     pub fn open(identity: &VolumeIdentity) -> FsResult<Self> {
-        let volume = raw::open_volume(&identity.guid_path)
-            .map_err(|code| FsError::Win32 { operation: "CreateFileW(volume)", code })?;
-        let data = raw::query_journal(&volume)
-            .map_err(|code| FsError::Win32 { operation: "FSCTL_QUERY_USN_JOURNAL", code })?;
+        let volume = raw::open_volume(&identity.guid_path).map_err(|code| FsError::Win32 {
+            operation: "CreateFileW(volume)",
+            code,
+        })?;
+        let data = raw::query_journal(&volume).map_err(|code| FsError::Win32 {
+            operation: "FSCTL_QUERY_USN_JOURNAL",
+            code,
+        })?;
         Ok(UsnReader {
             volume,
             journal: UsnJournal {
@@ -105,8 +111,10 @@ impl UsnReader {
 
     /// Read changes from `from`, bounded by `max_bytes` of journal output.
     pub fn catch_up(&self, from: UsnCursor, max_bytes: usize) -> FsResult<CatchUp> {
-        let current = raw::query_journal(&self.volume)
-            .map_err(|code| FsError::Win32 { operation: "FSCTL_QUERY_USN_JOURNAL", code })?;
+        let current = raw::query_journal(&self.volume).map_err(|code| FsError::Win32 {
+            operation: "FSCTL_QUERY_USN_JOURNAL",
+            code,
+        })?;
         if current.journal_id != from.journal_id {
             return Ok(CatchUp::Reset(ResetReason::JournalIdChanged {
                 previous: from.journal_id,
@@ -140,11 +148,7 @@ impl UsnReader {
 
     /// Full MFT record enumeration starting at `start_frn` (bounded). Used
     /// for metadata completeness scans when the journal is available.
-    pub fn enumerate(
-        &self,
-        start_frn: u64,
-        max_bytes: usize,
-    ) -> FsResult<(u64, Vec<UsnChange>)> {
+    pub fn enumerate(&self, start_frn: u64, max_bytes: usize) -> FsResult<(u64, Vec<UsnChange>)> {
         let read = raw::enum_records(
             &self.volume,
             start_frn,
@@ -152,8 +156,14 @@ impl UsnReader {
             self.journal.next_usn,
             max_bytes,
         )
-        .map_err(|code| FsError::Win32 { operation: "FSCTL_ENUM_USN_DATA", code })?;
-        Ok((read.next_frn, read.records.into_iter().map(to_change).collect()))
+        .map_err(|code| FsError::Win32 {
+            operation: "FSCTL_ENUM_USN_DATA",
+            code,
+        })?;
+        Ok((
+            read.next_frn,
+            read.records.into_iter().map(to_change).collect(),
+        ))
     }
 }
 

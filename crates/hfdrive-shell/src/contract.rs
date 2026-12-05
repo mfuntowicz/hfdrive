@@ -27,8 +27,10 @@ fn nonempty(value: &str) -> bool {
 }
 
 pub fn validate_target(target: &ImportTarget) -> Result<(), String> {
-    if !nonempty(&target.owner_id) || !nonempty(&target.owner_namespace)
-        || !nonempty(&target.bucket_id) || !nonempty(&target.bucket_name)
+    if !nonempty(&target.owner_id)
+        || !nonempty(&target.owner_namespace)
+        || !nonempty(&target.bucket_id)
+        || !nonempty(&target.bucket_name)
     {
         return Err("target identity is incomplete".to_owned());
     }
@@ -39,7 +41,8 @@ pub fn parse_targets(bytes: &[u8]) -> Result<Vec<ImportTarget>, String> {
     if bytes.len() as u64 > MAX_JSON_BYTES {
         return Err("target cache exceeds 1 MiB".to_owned());
     }
-    let document: ImportTargetDocument = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    let document: ImportTargetDocument =
+        serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     if document.format != 1 {
         return Err("unsupported target-cache format".to_owned());
     }
@@ -81,10 +84,8 @@ pub fn validate_source(source: &str) -> Result<(), String> {
         path = extended;
     }
     let bytes = path.as_bytes();
-    let drive_absolute = bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && bytes[2] == b'\\';
+    let drive_absolute =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
     let unc = bytes.starts_with(br"\\");
     if !drive_absolute && !unc {
         return Err("source path must be drive-absolute or UNC".to_owned());
@@ -114,7 +115,8 @@ pub fn build_request_json(
         import_id,
         target: target.clone(),
         sources: sources.to_vec(),
-    }).map_err(|error| error.to_string())?;
+    })
+    .map_err(|error| error.to_string())?;
     if json.len() as u64 > MAX_JSON_BYTES {
         return Err("request payload exceeds 1 MiB".to_owned());
     }
@@ -138,11 +140,17 @@ mod tests {
 
     #[test]
     fn target_document_is_strict_and_public_labels_are_explicit() {
-        let document = ImportTargetDocument { format: 1, targets: vec![target(Visibility::Public)] };
+        let document = ImportTargetDocument {
+            format: 1,
+            targets: vec![target(Visibility::Public)],
+        };
         let bytes = serde_json::to_vec(&document).unwrap();
         let targets = parse_targets(&bytes).unwrap();
         assert_eq!(child_title(&targets[0]), "data — alice (public)");
-        assert_eq!(parse_targets(b"{\"format\":2,\"targets\":[]}").unwrap_err(), "unsupported target-cache format");
+        assert_eq!(
+            parse_targets(b"{\"format\":2,\"targets\":[]}").unwrap_err(),
+            "unsupported target-cache format"
+        );
     }
 
     #[test]
@@ -156,7 +164,9 @@ mod tests {
         assert!(json.contains("hello.txt"));
         assert!(build_request_json(operation, operation, &target, &sources).is_err());
         assert!(build_request_json(operation, import, &target, &[]).is_err());
-        assert!(build_request_json(operation, import, &target, &["relative.txt".to_owned()]).is_err());
+        assert!(
+            build_request_json(operation, import, &target, &["relative.txt".to_owned()]).is_err()
+        );
     }
 
     #[test]

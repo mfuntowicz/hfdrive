@@ -15,13 +15,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hfdrive_core::storage::ByteRange;
-use tokio::sync::mpsc::{channel, Receiver, Sender};
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::ffi::cfapi::EventSink;
 
 use super::events::{
-    CancelRanges, CompletionEvent, DeleteCompletion, DeleteNotification, FetchFailure, FetchRequest,
-    PlaceholdersRequest, RenameCompletion, RenameNotification, TransferStatus,
+    CancelRanges, CompletionEvent, DeleteCompletion, DeleteNotification, FetchFailure,
+    FetchRequest, PlaceholdersRequest, RenameCompletion, RenameNotification, TransferStatus,
 };
 
 /// Bounded capacities for the per-kind callback queues.

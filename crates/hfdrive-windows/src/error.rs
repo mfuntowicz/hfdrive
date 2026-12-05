@@ -71,7 +71,9 @@ pub enum IpcError {
     #[error("peer user SID does not match the current user")]
     ForeignUser,
     /// The peer runs in a different logon session.
-    #[error("peer logon session does not match the current session (peer session {peer_session_id})")]
+    #[error(
+        "peer logon session does not match the current session (peer session {peer_session_id})"
+    )]
     ForeignSession { peer_session_id: u32 },
     /// The peer's token logon SID (the credential that identifies an
     /// interactive logon) does not match ours.

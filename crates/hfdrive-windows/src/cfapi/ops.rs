@@ -65,13 +65,19 @@ pub struct PlaceholderCreate {
 /// Per-placeholder creation outcome (never inferred from a batch HRESULT).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PlaceholderRequestOutcome {
-    Created { usn: i64 },
+    Created {
+        usn: i64,
+    },
     /// A path already exists here; the provider reconciles it (its own
     /// placeholder, a foreign placeholder or a plain file) instead of
     /// overwriting.
-    AlreadyExists { state: crate::filesystem::volume::PlaceholderState },
+    AlreadyExists {
+        state: crate::filesystem::volume::PlaceholderState,
+    },
     /// The entry failed with this HRESULT.
-    Failed { code: i32 },
+    Failed {
+        code: i32,
+    },
 }
 
 /// A named per-placeholder outcome.
@@ -289,7 +295,10 @@ fn alias_guard(
 /// The expected state is revalidated on the final guarded object — the same
 /// protected handle that runs `CfSetInSyncState` — so an object replaced
 /// between opens can never be marked in-sync against stale evidence.
-pub fn set_in_sync(path: &Path, expect: &crate::filesystem::volume::FileState) -> Result<GuardOutcome, CfError> {
+pub fn set_in_sync(
+    path: &Path,
+    expect: &crate::filesystem::volume::FileState,
+) -> Result<GuardOutcome, CfError> {
     let handle = raw::open_with_oplock(path, true, true).map_err(map_open)?;
     match alias_guard(&handle, expect) {
         // No alias: the object cannot be revalidated on this open; refuse.
@@ -316,24 +325,31 @@ pub fn update_placeholder(
     expect: &crate::filesystem::volume::FileState,
 ) -> Result<GuardOutcome, CfError> {
     let handle = raw::open_with_oplock(path, true, true).map_err(map_open)?;
-    match alias_guard(&handle, expect) {
-        None => return Ok(GuardOutcome::Mismatch(GuardMismatch::StateChanged)),
-        Some(Err(mismatch)) => return Ok(GuardOutcome::Mismatch(mismatch)),
-        Some(Ok(())) => {}
+    let alias = handle.win32().ok_or(CfError::Precondition(
+        "the protected placeholder handle cannot be revalidated",
+    ))?;
+    if let Err(mismatch) = guard_check(&alias, expect, true) {
+        return Ok(GuardOutcome::Mismatch(mismatch));
     }
     let identity = spec.identity.encode();
     let mut invalidate = Vec::with_capacity(spec.invalidate.len());
     for range in &spec.invalidate {
         let start = i64::try_from(range.start()).map_err(|_| CfError::InvalidChunk)?;
-        let len = i64::try_from(range.len()).map_err(|_| CfError::InvalidChunk)?;
+        // CFAPI requires page-aligned ranges except for the documented
+        // whole-file `CF_EOF` sentinel. Non-page-sized files need this form.
+        let len = if range.start() == 0 && range.end_exclusive() == expect.size {
+            -1
+        } else {
+            i64::try_from(range.len()).map_err(|_| CfError::InvalidChunk)?
+        };
         invalidate.push((start, len));
     }
     let usn = raw::update_placeholder(
-        &handle,
+        &alias,
         Some(&to_metadata(&spec.metadata)),
         &identity,
         &invalidate,
-        expect.usn.expect("the strict guard verified a known USN"),
+        0,
         true,
     )
     .map_err(|code| CfError::Win32 {
@@ -371,7 +387,10 @@ pub fn convert_published(
             "CfUpdatePlaceholder(published identity)",
         )
     } else {
-        (raw::convert_to_placeholder(&handle, &bytes), "CfConvertToPlaceholder")
+        (
+            raw::convert_to_placeholder(&handle, &bytes),
+            "CfConvertToPlaceholder",
+        )
     };
     let usn = result.map_err(|code| CfError::Win32 { operation, code })?;
     Ok(GuardOutcome::Applied { usn: Some(usn) })
@@ -536,10 +555,7 @@ pub fn resident_bytes(path: &Path, size: u64) -> CfResult<u64> {
     resident_bytes_on_handle(&handle, size)
 }
 
-fn resident_bytes_on_handle(
-    handle: &impl CfaHandle,
-    size: u64,
-) -> CfResult<u64> {
+fn resident_bytes_on_handle(handle: &impl CfaHandle, size: u64) -> CfResult<u64> {
     if size == 0 {
         return Ok(0);
     }
@@ -556,7 +572,9 @@ fn resident_bytes_on_handle(
         }
         let start = offset.max(cursor);
         if end > start {
-            total = total.checked_add(end - start).ok_or(CfError::InvalidChunk)?;
+            total = total
+                .checked_add(end - start)
+                .ok_or(CfError::InvalidChunk)?;
             cursor = end;
         }
     }
@@ -635,7 +653,7 @@ pub fn read_placeholder_identity(
             return Err(CfError::Win32 {
                 operation: "CfGetPlaceholderInfo(FileIdentity)",
                 code,
-            })
+            });
         }
     };
     decode_readback(&bytes, expect_workspace)
@@ -655,7 +673,7 @@ fn decode_readback(
     bytes: &[u8],
     expect_workspace: Option<hfdrive_core::ids::WorkspaceId>,
 ) -> Result<Option<PlaceholderIdentity>, CfError> {
-    use super::identity::{IdentityError, IDENTITY_LEN};
+    use super::identity::{IDENTITY_LEN, IdentityError};
 
     // A foreign provider's identity has whatever length it stored; only the
     // exact HFDR record continues to the strict decoder.
@@ -854,9 +872,8 @@ fn wide_nul(name: &str) -> Vec<u16> {
 /// Validate one placeholder name with the portable final-component rules
 /// before it can reach `CfCreatePlaceholders`.
 fn validate_placeholder_name(name: &str) -> CfResult<()> {
-    crate::filesystem::names::validate_component(name).map_err(|_| {
-        CfError::Precondition("placeholder name is not a supported final component")
-    })
+    crate::filesystem::names::validate_component(name)
+        .map_err(|_| CfError::Precondition("placeholder name is not a supported final component"))
 }
 
 #[cfg(test)]
@@ -873,7 +890,8 @@ mod tests {
         let mut expected = crate::filesystem::volume::query_file_state(&path).unwrap();
         let actual_id = expected.identity.file_id;
         expected.identity.file_id[0] ^= 1;
-        let identity = PlaceholderIdentity::file(WorkspaceId::new(), ItemId::new(), VersionId::new());
+        let identity =
+            PlaceholderIdentity::file(WorkspaceId::new(), ItemId::new(), VersionId::new());
         assert_eq!(
             convert_published(&path, &identity, &expected).unwrap(),
             GuardOutcome::Mismatch(GuardMismatch::IdentityChanged)
@@ -881,10 +899,13 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"newer local bytes");
         let after = crate::filesystem::volume::query_file_state(&path).unwrap();
         assert_eq!(after.identity.file_id, actual_id);
-        assert!(!crate::filesystem::volume::placeholder_state(
-            after.identity.attributes,
-            after.identity.reparse_tag,
-        ).is_placeholder());
+        assert!(
+            !crate::filesystem::volume::placeholder_state(
+                after.identity.attributes,
+                after.identity.reparse_tag,
+            )
+            .is_placeholder()
+        );
     }
 
     // -- placeholder identity read-back (no registration required) ------
@@ -913,7 +934,10 @@ mod tests {
             Some(id)
         );
         let dir = PlaceholderIdentity::directory(workspace, ItemId::new());
-        assert_eq!(decode_readback(&dir.encode(), Some(workspace)).unwrap(), Some(dir));
+        assert_eq!(
+            decode_readback(&dir.encode(), Some(workspace)).unwrap(),
+            Some(dir)
+        );
         // Unknown workspace expectation still validates the record strictly.
         assert_eq!(decode_readback(&id.encode(), None).unwrap(), Some(id));
     }
@@ -926,7 +950,10 @@ mod tests {
         // No identity at all, or a foreign provider's identity of any other
         // length: never an HFDR placeholder, never decoded leniently.
         assert_eq!(decode_readback(&[], Some(workspace)).unwrap(), None);
-        assert_eq!(decode_readback(&bytes[..52], Some(workspace)).unwrap(), None);
+        assert_eq!(
+            decode_readback(&bytes[..52], Some(workspace)).unwrap(),
+            None
+        );
         let mut foreign = bytes.to_vec();
         foreign.extend_from_slice(&[0xA5; 7]);
         assert_eq!(decode_readback(&foreign, Some(workspace)).unwrap(), None);
@@ -946,7 +973,9 @@ mod tests {
         bad_schema[4] = 2;
         assert!(matches!(
             decode_readback(&bad_schema, Some(workspace)),
-            Err(CfError::Identity(IdentityError::UnsupportedSchema { schema: 2 }))
+            Err(CfError::Identity(IdentityError::UnsupportedSchema {
+                schema: 2
+            }))
         ));
         // HFDR magic with a nil item id is likewise corrupt, not foreign.
         let mut nil_item = bytes;
@@ -975,16 +1004,19 @@ mod tests {
         let path = directory.path().join("report.txt");
         std::fs::write(&path, b"reviewed object").unwrap();
         let expected = crate::filesystem::volume::query_file_state(&path).unwrap();
-        let identity = PlaceholderIdentity::file(
-            WorkspaceId::new(),
-            ItemId::new(),
-            VersionId::new(),
-        );
+        let identity =
+            PlaceholderIdentity::file(WorkspaceId::new(), ItemId::new(), VersionId::new());
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, b"replacement object must survive").unwrap();
         let result = delete_owned_placeholder(&path, &expected, &identity).unwrap();
-        assert_eq!(result, GuardOutcome::Mismatch(GuardMismatch::IdentityChanged));
-        assert_eq!(std::fs::read(&path).unwrap(), b"replacement object must survive");
+        assert_eq!(
+            result,
+            GuardOutcome::Mismatch(GuardMismatch::IdentityChanged)
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"replacement object must survive"
+        );
     }
 
     // -- final-object guard: replacement refusal (K08) --------------------

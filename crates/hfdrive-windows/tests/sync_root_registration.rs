@@ -3,12 +3,12 @@
 
 use hfdrive_core::ids::ConnectionId;
 use hfdrive_windows::cfapi::{
-    sync_root_id, CfError, HardlinkPolicy, HydrationModifiers, HydrationPolicy, PopulationPolicy,
-    HFDRIVE_PROVIDER_GUID, SYNC_POLICY, SYNC_ROOT_ID_MAX_LEN,
+    CfError, HFDRIVE_PROVIDER_GUID, HardlinkPolicy, HydrationModifiers, HydrationPolicy,
+    PopulationPolicy, SYNC_POLICY, SYNC_ROOT_ID_MAX_LEN, sync_root_id,
 };
 use hfdrive_windows::filesystem::names::{
-    decode_component, validate_component, windows_case_equivalent, windows_exact_equal,
-    NameCheckError,
+    NameCheckError, decode_component, validate_component, windows_case_equivalent,
+    windows_exact_equal,
 };
 
 #[test]
@@ -24,7 +24,10 @@ fn portable_component_rules_are_enforced() {
     assert!(validate_component("a:b").is_err());
     assert!(validate_component("CON").is_err());
     assert!(validate_component("nul.txt").is_err());
-    assert!(validate_component("Lpt\u{b9}.txt").is_err(), "superscript digits");
+    assert!(
+        validate_component("Lpt\u{b9}.txt").is_err(),
+        "superscript digits"
+    );
 }
 
 #[test]
@@ -81,7 +84,7 @@ fn registration_policy_is_frozen_to_the_supported_combination() {
 #[test]
 fn candidate_registration_does_not_require_enumerating_deleted_roots() {
     use hfdrive_windows::cfapi::{
-        register_sync_root, unregister_sync_root, RegistrationInfo, RegistrationOutcome,
+        RegistrationInfo, RegistrationOutcome, register_sync_root, unregister_sync_root,
     };
     use hfdrive_windows::filesystem::{FsError, RootContext, validate_sync_root};
 
@@ -99,8 +102,10 @@ fn candidate_registration_does_not_require_enumerating_deleted_roots() {
     let other_root = validate_sync_root(&other, &context).unwrap();
     let connection = ConnectionId::new();
     let pipe = hfdrive_windows::ipc::current_pipe_name().unwrap();
-    let sid = pipe.strip_prefix(r"\\.\pipe\LOCAL\HFDrive.")
-        .and_then(|name| name.strip_suffix(".v1")).unwrap();
+    let sid = pipe
+        .strip_prefix(r"\\.\pipe\LOCAL\HFDrive.")
+        .and_then(|name| name.strip_suffix(".v1"))
+        .unwrap();
     let info = RegistrationInfo {
         connection,
         display_name: "HF Drive registration test".to_owned(),
@@ -109,6 +114,7 @@ fn candidate_registration_does_not_require_enumerating_deleted_roots() {
     };
     register_sync_root(&validated, sid, &info).unwrap();
     let registered = hfdrive_windows::cfapi::sync_root_registered_at_path(&validated.final_path);
+    let presence = hfdrive_windows::cfapi::registration::sync_root_registered(sid, connection);
     context.existing_sync_root_id = Some(sync_root_id(sid, connection).unwrap());
     let reconnect = validate_sync_root(&root, &context);
     let wrong_root = validate_sync_root(&other, &context);
@@ -117,7 +123,14 @@ fn candidate_registration_does_not_require_enumerating_deleted_roots() {
     let adopted = register_sync_root(&validated, sid, &info);
     let rebind = register_sync_root(&other_root, sid, &info);
     unregister_sync_root(sid, connection).unwrap();
-    assert_eq!(reconnect.unwrap().identity.file_id, validated.identity.file_id);
+    let presence_after_teardown =
+        hfdrive_windows::cfapi::registration::sync_root_registered(sid, connection);
+    // Teardown is idempotent: unregistering an absent registration succeeds.
+    unregister_sync_root(sid, connection).unwrap();
+    assert_eq!(
+        reconnect.unwrap().identity.file_id,
+        validated.identity.file_id
+    );
     assert!(matches!(wrong_root, Err(FsError::OverlapsSyncRoot { .. })));
     assert!(matches!(wrong_id, Err(FsError::OverlapsSyncRoot { .. })));
     assert_eq!(adopted.unwrap(), RegistrationOutcome::AlreadyRegistered);
@@ -125,6 +138,14 @@ fn candidate_registration_does_not_require_enumerating_deleted_roots() {
     assert!(
         registered.unwrap(),
         "the canonical extended path must detect the registered root"
+    );
+    assert!(
+        presence.unwrap(),
+        "presence is proved for the valid registration by its stable ID"
+    );
+    assert!(
+        !presence_after_teardown.unwrap(),
+        "teardown removes the registration presence proof"
     );
 
     let missing = directory.path().join("missing");

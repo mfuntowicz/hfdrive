@@ -7,12 +7,11 @@ use std::path::Path;
 use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, DeleteFileW, FILE_ATTRIBUTE_NORMAL, FILE_CREATION_DISPOSITION,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_MODE, FILE_SHARE_NONE, FILE_SHARE_READ, FlushFileBuffers,
-    FILE_WRITE_DATA, LOCK_FILE_FLAGS, LockFileEx, MOVE_FILE_FLAGS, MoveFileExW, ReadFile,
-    WriteFile, CREATE_NEW, FILE_ALL_ACCESS,
-    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
+    CREATE_NEW, CreateFileW, DeleteFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
+    FILE_CREATION_DISPOSITION, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_MODE, FILE_SHARE_NONE,
+    FILE_SHARE_READ, FILE_WRITE_DATA, FlushFileBuffers, LOCK_FILE_FLAGS, LOCKFILE_EXCLUSIVE_LOCK,
+    LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, ReadFile, WriteFile,
 };
 use windows::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0};
 
@@ -37,7 +36,10 @@ fn open_with(
     security: Option<&SECURITY_ATTRIBUTES>,
     share: FILE_SHARE_MODE,
 ) -> windows::core::Result<OwnedHandle> {
-    let wide: Vec<u16> = OsStr::new(path.as_os_str()).encode_wide().chain(Some(0)).collect();
+    let wide: Vec<u16> = OsStr::new(path.as_os_str())
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
     // SAFETY: `wide` is NUL-terminated; the returned handle is owned by
     // `OwnedHandle`. `security` outlives the call.
     unsafe {
@@ -116,8 +118,14 @@ pub(crate) fn flush(handle: HANDLE) -> windows::core::Result<()> {
 /// disk. After this returns the old `dst` content is gone and the rename is
 /// durable.
 pub(crate) fn replace_file(src: &Path, dst: &Path) -> windows::core::Result<()> {
-    let src_wide: Vec<u16> = OsStr::new(src.as_os_str()).encode_wide().chain(Some(0)).collect();
-    let dst_wide: Vec<u16> = OsStr::new(dst.as_os_str()).encode_wide().chain(Some(0)).collect();
+    let src_wide: Vec<u16> = OsStr::new(src.as_os_str())
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let dst_wide: Vec<u16> = OsStr::new(dst.as_os_str())
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
     // SAFETY: both wide strings are NUL-terminated.
     unsafe {
         MoveFileExW(
@@ -130,7 +138,10 @@ pub(crate) fn replace_file(src: &Path, dst: &Path) -> windows::core::Result<()> 
 
 /// Delete a file; returns `false` when it was already absent.
 pub(crate) fn delete_if_exists(path: &Path) -> windows::core::Result<bool> {
-    let wide: Vec<u16> = OsStr::new(path.as_os_str()).encode_wide().chain(Some(0)).collect();
+    let wide: Vec<u16> = OsStr::new(path.as_os_str())
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
     // SAFETY: `wide` is NUL-terminated.
     match unsafe { DeleteFileW(windows::core::PCWSTR(wide.as_ptr())) } {
         Ok(()) => Ok(true),
@@ -194,7 +205,9 @@ const LOCK_REGION_START: u32 = 1024;
 /// share mode; the share mode only decides whether the owner record can be
 /// inspected at all.
 pub(crate) fn open_state_file(path: &Path) -> windows::core::Result<OwnedHandle> {
-    use windows::Win32::Storage::FileSystem::{FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_WRITE, OPEN_ALWAYS};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_WRITE, OPEN_ALWAYS,
+    };
     let wide: Vec<u16> = std::ffi::OsStr::new(path.as_os_str())
         .encode_wide()
         .chain(Some(0))

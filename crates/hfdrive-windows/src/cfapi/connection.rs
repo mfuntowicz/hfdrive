@@ -20,7 +20,7 @@ use super::events::{
     AckToken, CancelRanges, DeleteCompletion, DeleteNotification, FetchFailure, FetchRequest,
     PlaceholdersRequest, RenameCompletion, RenameNotification, TransferStatus,
 };
-use super::transfers::{validate_chunk, TransferCompletion};
+use super::transfers::{TransferCompletion, validate_chunk};
 use super::{CfError, CfResult};
 
 /// Connection configuration.
@@ -78,18 +78,16 @@ impl CfConnection {
     /// ([`super::registration::register_sync_root`]); this call performs
     /// `CfConnectSyncRoot` with `CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH`.
     /// Returns the connection and the typed callback streams.
-    pub fn connect(
-        root: &Path,
-        config: ConnectConfig,
-    ) -> CfResult<(Self, ProviderStreams)> {
+    pub fn connect(root: &Path, config: ConnectConfig) -> CfResult<(Self, ProviderStreams)> {
         let (hub, streams) = CallbackHub::new(config.queues);
         let sink: Box<dyn EventSink> = Box::new(SinkHandle(hub.clone()));
-        let connected = crate::ffi::cfapi::connect(root, config.workspace, sink).map_err(
-            |code| CfError::Win32 {
-                operation: "CfConnectSyncRoot",
-                code,
-            },
-        )?;
+        let connected =
+            crate::ffi::cfapi::connect(root, config.workspace, sink).map_err(|code| {
+                CfError::Win32 {
+                    operation: "CfConnectSyncRoot",
+                    code,
+                }
+            })?;
         let key = connected.key;
         Ok((
             CfConnection {
@@ -109,31 +107,27 @@ impl CfConnection {
     /// exactly match the chunk (`len` bytes) and stay alive until this call
     /// returns; the 1 MiB / 4096-alignment / EOF contract is re-validated
     /// here before `CfExecute(TRANSFER_DATA)`.
-    pub fn complete_transfer(
-        &self,
-        completion: TransferCompletion,
-        bytes: &[u8],
-    ) -> CfResult<()> {
+    pub fn complete_transfer(&self, completion: TransferCompletion, bytes: &[u8]) -> CfResult<()> {
         validate_chunk(&completion.chunk, completion.file_size)?;
         if bytes.len() as u64 != completion.chunk.len {
             return Err(CfError::InvalidChunk);
         }
         let offset = i64::try_from(completion.chunk.offset).map_err(|_| CfError::InvalidChunk)?;
-        crate::ffi::cfapi::transfer_data(
-            completion.ack,
-            TransferStatus::Success,
-            offset,
-            bytes,
-        )
-        .map_err(|code| CfError::Win32 {
-            operation: "CfExecute(TRANSFER_DATA)",
-            code,
-        })
+        crate::ffi::cfapi::transfer_data(completion.ack, TransferStatus::Success, offset, bytes)
+            .map_err(|code| CfError::Win32 {
+                operation: "CfExecute(TRANSFER_DATA)",
+                code,
+            })
     }
 
     /// Fail one request with a truthful terminal status (auth/offline/
     /// missing/cancel/...). Cleans the request's range interests.
-    pub fn fail_fetch(&self, ack: AckToken, required: ByteRange, failure: FetchFailure) -> CfResult<()> {
+    pub fn fail_fetch(
+        &self,
+        ack: AckToken,
+        required: ByteRange,
+        failure: FetchFailure,
+    ) -> CfResult<()> {
         let offset = i64::try_from(required.start()).map_err(|_| CfError::InvalidChunk)?;
         let length = i64::try_from(required.end_exclusive().saturating_sub(required.start()))
             .map_err(|_| CfError::InvalidChunk)?;
@@ -147,12 +141,7 @@ impl CfConnection {
 
     /// Report genuine transfer progress to the OS (before the CFAPI
     /// deadline). Progress must reflect actually transferred bytes.
-    pub fn report_progress(
-        &self,
-        transfer_key: i64,
-        total: u64,
-        completed: u64,
-    ) -> CfResult<()> {
+    pub fn report_progress(&self, transfer_key: i64, total: u64, completed: u64) -> CfResult<()> {
         let total = i64::try_from(total).map_err(|_| CfError::InvalidChunk)?;
         let completed = i64::try_from(completed).map_err(|_| CfError::InvalidChunk)?;
         crate::ffi::cfapi::report_progress(self.key, transfer_key, total, completed).map_err(
@@ -200,11 +189,7 @@ impl CfConnection {
 
     /// Fail one `FETCH_PLACEHOLDERS` request truthfully. A failed request is
     /// never marked fully populated.
-    pub fn fail_placeholders(
-        &self,
-        ack: AckToken,
-        failure: FetchFailure,
-    ) -> CfResult<()> {
+    pub fn fail_placeholders(&self, ack: AckToken, failure: FetchFailure) -> CfResult<()> {
         crate::ffi::cfapi::transfer_placeholders(
             ack,
             TransferStatus::Failed(failure),

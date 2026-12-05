@@ -118,7 +118,8 @@ pub fn classify_reparse(
     reparse_tag: u32,
     identity: Option<PlaceholderIdentity>,
 ) -> SourceKind {
-    let cloud_placeholder = super::volume::placeholder_state(attributes, reparse_tag).is_placeholder()
+    let cloud_placeholder = super::volume::placeholder_state(attributes, reparse_tag)
+        .is_placeholder()
         && super::volume::is_cloud_family_tag(reparse_tag);
     match (cloud_placeholder, identity) {
         (true, Some(identity)) => SourceKind::OwnedPlaceholder(identity),
@@ -154,9 +155,7 @@ fn policy_allows(
         (SourceKind::OwnedPlaceholder(_), PlaceholderPolicy::Refuse) => {
             Err(FsError::UnsupportedFileType)
         }
-        (SourceKind::ForeignLink, PlaceholderPolicy::Refuse) => {
-            Err(FsError::UnsupportedFileType)
-        }
+        (SourceKind::ForeignLink, PlaceholderPolicy::Refuse) => Err(FsError::UnsupportedFileType),
         // A foreign link is never followed or read under any recapture policy.
         (SourceKind::ForeignLink, PlaceholderPolicy::RecaptureOwned) => {
             Err(FsError::ReparsePoint {
@@ -306,22 +305,21 @@ pub fn capture_snapshot_with(
         },
     )?;
 
-    // Stage the bytes: the coherent read (write and delete sharing denied)
+    // Stage the bytes: the coherent read (write sharing denied and delete sharing allowed)
     // is streamed in bounded chunks with incremental SHA-256.
     std::fs::create_dir_all(staging_dir)?;
     let staged_path = staging_dir.join(format!("{}.snap", snapshot_id));
     let mut writer = File::create(&staged_path)?;
-    let (digest, total) =
-        match stream_hashed(&mut reader, Some(&mut writer), state_before.size) {
-            Ok(hashed) => hashed,
-            Err(error) => {
-                let _ = std::fs::remove_file(&staged_path);
-                return Err(match error {
-                    CopyError::Source(error) => error,
-                    CopyError::Sink(error) => map_write_error(error),
-                });
-            }
-        };
+    let (digest, total) = match stream_hashed(&mut reader, Some(&mut writer), state_before.size) {
+        Ok(hashed) => hashed,
+        Err(error) => {
+            let _ = std::fs::remove_file(&staged_path);
+            return Err(match error {
+                CopyError::Source(error) => error,
+                CopyError::Sink(error) => map_write_error(error),
+            });
+        }
+    };
 
     // Flush to stable storage before the snapshot is reported ready; the
     // provider only references staged paths that survive a crash.
@@ -391,8 +389,8 @@ pub fn copy_hashed_coherent(
 /// from a same-size, same-timestamp replacement.
 pub fn read_hashed_coherent(source: &Path) -> FsResult<(FileState, [u8; 32], u64)> {
     let (mut reader, state) = open_coherent_state(source)?;
-    let (digest, total) = stream_hashed(&mut reader, None, state.size)
-        .map_err(|error| match error {
+    let (digest, total) =
+        stream_hashed(&mut reader, None, state.size).map_err(|error| match error {
             CopyError::Source(error) => error,
             CopyError::Sink(error) => map_write_error(error),
         })?;
@@ -413,7 +411,7 @@ struct SourceBinding<'a> {
     policy: PlaceholderPolicy,
 }
 
-/// Open `source` for a coherent read (write and delete sharing denied) and
+/// Open `source` for a coherent read (write sharing denied and delete sharing allowed) and
 /// take the observation from that very handle. The handle opens the **final
 /// reparse point itself** and is never followed into another location; a
 /// foreign link never supplies bytes here — only plain content or a verified
@@ -434,7 +432,9 @@ fn open_coherent_state(source: &Path) -> FsResult<(std::fs::File, FileState)> {
 /// directory has no capturable content), and the object is not a foreign
 /// link — a reparse point is classified from this very handle and refused
 /// right here, never followed or read.
-fn open_coherent_handle(source: &Path) -> FsResult<(crate::ffi::handle::OwnedHandle, FileState, SourceKind)> {
+fn open_coherent_handle(
+    source: &Path,
+) -> FsResult<(crate::ffi::handle::OwnedHandle, FileState, SourceKind)> {
     let handle = raw::open_read_coherent(source).map_err(|code| {
         if code == 32 || code == 33 {
             FsError::SharingViolation
@@ -918,7 +918,10 @@ mod tests {
         )
         .expect("owned placeholder recaptured in place");
         assert_eq!(captured.size, 18);
-        assert_eq!(std::fs::read(&captured.staged_path).unwrap(), b"local edited bytes");
+        assert_eq!(
+            std::fs::read(&captured.staged_path).unwrap(),
+            b"local edited bytes"
+        );
         assert_eq!(captured.sha256, Sha256Digest::of(b"local edited bytes"));
         assert_eq!(
             captured.evidence.placeholder,
@@ -947,8 +950,12 @@ mod tests {
         // `File::set_times` applies, so it is passed straight through.
         let modified = std::fs::metadata(&source).unwrap().modified().unwrap();
         std::fs::write(&source, b"BBBBBBBB").unwrap();
-        let file = std::fs::OpenOptions::new().write(true).open(&source).unwrap();
-        file.set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&source)
+            .unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
         drop(file);
         let replaced = file_state(&source);
         assert_eq!(observed.size, replaced.size, "same length");
@@ -956,7 +963,10 @@ mod tests {
             observed.last_write_time_100ns, replaced.last_write_time_100ns,
             "the replacement carries the original timestamp"
         );
-        assert_eq!(observed.identity.file_id, replaced.identity.file_id, "same identity");
+        assert_eq!(
+            observed.identity.file_id, replaced.identity.file_id,
+            "same identity"
+        );
 
         if replaced.usn.is_some() && observed.usn != replaced.usn {
             // The volume journals USNs: the replacement is drift, never a
@@ -998,15 +1008,26 @@ mod tests {
         let staging = root.path().join("staging");
         // Hold the file with write access: the capture's coherent open denies
         // write sharing and must fail instead of staging a torn copy.
-        let holder = std::fs::OpenOptions::new().write(true).open(&source).unwrap();
+        let holder = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&source)
+            .unwrap();
         let result = capture_snapshot(&source, &staging, SnapshotId::new(), None);
         drop(holder);
         assert!(
             matches!(result, Err(FsError::SharingViolation)),
             "capture refuses concurrent writers instead of staging a torn copy"
         );
-        assert_eq!(std::fs::read(&source).unwrap(), b"busy", "the source is untouched");
-        assert!(std::fs::read_dir(&staging).map(|mut e| e.next().is_none()).unwrap_or(true));
+        assert_eq!(
+            std::fs::read(&source).unwrap(),
+            b"busy",
+            "the source is untouched"
+        );
+        assert!(
+            std::fs::read_dir(&staging)
+                .map(|mut e| e.next().is_none())
+                .unwrap_or(true)
+        );
     }
 
     #[test]
@@ -1025,7 +1046,10 @@ mod tests {
         sink.flush().unwrap();
         assert_eq!(total, 14);
         assert_eq!(digest, *Sha256Digest::of(b"first contents").as_bytes());
-        assert_eq!(std::fs::read(root.path().join("copy.bin")).unwrap(), b"first contents");
+        assert_eq!(
+            std::fs::read(root.path().join("copy.bin")).unwrap(),
+            b"first contents"
+        );
         assert_eq!(state.size, 14);
     }
 }
@@ -1038,7 +1062,10 @@ mod tests {
 #[ignore = "manual smoke: run on a registered dev sync root (HFDRIVE_SMOKE_SYNC_ROOT)"]
 #[test]
 fn smoke_edited_owned_placeholder_is_recaptured_in_place() {
-    use crate::cfapi::{create_placeholders, MetadataSpec, PlaceholderCreate, PlaceholderIdentity, PlaceholderRequestOutcome};
+    use crate::cfapi::{
+        MetadataSpec, PlaceholderCreate, PlaceholderIdentity, PlaceholderRequestOutcome,
+        create_placeholders,
+    };
 
     let root = PathBuf::from(
         std::env::var("HFDRIVE_SMOKE_SYNC_ROOT")
@@ -1065,7 +1092,10 @@ fn smoke_edited_owned_placeholder_is_recaptured_in_place() {
         }],
     )
     .expect("create the scenario placeholder");
-    assert!(matches!(created[0].outcome, PlaceholderRequestOutcome::Created { .. }));
+    assert!(matches!(
+        created[0].outcome,
+        PlaceholderRequestOutcome::Created { .. }
+    ));
 
     // Edit the placeholder in place: its local bytes are what a recapture
     // must stage — never the bound immutable version.
@@ -1081,7 +1111,10 @@ fn smoke_edited_owned_placeholder_is_recaptured_in_place() {
         PlaceholderPolicy::RecaptureOwned,
     )
     .expect("owned placeholder recaptured in place");
-    assert_eq!(std::fs::read(&captured.staged_path).unwrap(), b"edited placeholder bytes");
+    assert_eq!(
+        std::fs::read(&captured.staged_path).unwrap(),
+        b"edited placeholder bytes"
+    );
     assert_eq!(captured.evidence.placeholder, Some(identity));
     let _ = std::fs::remove_file(&source);
 }

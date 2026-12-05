@@ -69,7 +69,10 @@ mod tests {
 
     #[test]
     fn decode_rejects_nul_and_invalid_utf16() {
-        assert_eq!(decode_component(&[b'a' as u16, 0]), Err(NameCheckError::ControlCharacter));
+        assert_eq!(
+            decode_component(&[b'a' as u16, 0]),
+            Err(NameCheckError::ControlCharacter)
+        );
         // Lone surrogate (0xD83D is a high surrogate without its low pair).
         assert!(decode_component(&[0xD83D]).is_err());
         assert_eq!(decode_component(&[b'o' as u16, b'k' as u16]).unwrap(), "ok");

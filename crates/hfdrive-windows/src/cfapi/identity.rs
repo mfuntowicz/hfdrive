@@ -114,7 +114,8 @@ impl PlaceholderIdentity {
                 return Err(IdentityError::WorkspaceMismatch);
             }
         }
-        let workspace = WorkspaceId::from_uuid(workspace).map_err(|_| IdentityError::NilIdentifier)?;
+        let workspace =
+            WorkspaceId::from_uuid(workspace).map_err(|_| IdentityError::NilIdentifier)?;
         let item = ItemId::from_uuid(item).map_err(|_| IdentityError::NilIdentifier)?;
         let version = if version_bytes == [0u8; 16] {
             None
@@ -138,11 +139,7 @@ mod tests {
     use super::*;
 
     fn ids() -> (WorkspaceId, ItemId, VersionId) {
-        (
-            WorkspaceId::new(),
-            ItemId::new(),
-            VersionId::new(),
-        )
+        (WorkspaceId::new(), ItemId::new(), VersionId::new())
     }
 
     #[test]
@@ -210,7 +207,14 @@ mod tests {
     fn rejects_every_length_other_than_the_exact_record() {
         let (workspace, item, version) = ids();
         let bytes = PlaceholderIdentity::file(workspace, item, version).encode();
-        for wrong in [0usize, 1, 4, IDENTITY_LEN - 1, IDENTITY_LEN + 1, IDENTITY_LEN * 2] {
+        for wrong in [
+            0usize,
+            1,
+            4,
+            IDENTITY_LEN - 1,
+            IDENTITY_LEN + 1,
+            IDENTITY_LEN * 2,
+        ] {
             let mut buffer = bytes.to_vec();
             buffer.resize(wrong, 0);
             assert_eq!(

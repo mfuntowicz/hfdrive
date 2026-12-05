@@ -30,25 +30,31 @@ pub mod validate;
 pub mod volume;
 pub mod watch;
 
-pub use enumerate::{scan_metadata, MetadataEntry, ScanBudget, ScanReport, VisitFlow};
-pub use names::{decode_component, validate_component, windows_case_equivalent, windows_exact_equal, NameCheckError};
+pub use enumerate::{MetadataEntry, ScanBudget, ScanReport, VisitFlow, scan_metadata};
+pub use names::{
+    NameCheckError, decode_component, validate_component, windows_case_equivalent,
+    windows_exact_equal,
+};
 pub use snapshot::{
+    CapturedSnapshot, CopyError, PlaceholderPolicy, SnapshotEvidence, SnapshotWarning, SourceKind,
     capture_snapshot, capture_snapshot_with, classify_reparse, copy_hashed_coherent,
-    read_hashed_coherent, CapturedSnapshot, CopyError, PlaceholderPolicy, SnapshotEvidence,
-    SnapshotWarning, SourceKind,
+    read_hashed_coherent,
 };
 pub use usn::{CatchUp, ResetReason, UsnChange, UsnCursor, UsnJournal, UsnReader};
-pub use validate::{validate_sync_root, RootContext, ValidatedRoot};
+pub use validate::{RootContext, ValidatedRoot, validate_sync_root};
 pub use volume::{
-    alternate_data_streams, placeholder_state, query_file_state, query_volume, FileIdentity,
-    FileState, PlaceholderState, VolumeIdentity,
+    FileIdentity, FileState, PlaceholderState, VolumeIdentity, alternate_data_streams,
+    placeholder_state, query_file_state, query_volume,
 };
 pub use watch::{DirectoryWatcher, WatchAction, WatchEvent};
 
 /// Atomically replace a same-volume JSON/state file and flush the rename to
 /// stable storage. Kept alongside the other safe filesystem contracts so
 /// provider-owned cache journals do not depend on credential internals.
-pub fn replace_file(source: &std::path::Path, destination: &std::path::Path) -> windows::core::Result<()> {
+pub fn replace_file(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+) -> windows::core::Result<()> {
     crate::ffi::file::replace_file(source, destination)
 }
 
@@ -66,7 +72,9 @@ pub enum FsError {
     #[error("windows api failure during {operation} (win32={code})")]
     Win32 { operation: &'static str, code: u32 },
     /// The volume is not a fixed, writable NTFS volume as HF Drive requires.
-    #[error("volume is not a fixed writable NTFS volume (file system {file_system:?}, fixed={is_fixed}, read_only={read_only})")]
+    #[error(
+        "volume is not a fixed writable NTFS volume (file system {file_system:?}, fixed={is_fixed}, read_only={read_only})"
+    )]
     NotFixedNtfs {
         file_system: String,
         is_fixed: bool,

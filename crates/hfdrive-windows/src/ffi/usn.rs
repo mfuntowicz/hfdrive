@@ -9,14 +9,14 @@ use std::mem::{size_of, zeroed};
 
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
+    FSCTL_ENUM_USN_DATA, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_FILE_USN_DATA, FSCTL_READ_USN_JOURNAL,
     MFT_ENUM_DATA_V0, READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0, USN_RECORD_COMMON_HEADER,
-    USN_RECORD_V2, USN_RECORD_V3, FSCTL_ENUM_USN_DATA, FSCTL_READ_FILE_USN_DATA,
-    FSCTL_READ_USN_JOURNAL, FSCTL_QUERY_USN_JOURNAL,
+    USN_RECORD_V2, USN_RECORD_V3,
 };
 
 use super::handle::{OwnedHandle, Win32Handle};
@@ -263,10 +263,13 @@ fn parse_records(buffer: &[u8], first_record_offset: usize) -> Vec<RawUsnRecord>
             2 => {
                 // SAFETY: `length` is at least the V2 header size checked by
                 // the record length contract; read unaligned.
-                let v2: USN_RECORD_V2 = unsafe {
-                    (record.as_ptr() as *const USN_RECORD_V2).read_unaligned()
-                };
-                if let Some(name) = record_name(record, v2.FileNameOffset as usize, v2.FileNameLength as usize) {
+                let v2: USN_RECORD_V2 =
+                    unsafe { (record.as_ptr() as *const USN_RECORD_V2).read_unaligned() };
+                if let Some(name) = record_name(
+                    record,
+                    v2.FileNameOffset as usize,
+                    v2.FileNameLength as usize,
+                ) {
                     out.push(RawUsnRecord {
                         file_id: frn_to_id(v2.FileReferenceNumber),
                         parent_id: frn_to_id(v2.ParentFileReferenceNumber),
@@ -279,10 +282,13 @@ fn parse_records(buffer: &[u8], first_record_offset: usize) -> Vec<RawUsnRecord>
             }
             3 => {
                 // SAFETY: as above for the V3 layout.
-                let v3: USN_RECORD_V3 = unsafe {
-                    (record.as_ptr() as *const USN_RECORD_V3).read_unaligned()
-                };
-                if let Some(name) = record_name(record, v3.FileNameOffset as usize, v3.FileNameLength as usize) {
+                let v3: USN_RECORD_V3 =
+                    unsafe { (record.as_ptr() as *const USN_RECORD_V3).read_unaligned() };
+                if let Some(name) = record_name(
+                    record,
+                    v3.FileNameOffset as usize,
+                    v3.FileNameLength as usize,
+                ) {
                     out.push(RawUsnRecord {
                         file_id: v3.FileReferenceNumber.Identifier,
                         parent_id: v3.ParentFileReferenceNumber.Identifier,

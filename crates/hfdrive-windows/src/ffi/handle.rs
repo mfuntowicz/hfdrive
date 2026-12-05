@@ -19,7 +19,9 @@
 
 use std::cell::Cell;
 use std::marker::PhantomData;
-use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, IntoRawHandle, RawHandle};
+use std::os::windows::io::{
+    AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, IntoRawHandle, RawHandle,
+};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::CloudFilters::{
@@ -217,6 +219,12 @@ impl<'a, O: ProtectedHandleOps> Copy for BorrowedWin32Handle<'a, O> {}
 
 impl<'a, O: ProtectedHandleOps> Win32Handle for BorrowedWin32Handle<'a, O> {
     fn as_win32(&self) -> HANDLE {
+        self.raw
+    }
+}
+
+impl<'a, O: ProtectedHandleOps> CfaHandle for BorrowedWin32Handle<'a, O> {
+    fn as_cfa(&self) -> HANDLE {
         self.raw
     }
 }

@@ -1,8 +1,8 @@
 //! Deterministic tests for the HFDR v1 placeholder identity contract.
 //! Pure data tests; runnable on any host with the pinned toolchain.
 
-use hfdrive_windows::cfapi::{IdentityError, PlaceholderIdentity, IDENTITY_LEN};
 use hfdrive_core::ids::{ItemId, VersionId, WorkspaceId};
+use hfdrive_windows::cfapi::{IDENTITY_LEN, IdentityError, PlaceholderIdentity};
 use uuid::Uuid;
 
 #[test]
@@ -29,8 +29,7 @@ fn directory_identity_uses_a_zero_version_field() {
 #[test]
 fn validation_precedes_decoding_on_every_reject_path() {
     let workspace = WorkspaceId::new();
-    let bytes =
-        PlaceholderIdentity::file(workspace, ItemId::new(), VersionId::new()).encode();
+    let bytes = PlaceholderIdentity::file(workspace, ItemId::new(), VersionId::new()).encode();
 
     // Wrong length.
     assert_eq!(
@@ -70,8 +69,7 @@ fn validation_precedes_decoding_on_every_reject_path() {
 #[test]
 fn nil_identifiers_are_rejected() {
     let workspace = WorkspaceId::new();
-    let mut bytes =
-        PlaceholderIdentity::file(workspace, ItemId::new(), VersionId::new()).encode();
+    let mut bytes = PlaceholderIdentity::file(workspace, ItemId::new(), VersionId::new()).encode();
     bytes[21..37].copy_from_slice(Uuid::nil().as_bytes());
     assert_eq!(
         PlaceholderIdentity::decode(&bytes, Some(workspace)),

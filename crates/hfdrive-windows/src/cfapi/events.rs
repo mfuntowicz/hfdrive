@@ -45,7 +45,10 @@ impl CallbackTerminal {
     }
 
     pub(crate) fn fail_with(&self, failure: FetchFailure) {
-        *self.failure.lock().unwrap_or_else(|error| error.into_inner()) = failure;
+        *self
+            .failure
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = failure;
     }
 
     pub(crate) fn complete(&self, failure: FetchFailure) {
@@ -57,7 +60,10 @@ impl CallbackTerminal {
         if self.disarmed.swap(true, Ordering::SeqCst) {
             return;
         }
-        let failure = *self.failure.lock().unwrap_or_else(|error| error.into_inner());
+        let failure = *self
+            .failure
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let _ = crate::ffi::cfapi::fail_transfer(self.ack, failure, self.offset, self.length);
     }
 }

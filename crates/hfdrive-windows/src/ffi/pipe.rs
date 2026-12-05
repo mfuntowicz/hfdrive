@@ -8,12 +8,14 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Security::{SECURITY_ATTRIBUTES, RevertToSelf, TOKEN_DUPLICATE, TOKEN_QUERY};
-use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
+use windows::Win32::Security::{RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_QUERY};
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+};
 use windows::Win32::System::Pipes::{
     CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
-    ImpersonateNamedPipeClient, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ImpersonateNamedPipeClient, NAMED_PIPE_MODE, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 
 use super::handle::OwnedHandle;
@@ -45,8 +47,9 @@ pub(crate) fn create_server(
     } else {
         PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED
     };
-    let pipe_mode =
-        NAMED_PIPE_MODE(PIPE_TYPE_BYTE.0 | PIPE_READMODE_BYTE.0 | PIPE_WAIT.0 | PIPE_REJECT_REMOTE_CLIENTS.0);
+    let pipe_mode = NAMED_PIPE_MODE(
+        PIPE_TYPE_BYTE.0 | PIPE_READMODE_BYTE.0 | PIPE_WAIT.0 | PIPE_REJECT_REMOTE_CLIENTS.0,
+    );
     // SAFETY: `wide` is NUL-terminated; `security` outlives the call; the
     // returned handle is owned by `OwnedHandle`.
     unsafe {
@@ -119,8 +122,14 @@ impl ImpersonationGuard {
         // peer's identity.
         unsafe {
             let mut token = HANDLE(std::ptr::null_mut());
-            OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_DUPLICATE, false, &mut token)?;
-            let handle = OwnedHandle::from_raw(token).ok_or_else(windows::core::Error::from_thread)?;
+            OpenThreadToken(
+                GetCurrentThread(),
+                TOKEN_QUERY | TOKEN_DUPLICATE,
+                false,
+                &mut token,
+            )?;
+            let handle =
+                OwnedHandle::from_raw(token).ok_or_else(windows::core::Error::from_thread)?;
             super::token::token_identity(handle.as_win())
         }
     }

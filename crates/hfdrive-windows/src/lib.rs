@@ -31,8 +31,8 @@ mod error;
 mod ffi;
 
 pub mod cfapi;
-pub mod filesystem;
 pub mod credentials;
+pub mod filesystem;
 pub mod ipc;
 pub mod ownership;
 pub mod shell;

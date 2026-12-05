@@ -3,8 +3,8 @@
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{
-    CopySid, CreateWellKnownSid, GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, IsValidSid,
-    PSID, SID_AND_ATTRIBUTES, WELL_KNOWN_SID_TYPE,
+    CopySid, CreateWellKnownSid, GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount,
+    IsValidSid, PSID, SID_AND_ATTRIBUTES, WELL_KNOWN_SID_TYPE,
 };
 use windows::Win32::System::Memory::{LMEM_FIXED, LocalAlloc};
 use windows::Win32::System::SystemServices::{SE_GROUP_LOGON_ID, SECURITY_MANDATORY_MEDIUM_RID};
@@ -73,7 +73,9 @@ impl OwnedSid {
             if count == 0 {
                 return None;
             }
-            GetSidSubAuthority(self.0, u32::from(count) - 1).as_ref().copied()
+            GetSidSubAuthority(self.0, u32::from(count) - 1)
+                .as_ref()
+                .copied()
         }
     }
 

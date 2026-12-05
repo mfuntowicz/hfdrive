@@ -40,7 +40,10 @@ pub(crate) fn validate_launch_url(url: &str) -> Result<(), LaunchError> {
     for c in url.chars() {
         // Controls, spaces, quotes and path/shell syntax that could confuse
         // the launch boundary are refused. Query separators are not commands.
-        if c <= ' ' || c == '\u{7f}' || matches!(c, '"' | '\'' | '`' | '$' | '|' | ';' | '<' | '>' | '\\') {
+        if c <= ' '
+            || c == '\u{7f}'
+            || matches!(c, '"' | '\'' | '`' | '$' | '|' | ';' | '<' | '>' | '\\')
+        {
             return Err(LaunchError { code: 87 });
         }
     }
@@ -70,7 +73,9 @@ pub(crate) fn open_in_system_browser(url: &str) -> Result<(), LaunchError> {
     };
     // ShellExecuteW reports failure as a return value <= 32.
     if result.0 as usize <= 32 {
-        return Err(LaunchError { code: result.0 as u32 });
+        return Err(LaunchError {
+            code: result.0 as u32,
+        });
     }
     Ok(())
 }
@@ -86,7 +91,9 @@ mod tests {
         assert!(validate_launch_url("https://huggingface.co/a b").is_err());
         assert!(validate_launch_url("https://huggingface.co/a\"&calc.exe").is_err());
         assert!(validate_launch_url("").is_err());
-        assert!(validate_launch_url(&("https://x".to_owned() + &"a".repeat(MAX_URL_BYTES))).is_err());
+        assert!(
+            validate_launch_url(&("https://x".to_owned() + &"a".repeat(MAX_URL_BYTES))).is_err()
+        );
         assert!(validate_launch_url("https://huggingface.co/oauth/authorize?x=1#f").is_ok());
         assert!(validate_launch_url(
             "https://huggingface.co/oauth/authorize?client_id=fb5faab4-e580-4b13-84d6-1b9217966b8e&redirect_uri=http%3A%2F%2F127.0.0.1%2Foauth%2Fcallback&response_type=code&scope=openid+profile"

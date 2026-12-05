@@ -11,18 +11,17 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::io::{FromRawHandle, IntoRawHandle};
 use std::path::Path;
 
-use windows::Win32::Foundation::{HANDLE, GENERIC_READ, GENERIC_WRITE};
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FindClose, FindFirstStreamW, FindNextStreamW, GetDriveTypeW,
-    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetFileAttributesW,
-    GetVolumeInformationByHandleW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
-    FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_CASE_SENSITIVE_INFO, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
-    FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_STANDARD_INFO, FileAttributeTagInfo, FileBasicInfo, FileCaseSensitiveInfo, FileIdInfo,
-    FileStandardInfo, FindStreamInfoStandard, OPEN_EXISTING, WIN32_FIND_STREAM_DATA,
-    FILE_DISPOSITION_INFO, FILE_RENAME_INFO, FileDispositionInfo, FileRenameInfo,
-    SetFileInformationByHandle,
+    CreateFileW, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_CASE_SENSITIVE_INFO,
+    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FLAG_SEQUENTIAL_SCAN, FILE_FLAGS_AND_ATTRIBUTES, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
+    FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    FileAttributeTagInfo, FileBasicInfo, FileCaseSensitiveInfo, FileDispositionInfo, FileIdInfo,
+    FileRenameInfo, FileStandardInfo, FindClose, FindFirstStreamW, FindNextStreamW,
+    FindStreamInfoStandard, GetDriveTypeW, GetFileAttributesW, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, GetVolumeNameForVolumeMountPointW,
+    GetVolumePathNameW, OPEN_EXISTING, SetFileInformationByHandle, WIN32_FIND_STREAM_DATA,
 };
 
 use super::handle::{OwnedHandle, Win32Handle};
@@ -67,9 +66,8 @@ fn wide_str(s: &str) -> Vec<u16> {
 /// reparse point itself instead of following it.
 pub(crate) fn open_query(path: &Path, open_reparse_point: bool) -> Result<OwnedHandle, u32> {
     let w = wide(path);
-    let mut flags = FILE_FLAGS_AND_ATTRIBUTES(
-        FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_SEQUENTIAL_SCAN.0,
-    );
+    let mut flags =
+        FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_SEQUENTIAL_SCAN.0);
     if open_reparse_point {
         flags |= FILE_FLAG_OPEN_REPARSE_POINT;
     }
@@ -126,7 +124,9 @@ pub(crate) fn rename_to(handle: &OwnedHandle, target: &Path) -> Result<(), u32> 
     // the synchronous call.
     let header = size_of::<FILE_RENAME_INFO>() - size_of::<u16>();
     let name_bytes = name.len().saturating_mul(size_of::<u16>());
-    let total = header.checked_add(name_bytes).ok_or(ERROR_INVALID_PARAMETER)?;
+    let total = header
+        .checked_add(name_bytes)
+        .ok_or(ERROR_INVALID_PARAMETER)?;
     let mut buffer = vec![0u8; total];
     // SAFETY: `buffer` is `total` bytes: the fixed header plus the name, and
     // `name` is copied into exactly that trailing region.
@@ -190,12 +190,13 @@ pub(crate) fn mark_deleted(handle: &OwnedHandle) -> Result<(), u32> {
 }
 
 /// Open an existing regular file for a coherent read: read access with
-/// **write and delete sharing denied** (share mode = `FILE_SHARE_READ`
-/// only), so no other writer can change or remove the file while it is
-/// held. `FILE_FLAG_OPEN_REPARSE_POINT` opens the **final reparse point
-/// itself** instead of following it, so a junction, mount point or symlink
-/// can never redirect this handle (and therefore the read) into another
-/// volume; the safe layer verifies the handle before any byte is read.
+/// write sharing denied and delete sharing allowed. A pending delete can
+/// therefore be preserved before it is acknowledged; the open still pins
+/// the exact bytes for hashing. `FILE_FLAG_OPEN_REPARSE_POINT` opens the
+/// **final reparse point itself** instead of following it, so a junction,
+/// mount point or symlink can never redirect this handle (and therefore the
+/// read) into another volume; the safe layer verifies the handle before any
+/// byte is read.
 pub(crate) fn open_read_coherent(path: &Path) -> Result<OwnedHandle, u32> {
     let w = wide(path);
     // SAFETY: as `open_query`.
@@ -203,7 +204,7 @@ pub(crate) fn open_read_coherent(path: &Path) -> Result<OwnedHandle, u32> {
         let raw = CreateFileW(
             windows::core::PCWSTR(w.as_ptr()),
             GENERIC_READ.0,
-            FILE_SHARE_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
             FILE_FLAGS_AND_ATTRIBUTES(
@@ -273,7 +274,10 @@ pub(crate) fn check_writable(path: &Path) -> Result<(), u32> {
     }
 }
 
-fn file_info<T: Copy>(handle: &impl Win32Handle, class: FILE_INFO_BY_HANDLE_CLASS) -> Result<T, u32> {
+fn file_info<T: Copy>(
+    handle: &impl Win32Handle,
+    class: FILE_INFO_BY_HANDLE_CLASS,
+) -> Result<T, u32> {
     let mut info: T = unsafe { zeroed() };
     // SAFETY: `info` is a valid, correctly sized buffer for `class`.
     unsafe {
@@ -386,7 +390,11 @@ pub(crate) fn final_path(handle: &impl Win32Handle) -> Result<String, u32> {
     let mut buf = vec![0u16; 32768];
     // SAFETY: `buf` is a valid mutable buffer.
     let len = unsafe {
-        GetFinalPathNameByHandleW(handle.as_win32(), &mut buf, windows::Win32::Storage::FileSystem::VOLUME_NAME_DOS)
+        GetFinalPathNameByHandleW(
+            handle.as_win32(),
+            &mut buf,
+            windows::Win32::Storage::FileSystem::VOLUME_NAME_DOS,
+        )
     };
     if len == 0 || len as usize >= buf.len() {
         return Err(last_error_code());
@@ -471,7 +479,10 @@ pub(crate) fn data_streams(path: &Path) -> Result<Vec<(Vec<u16>, i64)>, u32> {
         out.push((nul_terminated(&data.cStreamName), data.StreamSize));
         let mut next: WIN32_FIND_STREAM_DATA = unsafe { zeroed() };
         let advanced = unsafe {
-            FindNextStreamW(find, &mut next as *mut WIN32_FIND_STREAM_DATA as *mut c_void)
+            FindNextStreamW(
+                find,
+                &mut next as *mut WIN32_FIND_STREAM_DATA as *mut c_void,
+            )
         };
         match advanced {
             Ok(()) => data = next,

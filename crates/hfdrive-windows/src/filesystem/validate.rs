@@ -18,9 +18,11 @@
 //! `SyncRootManager\<id>\UserSyncRoots` registry value — never a WinRT folder
 //! object, so a deleted root cannot crash) and handle identity at that path;
 //! that one registration
-//! is also the only overlap exemption. A missing, wrong or foreign
-//! registration id, and any junction, mount point or symlink, is refused even
-//! when an id is supplied. Every ancestor of the root still rejects every
+//! is also the only overlap exemption. A wrong or foreign registration id,
+//! and any junction, mount point or symlink, is refused even when an id is
+//! supplied; an id with no Windows record never adopts a root, and the
+//! candidate is admitted under it only as an unowned root that no live sync
+//! root contains. Every ancestor of the root still rejects every
 //! reparse point, owned root or not.
 
 use std::path::{Component, Path, PathBuf};
@@ -28,7 +30,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::ffi::volume as raw;
 
 use super::names::validate_component;
-use super::volume::{is_cloud_family_tag, query_volume, FileIdentity, VolumeIdentity};
+use super::volume::{FileIdentity, VolumeIdentity, is_cloud_family_tag, query_volume};
 use super::{FsError, FsResult};
 
 /// Inputs the caller supplies for overlap and state-directory checks.
@@ -62,7 +64,8 @@ pub fn validate_sync_root(root: &Path, context: &RootContext) -> FsResult<Valida
     // 2. Open without following reparse points. A claimed cloud root still
     //    needs exact registration and identity proof below.
     let handle = raw::open_query(root, true).map_err(|code| raw_classify(root, code))?;
-    let attrs = raw::attr_tag(&handle).map_err(op("GetFileInformationByHandleEx(FileAttributeTagInfo)"))?;
+    let attrs =
+        raw::attr_tag(&handle).map_err(op("GetFileInformationByHandleEx(FileAttributeTagInfo)"))?;
     if attrs.attributes & raw::ATTR_DIRECTORY == 0 {
         return Err(FsError::UnsupportedFileType);
     }
@@ -95,9 +98,8 @@ pub fn validate_sync_root(root: &Path, context: &RootContext) -> FsResult<Valida
 
     // 5. Canonical final path (rejects traversal spelling and junction
     //    redirection: the final path must live on the same volume).
-    let final_path = PathBuf::from(
-        raw::final_path(&handle).map_err(op("GetFinalPathNameByHandleW"))?,
-    );
+    let final_path =
+        PathBuf::from(raw::final_path(&handle).map_err(op("GetFinalPathNameByHandleW"))?);
 
     let id = raw::id_info(&handle).map_err(op("GetFileInformationByHandleEx(FileIdInfo)"))?;
     // 6. Only the exact owned registration can exempt this root from overlap
@@ -129,7 +131,10 @@ fn validate_components(path: &Path) -> FsResult<()> {
                 let name = part.to_string_lossy();
                 validate_component(&name)?;
             }
-            Component::Prefix(_) | Component::RootDir | Component::CurDir | Component::ParentDir => {
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => {
                 // Prefix/root are structural; `.`/`..` are resolved away by
                 // the canonical final path but still rejected here to keep
                 // the contract literal.
@@ -175,7 +180,9 @@ fn check_root_reparse(path: &Path, attributes: u32, tag: u32, allow_cloud: bool)
     if (attributes & raw::ATTR_REPARSE_POINT != 0 || tag != 0)
         && !(allow_cloud && is_cloud_family_tag(tag))
     {
-        return Err(FsError::ReparsePoint { path: path.to_path_buf() });
+        return Err(FsError::ReparsePoint {
+            path: path.to_path_buf(),
+        });
     }
     Ok(())
 }
@@ -196,7 +203,6 @@ fn check_overlaps(
     context: &RootContext,
     identity: &raw::IdInfo,
 ) -> FsResult<bool> {
-
     // State/cache/staging must not live inside (or contain) a sync root.
     if let Ok(Some(state)) = canonicalize_existing(&context.state_dir) {
         if overlaps(final_path, &state) {
@@ -214,33 +220,47 @@ fn check_overlaps(
         }
     }
 
-    let overlap = || FsError::OverlapsSyncRoot { other: final_path.to_path_buf() };
+    let overlap = || FsError::OverlapsSyncRoot {
+        other: final_path.to_path_buf(),
+    };
     let registration_error = |error| match error {
         crate::cfapi::CfError::Win32 { operation, code } => FsError::Win32 { operation, code },
         _ => overlap(),
     };
-    // Query the candidate directly; WinRT information lookups can report an
-    // existing root absent, and resolving its folder can crash on stale paths.
-    let registered = crate::cfapi::registration::sync_root_registered_at_path(final_path)
-        .map_err(registration_error)?;
     if let Some(expected) = context.existing_sync_root_id.as_deref() {
-        let recorded = crate::cfapi::registration::registered_root_path(expected)
-            .map_err(registration_error)?;
-        let Some(recorded) = recorded.filter(|path|
-            registered && crate::cfapi::registration::same_path(final_path, path)) else {
-            return Err(overlap());
-        };
-        // The exact ID on this user must resolve to the same open file.
-        let handle = raw::open_query(&recorded, true).map_err(|code| raw_classify(&recorded, code))?;
-        let registered_identity = raw::id_info(&handle)
-            .map_err(op("GetFileInformationByHandleEx(FileIdInfo)"))?;
-        if registration_matches(final_path, identity, &recorded, &registered_identity) {
-            return Ok(true);
+        use crate::cfapi::registration::RegistrationOwnership;
+        match crate::cfapi::registration::sync_root_ownership(expected, final_path)
+            .map_err(registration_error)?
+        {
+            // The exact expected ID owns this live root; it must resolve to
+            // the same open file.
+            RegistrationOwnership::Owned { recorded } => {
+                let handle = raw::open_query(&recorded, true)
+                    .map_err(|code| raw_classify(&recorded, code))?;
+                let registered_identity = raw::id_info(&handle)
+                    .map_err(op("GetFileInformationByHandleEx(FileIdInfo)"))?;
+                if registration_matches(final_path, identity, &recorded, &registered_identity) {
+                    return Ok(true);
+                }
+                return Err(overlap());
+            }
+            // A wrong or foreign registration never adopts a root.
+            RegistrationOwnership::Mismatched => return Err(overlap()),
+            // Windows records no root for the expected ID (interrupted
+            // bootstrap or a removed registration): the candidate is judged
+            // unowned below. A live sync root here is then a foreign
+            // registration by proof alone — the expected ID records no root —
+            // so no other registration is enumerated and no other root's
+            // possibly deleted folder is ever resolved.
+            RegistrationOwnership::Absent => {}
         }
-        return Err(overlap());
     }
 
+    // Query the candidate directly; WinRT information lookups can report an
+    // existing root absent, and resolving its folder can crash on stale paths.
     // An unowned registration is never admitted as a new root.
+    let registered = crate::cfapi::registration::sync_root_registered_at_path(final_path)
+        .map_err(registration_error)?;
     if registered {
         Err(overlap())
     } else {
@@ -327,23 +347,29 @@ mod tests {
     #[test]
     fn only_the_exact_registered_cloud_root_is_admitted() {
         let path = Path::new("C:\\Data\\Drive");
-        let id = raw::IdInfo { volume_serial_number: 7, file_id: [1; 16] };
-        let owned = registration_matches(
-            path,
-            &id,
-            Path::new("c:\\data\\DRIVE\\"),
-            &id,
-        );
+        let id = raw::IdInfo {
+            volume_serial_number: 7,
+            file_id: [1; 16],
+        };
+        let owned = registration_matches(path, &id, Path::new("c:\\data\\DRIVE\\"), &id);
         assert!(owned);
         for tag in [super::super::volume::IO_REPARSE_TAG_CLOUD, 0x9000_101A] {
-            check_root_reparse(path, raw::ATTR_DIRECTORY | raw::ATTR_REPARSE_POINT, tag, owned)
-                .expect("the exact owned cloud root reconnects");
+            check_root_reparse(
+                path,
+                raw::ATTR_DIRECTORY | raw::ATTR_REPARSE_POINT,
+                tag,
+                owned,
+            )
+            .expect("the exact owned cloud root reconnects");
         }
     }
 
     #[test]
     fn ownership_matches_across_extended_and_dos_spellings_of_the_same_root() {
-        let id = raw::IdInfo { volume_serial_number: 7, file_id: [1; 16] };
+        let id = raw::IdInfo {
+            volume_serial_number: 7,
+            file_id: [1; 16],
+        };
         // The validated candidate carries the extended `\\?\` spelling while
         // Windows records the ordinary DOS path of the same root.
         let owned = registration_matches(
@@ -358,20 +384,32 @@ mod tests {
     #[test]
     fn a_claimed_id_cannot_adopt_a_foreign_or_replaced_cloud_root() {
         let path = Path::new("C:\\Data\\Drive");
-        let id = raw::IdInfo { volume_serial_number: 7, file_id: [1; 16] };
-        let other_volume = raw::IdInfo { volume_serial_number: 8, file_id: [1; 16] };
-        let replacement = raw::IdInfo { volume_serial_number: 7, file_id: [2; 16] };
+        let id = raw::IdInfo {
+            volume_serial_number: 7,
+            file_id: [1; 16],
+        };
+        let other_volume = raw::IdInfo {
+            volume_serial_number: 8,
+            file_id: [1; 16],
+        };
+        let replacement = raw::IdInfo {
+            volume_serial_number: 7,
+            file_id: [2; 16],
+        };
         for (registered_path, registered_identity) in [
             (Path::new("C:\\Data\\Other"), &id),
             (path, &other_volume),
             (path, &replacement),
         ] {
-            let owned = registration_matches(
-                path, &id, registered_path, registered_identity,
-            );
+            let owned = registration_matches(path, &id, registered_path, registered_identity);
             assert!(!owned);
             assert!(matches!(
-                check_root_reparse(path, raw::ATTR_DIRECTORY | raw::ATTR_REPARSE_POINT, 0x9000_101A, owned),
+                check_root_reparse(
+                    path,
+                    raw::ATTR_DIRECTORY | raw::ATTR_REPARSE_POINT,
+                    0x9000_101A,
+                    owned
+                ),
                 Err(FsError::ReparsePoint { .. })
             ));
         }
@@ -381,7 +419,12 @@ mod tests {
     fn ownership_never_permits_junctions_symlinks_or_unknown_reparse_tags() {
         for tag in [0xA000_0003, 0xA000_000C, 0] {
             assert!(matches!(
-                check_root_reparse(Path::new("C:\\Data\\Drive"), raw::ATTR_DIRECTORY | raw::ATTR_REPARSE_POINT, tag, true),
+                check_root_reparse(
+                    Path::new("C:\\Data\\Drive"),
+                    raw::ATTR_DIRECTORY | raw::ATTR_REPARSE_POINT,
+                    tag,
+                    true
+                ),
                 Err(FsError::ReparsePoint { .. })
             ));
         }
@@ -399,7 +442,10 @@ mod tests {
             .arg(&target)
             .output()
             .unwrap();
-        assert!(result.status.success(), "failed to create isolated junction");
+        assert!(
+            result.status.success(),
+            "failed to create isolated junction"
+        );
         assert!(matches!(
             check_reparse_ancestors(&junction.join("candidate")),
             Err(FsError::ReparsePoint { path }) if path == junction

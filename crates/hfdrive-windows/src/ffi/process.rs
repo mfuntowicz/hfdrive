@@ -3,8 +3,8 @@
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::TOKEN_QUERY;
 use windows::Win32::System::Threading::{
-    GetProcessId, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 
 use super::handle::OwnedHandle;
@@ -23,7 +23,8 @@ impl PeerProcess {
         // handle is owned by `OwnedHandle`.
         unsafe {
             let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
-            let handle = OwnedHandle::from_raw(raw).ok_or_else(windows::core::Error::from_thread)?;
+            let handle =
+                OwnedHandle::from_raw(raw).ok_or_else(windows::core::Error::from_thread)?;
             let verified_pid = GetProcessId(handle.as_win());
             if verified_pid != pid {
                 return Err(windows::core::Error::from_thread());

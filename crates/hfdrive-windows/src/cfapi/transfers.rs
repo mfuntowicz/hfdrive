@@ -184,8 +184,12 @@ mod tests {
         // 3 MiB file, required = [1000, 2_500_000), optional clipped.
         let file_size = 3 * 1024 * 1024;
         let required = range(1000, 2_500_000, file_size);
-        let chunks = plan_chunks(required, Some(range(2_400_000, file_size, file_size)), file_size)
-            .unwrap();
+        let chunks = plan_chunks(
+            required,
+            Some(range(2_400_000, file_size, file_size)),
+            file_size,
+        )
+        .unwrap();
         assert!(!chunks.is_empty());
         let mut covered = 0u64;
         for chunk in &chunks {
@@ -194,8 +198,7 @@ mod tests {
             if chunk.len > 0 {
                 assert_eq!(chunk.offset % TRANSFER_ALIGNMENT, 0);
                 assert!(
-                    chunk.len % TRANSFER_ALIGNMENT == 0
-                        || chunk.offset + chunk.len == file_size
+                    chunk.len % TRANSFER_ALIGNMENT == 0 || chunk.offset + chunk.len == file_size
                 );
             }
             if chunk.required {
@@ -229,17 +232,9 @@ mod tests {
     fn optional_readahead_is_bounded() {
         let file_size = 20 * 1024 * 1024;
         let required = range(0, 4096, file_size);
-        let chunks = plan_chunks(
-            required,
-            Some(range(4096, file_size, file_size)),
-            file_size,
-        )
-        .unwrap();
-        let optional_bytes: u64 = chunks
-            .iter()
-            .filter(|c| !c.required)
-            .map(|c| c.len)
-            .sum();
+        let chunks =
+            plan_chunks(required, Some(range(4096, file_size, file_size)), file_size).unwrap();
+        let optional_bytes: u64 = chunks.iter().filter(|c| !c.required).map(|c| c.len).sum();
         assert!(optional_bytes <= MAX_OPTIONAL_READAHEAD + MAX_TRANSFER_BUFFER);
     }
 

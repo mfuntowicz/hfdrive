@@ -3,8 +3,8 @@
 
 use hfdrive_core::storage::ByteRange;
 use hfdrive_windows::cfapi::{
-    plan_chunks, validate_chunk, CfError, TransferChunk, MAX_OPTIONAL_READAHEAD,
-    MAX_TRANSFER_BUFFER, TRANSFER_ALIGNMENT,
+    CfError, MAX_OPTIONAL_READAHEAD, MAX_TRANSFER_BUFFER, TRANSFER_ALIGNMENT, TransferChunk,
+    plan_chunks, validate_chunk,
 };
 
 fn range(start: u64, end: u64, size: u64) -> ByteRange {
@@ -117,7 +117,10 @@ fn completion_validation_rejects_bad_chunks_against_the_real_file_size() {
         len: 100,
         required: true,
     };
-    assert!(validate_chunk(&eof_chunk, 4096 + 100).is_ok(), "EOF exception");
+    assert!(
+        validate_chunk(&eof_chunk, 4096 + 100).is_ok(),
+        "EOF exception"
+    );
     let too_big = TransferChunk {
         offset: 0,
         len: MAX_TRANSFER_BUFFER + TRANSFER_ALIGNMENT,

@@ -113,7 +113,9 @@ impl ProviderLease {
     /// lease in the same or a different session respectively.
     pub fn acquire(state_root: &Path) -> Result<ProviderLease, OwnershipError> {
         let user = token::current_process_user_sid().map_err(win32)?;
-        let user_sid = user.to_string().ok_or(OwnershipError::Win32 { code: 1337 })?;
+        let user_sid = user
+            .to_string()
+            .ok_or(OwnershipError::Win32 { code: 1337 })?;
         Self::acquire_with_mutex_name(state_root, &mutex_name(&user_sid))
     }
 
@@ -128,7 +130,9 @@ impl ProviderLease {
     ) -> Result<ProviderLease, OwnershipError> {
         std::fs::create_dir_all(state_root).map_err(OwnershipError::Io)?;
         let user = token::current_process_user_sid().map_err(win32)?;
-        let user_sid = user.to_string().ok_or(OwnershipError::Win32 { code: 1337 })?;
+        let user_sid = user
+            .to_string()
+            .ok_or(OwnershipError::Win32 { code: 1337 })?;
         let session_id = current_session_id()?;
 
         // 1. Named mutex, secured to user + SYSTEM. Acquisition never waits:
@@ -145,12 +149,12 @@ impl ProviderLease {
         // 2. Exclusive state-owner file lock (reserved range at offset 1024,
         //    so the owner record at offset 0 stays readable by peers).
         let state_path = state_root.join(OWNER_FILE_NAME);
-        let state_file = file::open_state_file(&state_path).map_err(|e| OwnershipError::Io(
-            std::io::Error::other(format!(
+        let state_file = file::open_state_file(&state_path).map_err(|e| {
+            OwnershipError::Io(std::io::Error::other(format!(
                 "failed opening state-owner file (win32={})",
                 crate::ffi::error_code(&e)
-            )),
-        ))?;
+            )))
+        })?;
         if let Err(code) = file::try_lock_exclusive(state_file.as_win()) {
             let lease = ProviderLease {
                 mutex: lock,
@@ -246,12 +250,12 @@ pub fn probe(state_root: &Path) -> Result<Option<OwnerInfo>, OwnershipError> {
     if !state_path.exists() {
         return Ok(None);
     }
-    let handle = file::open_state_file(&state_path).map_err(|e| OwnershipError::Io(
-        std::io::Error::other(format!(
+    let handle = file::open_state_file(&state_path).map_err(|e| {
+        OwnershipError::Io(std::io::Error::other(format!(
             "failed opening state-owner file (win32={})",
             crate::ffi::error_code(&e)
-        )),
-    ))?;
+        )))
+    })?;
     match file::try_lock_exclusive(handle.as_win()) {
         Ok(()) => {
             // Lock succeeded: nobody holds the lease. Drop releases it.

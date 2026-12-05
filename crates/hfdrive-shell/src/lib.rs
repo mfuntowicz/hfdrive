@@ -1,27 +1,35 @@
 mod contract;
 
-use contract::{build_request_json, child_title, parse_targets, MAX_JSON_BYTES, MAX_PATH_CHARS, MAX_SOURCES};
+use contract::{
+    MAX_JSON_BYTES, MAX_PATH_CHARS, MAX_SOURCES, build_request_json, child_title, parse_targets,
+};
 use hfdrive_protocol::ImportTarget;
 use std::cell::Cell;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
-use windows::core::{w, Error, GUID, Interface, PCWSTR, PWSTR, Ref, Result as WinResult};
-use windows::Win32::Foundation::{CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_POINTER, ERROR_SUCCESS, HMODULE};
-use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
-use windows::Win32::System::Com::{CoTaskMemFree, IClassFactory, IClassFactory_Impl, IBindCtx};
-use windows::Win32::System::LibraryLoader::{
-    GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-};
-use windows::Win32::System::Threading::{CreateProcessW, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW};
-use windows::Win32::UI::Shell::{
-    IEnumExplorerCommand, IEnumExplorerCommand_Impl, IExplorerCommand, IExplorerCommand_Impl, IShellItemArray, SHGetKnownFolderPath, SHStrDupW,
-    ECF_DEFAULT, ECF_HASSUBCOMMANDS, ECS_ENABLED, ECS_HIDDEN, FOLDERID_LocalAppData, KF_FLAG_DEFAULT,
-    SIGDN_FILESYSPATH,
-};
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND};
 use uuid::Uuid;
+use windows::Win32::Foundation::{
+    CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_POINTER, ERROR_SUCCESS, HMODULE,
+};
+use windows::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
+use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx, IClassFactory, IClassFactory_Impl};
+use windows::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleFileNameW, GetModuleHandleExW,
+};
+use windows::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+};
+use windows::Win32::UI::Shell::{
+    ECF_DEFAULT, ECF_HASSUBCOMMANDS, ECS_ENABLED, ECS_HIDDEN, FOLDERID_LocalAppData,
+    IEnumExplorerCommand, IEnumExplorerCommand_Impl, IExplorerCommand, IExplorerCommand_Impl,
+    IShellItemArray, KF_FLAG_DEFAULT, SHGetKnownFolderPath, SHStrDupW, SIGDN_FILESYSPATH,
+};
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW};
+use windows::core::{Error, GUID, Interface, PCWSTR, PWSTR, Ref, Result as WinResult, w};
 
 static OBJECT_COUNT: AtomicIsize = AtomicIsize::new(0);
 static SERVER_LOCKS: AtomicIsize = AtomicIsize::new(0);
@@ -74,15 +82,24 @@ fn requests_directory() -> Result<PathBuf, String> {
 }
 
 fn load_targets_from_local_cache() -> Vec<ImportTarget> {
-    let Ok(path) = shell_directory() else { return Vec::new(); };
+    let Ok(path) = shell_directory() else {
+        return Vec::new();
+    };
     let path = path.join("import-targets.json");
-    let Ok(file) = std::fs::File::open(&path) else { return Vec::new(); };
-    let Ok(metadata) = file.metadata() else { return Vec::new(); };
+    let Ok(file) = std::fs::File::open(&path) else {
+        return Vec::new();
+    };
+    let Ok(metadata) = file.metadata() else {
+        return Vec::new();
+    };
     if !metadata.is_file() || metadata.len() > MAX_JSON_BYTES {
         return Vec::new();
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    if file.take(MAX_JSON_BYTES + 1).read_to_end(&mut bytes).is_err()
+    if file
+        .take(MAX_JSON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
         || bytes.len() as u64 > MAX_JSON_BYTES
     {
         return Vec::new();
@@ -101,7 +118,9 @@ fn write_request_file_atomic(directory: &Path, uuid: Uuid, json: &str) -> Result
         .create_new(true)
         .open(&temporary)
         .map_err(|error| error.to_string())?;
-    let write_result = file.write_all(json.as_bytes()).and_then(|()| file.sync_all());
+    let write_result = file
+        .write_all(json.as_bytes())
+        .and_then(|()| file.sync_all());
     drop(file);
     if let Err(error) = write_result {
         let _ = std::fs::remove_file(temporary);
@@ -109,7 +128,13 @@ fn write_request_file_atomic(directory: &Path, uuid: Uuid, json: &str) -> Result
     }
     let temporary_wide = wide(&temporary.to_string_lossy());
     let final_wide = wide(&final_path.to_string_lossy());
-    let result = unsafe { MoveFileExW(PCWSTR(temporary_wide.as_ptr()), PCWSTR(final_wide.as_ptr()), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
+    let result = unsafe {
+        MoveFileExW(
+            PCWSTR(temporary_wide.as_ptr()),
+            PCWSTR(final_wide.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
     if result.is_err() {
         let _ = std::fs::remove_file(temporary);
         return Err("could not publish the import request".to_owned());
@@ -255,7 +280,10 @@ struct CommandEnumerator {
 impl CommandEnumerator {
     fn new(targets: Vec<ImportTarget>) -> Self {
         increment();
-        Self { targets, position: Cell::new(0) }
+        Self {
+            targets,
+            position: Cell::new(0),
+        }
     }
 }
 
@@ -299,7 +327,11 @@ impl IExplorerCommand_Impl for ParentCommand_Impl {
     }
 
     fn GetState(&self, _items: Ref<IShellItemArray>, _slow: windows_core::BOOL) -> WinResult<u32> {
-        Ok(if self.targets.is_empty() { ECS_HIDDEN.0 as u32 } else { ECS_ENABLED.0 as u32 })
+        Ok(if self.targets.is_empty() {
+            ECS_HIDDEN.0 as u32
+        } else {
+            ECS_ENABLED.0 as u32
+        })
     }
 
     fn Invoke(&self, _items: Ref<IShellItemArray>, _context: Ref<IBindCtx>) -> WinResult<()> {
@@ -347,11 +379,12 @@ impl IExplorerCommand_Impl for ChildCommand_Impl {
         })?;
         let operation_id = Uuid::new_v4();
         let import_id = Uuid::new_v4();
-        let json = build_request_json(operation_id, import_id, &self.target, &sources)
-            .map_err(|error| {
+        let json = build_request_json(operation_id, import_id, &self.target, &sources).map_err(
+            |error| {
                 show_error(&error);
                 Error::from_hresult(E_INVALIDARG)
-            })?;
+            },
+        )?;
         let directory = requests_directory().map_err(|error| {
             show_error(&error);
             Error::from_hresult(E_INVALIDARG)
@@ -384,7 +417,12 @@ impl IExplorerCommand_Impl for ChildCommand_Impl {
 }
 
 impl IEnumExplorerCommand_Impl for CommandEnumerator_Impl {
-    fn Next(&self, celt: u32, commands: *mut Option<IExplorerCommand>, fetched: *mut u32) -> windows::core::HRESULT {
+    fn Next(
+        &self,
+        celt: u32,
+        commands: *mut Option<IExplorerCommand>,
+        fetched: *mut u32,
+    ) -> windows::core::HRESULT {
         if commands.is_null() {
             return E_POINTER;
         }
@@ -401,7 +439,11 @@ impl IEnumExplorerCommand_Impl for CommandEnumerator_Impl {
         if !fetched.is_null() {
             unsafe { *fetched = count as u32 };
         }
-        if count == celt as usize { ERROR_SUCCESS.into() } else { windows::Win32::Foundation::S_FALSE.into() }
+        if count == celt as usize {
+            ERROR_SUCCESS.into()
+        } else {
+            windows::Win32::Foundation::S_FALSE.into()
+        }
     }
 
     fn Skip(&self, celt: u32) -> WinResult<()> {
@@ -428,7 +470,12 @@ impl IEnumExplorerCommand_Impl for CommandEnumerator_Impl {
 }
 
 impl IClassFactory_Impl for ClassFactory_Impl {
-    fn CreateInstance(&self, outer: Ref<windows::core::IUnknown>, riid: *const GUID, object: *mut *mut core::ffi::c_void) -> WinResult<()> {
+    fn CreateInstance(
+        &self,
+        outer: Ref<windows::core::IUnknown>,
+        riid: *const GUID,
+        object: *mut *mut core::ffi::c_void,
+    ) -> WinResult<()> {
         if object.is_null() {
             return Err(Error::from_hresult(E_POINTER));
         }
@@ -436,8 +483,12 @@ impl IClassFactory_Impl for ClassFactory_Impl {
         if !outer.is_null() {
             return Err(Error::from_hresult(CLASS_E_NOAGGREGATION));
         }
-        if riid.is_null() || unsafe { *riid != IExplorerCommand::IID && *riid != windows::core::IUnknown::IID } {
-            return Err(Error::from_hresult(windows::Win32::Foundation::E_NOINTERFACE));
+        if riid.is_null()
+            || unsafe { *riid != IExplorerCommand::IID && *riid != windows::core::IUnknown::IID }
+        {
+            return Err(Error::from_hresult(
+                windows::Win32::Foundation::E_NOINTERFACE,
+            ));
         }
         let command = ParentCommand::new(load_targets_from_local_cache());
         let interface: IExplorerCommand = command.into();
@@ -508,7 +559,14 @@ mod tests {
     #[test]
     fn request_directory_is_under_hfdrive_shell() {
         let directory = requests_directory().unwrap();
-        assert!(directory.ends_with(Path::new("HFDrive").join("shell").join("requests").as_path()));
+        assert!(
+            directory.ends_with(
+                Path::new("HFDrive")
+                    .join("shell")
+                    .join("requests")
+                    .as_path()
+            )
+        );
     }
 
     #[test]
@@ -523,13 +581,17 @@ mod tests {
 
         std::fs::remove_file(&temporary).unwrap();
         write_request_file_atomic(directory.path(), id, "{}").unwrap();
-        assert_eq!(std::fs::read_to_string(directory.path().join(format!("{id}.json"))).unwrap(), "{}");
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join(format!("{id}.json"))).unwrap(),
+            "{}"
+        );
         assert!(!temporary.exists());
     }
 
     #[test]
     fn enum_clone_and_failed_factory_requests_balance_live_objects() {
-        let enumerator: IEnumExplorerCommand = CommandEnumerator::new(vec![target(), target()]).into();
+        let enumerator: IEnumExplorerCommand =
+            CommandEnumerator::new(vec![target(), target()]).into();
         let raw_skip = |command: &IEnumExplorerCommand, count| unsafe {
             (Interface::vtable(command).Skip)(Interface::as_raw(command), count)
         };
@@ -537,11 +599,17 @@ mod tests {
         let clone = unsafe { enumerator.Clone() }.unwrap();
         assert_eq!(raw_skip(&enumerator, 1), ERROR_SUCCESS.into());
         assert_eq!(raw_skip(&clone, 1), ERROR_SUCCESS.into());
-        assert_eq!(raw_skip(&clone, 1), windows::Win32::Foundation::S_FALSE.into());
+        assert_eq!(
+            raw_skip(&clone, 1),
+            windows::Win32::Foundation::S_FALSE.into()
+        );
         unsafe { clone.Reset() }.unwrap();
         let mut commands = [None, None];
         let mut fetched = 0;
-        assert_eq!(unsafe { clone.Next(&mut commands, Some(&mut fetched)) }, ERROR_SUCCESS.into());
+        assert_eq!(
+            unsafe { clone.Next(&mut commands, Some(&mut fetched)) },
+            ERROR_SUCCESS.into()
+        );
         assert_eq!(fetched, 2);
         drop(commands);
         drop(clone);
@@ -549,7 +617,10 @@ mod tests {
 
         let mut object = std::ptr::dangling_mut::<core::ffi::c_void>();
         let unsupported = GUID::zeroed();
-        assert_eq!(unsafe { DllGetClassObject(&PARENT_CLSID, &unsupported, &mut object) }, windows::Win32::Foundation::E_NOINTERFACE);
+        assert_eq!(
+            unsafe { DllGetClassObject(&PARENT_CLSID, &unsupported, &mut object) },
+            windows::Win32::Foundation::E_NOINTERFACE
+        );
         assert!(object.is_null());
         assert_eq!(unsafe { DllCanUnloadNow() }, ERROR_SUCCESS.into());
     }

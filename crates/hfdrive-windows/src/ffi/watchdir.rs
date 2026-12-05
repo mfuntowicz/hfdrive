@@ -20,11 +20,11 @@ use std::path::Path;
 
 use windows::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadDirectoryChangesW, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE, FILE_NOTIFY_CHANGE_ATTRIBUTES,
     FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
     FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED, OVERLAPPED_0};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -104,9 +104,7 @@ impl WatchSession {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 None,
                 OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(
-                    FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OVERLAPPED.0,
-                ),
+                FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OVERLAPPED.0),
                 None,
             )
             .map_err(|e| error_code(&e))?;
@@ -134,12 +132,14 @@ impl WatchSession {
     }
 
     fn arm(&mut self) -> Result<(), u32> {
-        let filter = FILE_NOTIFY_CHANGE(FILE_NOTIFY_CHANGE_FILE_NAME.0
-            | FILE_NOTIFY_CHANGE_DIR_NAME.0
-            | FILE_NOTIFY_CHANGE_ATTRIBUTES.0
-            | FILE_NOTIFY_CHANGE_SIZE.0
-            | FILE_NOTIFY_CHANGE_LAST_WRITE.0
-            | FILE_NOTIFY_CHANGE_CREATION.0);
+        let filter = FILE_NOTIFY_CHANGE(
+            FILE_NOTIFY_CHANGE_FILE_NAME.0
+                | FILE_NOTIFY_CHANGE_DIR_NAME.0
+                | FILE_NOTIFY_CHANGE_ATTRIBUTES.0
+                | FILE_NOTIFY_CHANGE_SIZE.0
+                | FILE_NOTIFY_CHANGE_LAST_WRITE.0
+                | FILE_NOTIFY_CHANGE_CREATION.0,
+        );
         // SAFETY: buffer and overlapped stay alive until completion; the
         // event in `self.overlapped` signals when the batch lands.
         unsafe {
@@ -169,12 +169,8 @@ impl WatchSession {
             self.arm()?;
         }
         // SAFETY: event handle is valid and owned by this session.
-        let wait = unsafe {
-            WaitForSingleObject(
-                super::volume::as_handle(&self.event),
-                timeout_ms,
-            )
-        };
+        let wait =
+            unsafe { WaitForSingleObject(super::volume::as_handle(&self.event), timeout_ms) };
         if wait == WAIT_OBJECT_0 {
             // The request completed; fall through to collecting it.
         } else if wait == WAIT_TIMEOUT {
@@ -305,7 +301,11 @@ fn decode_batch(buffer: &[u8]) -> (Vec<RawNotify>, bool) {
 /// Read one fixed field at its projection offset. `header` is always at least
 /// [`NOTIFY_NAME_OFFSET`] bytes, which covers all three fixed fields.
 fn read_u32(header: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(header[at..at + 4].try_into().expect("field inside record header"))
+    u32::from_le_bytes(
+        header[at..at + 4]
+            .try_into()
+            .expect("field inside record header"),
+    )
 }
 
 #[cfg(test)]
@@ -383,9 +383,15 @@ mod tests {
         ]);
         let (records, complete) = decode_batch(&batch);
         assert!(complete);
-        assert_eq!(names(&records), ["sub\\file.bin", "sub", "old.txt", "new.txt"]);
         assert_eq!(
-            records.iter().map(|record| record.action).collect::<Vec<_>>(),
+            names(&records),
+            ["sub\\file.bin", "sub", "old.txt", "new.txt"]
+        );
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.action)
+                .collect::<Vec<_>>(),
             [1, 3, 4, 5]
         );
     }
@@ -407,8 +413,7 @@ mod tests {
         // (the caller surfaces it as an overflow).
         let mut batch = record(1, "good.txt");
         let step = batch.len() as u32;
-        batch[NOTIFY_NEXT_OFFSET..NOTIFY_NEXT_OFFSET + 4]
-            .copy_from_slice(&step.to_le_bytes());
+        batch[NOTIFY_NEXT_OFFSET..NOTIFY_NEXT_OFFSET + 4].copy_from_slice(&step.to_le_bytes());
         batch.extend_from_slice(&[0, 0]);
         let (records, complete) = decode_batch(&batch);
         assert!(!complete);
@@ -416,8 +421,7 @@ mod tests {
 
         // A name length that runs past the batch is malformed too.
         let mut lying = record(3, "xy");
-        lying[NOTIFY_LENGTH_OFFSET..NOTIFY_LENGTH_OFFSET + 4]
-            .copy_from_slice(&8u32.to_le_bytes()); // claims 4 units, carries 2
+        lying[NOTIFY_LENGTH_OFFSET..NOTIFY_LENGTH_OFFSET + 4].copy_from_slice(&8u32.to_le_bytes()); // claims 4 units, carries 2
         let batch = chain(vec![lying]);
         let (records, complete) = decode_batch(&batch);
         assert!(!complete);

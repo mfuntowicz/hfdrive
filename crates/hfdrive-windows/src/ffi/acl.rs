@@ -6,13 +6,13 @@
 //! trustees: the current user SID and the SYSTEM well-known SID. The DACL is
 //! marked protected so no parent-directory inheritance can widen it.
 
-use windows::Win32::Security::{
-    AddAccessAllowedAce, GetAce, InitializeAcl, InitializeSecurityDescriptor,
-    SetSecurityDescriptorControl, SetSecurityDescriptorDacl, ACE_FLAGS, ACE_HEADER, ACL,
-    ACL_REVISION, CONTAINER_INHERIT_ACE, OBJECT_INHERIT_ACE, PSID,
-    PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR_CONTROL,
-};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::Security::{
+    ACE_FLAGS, ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAce, CONTAINER_INHERIT_ACE, GetAce,
+    InitializeAcl, InitializeSecurityDescriptor, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID,
+    SE_DACL_PROTECTED, SECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR_CONTROL,
+    SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
+};
 use windows::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 
 use super::sid::OwnedSid;
@@ -32,7 +32,10 @@ impl SecuredDacl {
     /// `inheritable` adds `CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE` so
     /// files created inside a directory carrying this DACL inherit the same
     /// restricted trustees.
-    pub(crate) fn user_and_system(user_sid: OwnedSid, inheritable: bool) -> windows::core::Result<Self> {
+    pub(crate) fn user_and_system(
+        user_sid: OwnedSid,
+        inheritable: bool,
+    ) -> windows::core::Result<Self> {
         Self::trustee_and_system(user_sid, inheritable)
     }
 
@@ -41,7 +44,10 @@ impl SecuredDacl {
     /// Used for two restricted shapes: user + SYSTEM (credentials, global
     /// mutex) and logon SID + SYSTEM (the IPC pipe, which must only admit
     /// processes of the provider's interactive logon).
-    pub(crate) fn trustee_and_system(trustee: OwnedSid, inheritable: bool) -> windows::core::Result<Self> {
+    pub(crate) fn trustee_and_system(
+        trustee: OwnedSid,
+        inheritable: bool,
+    ) -> windows::core::Result<Self> {
         let user_sid = trustee;
         let system_sid = OwnedSid::well_known(windows::Win32::Security::WinLocalSystemSid)?;
         let user_len = user_sid.len();
@@ -67,8 +73,18 @@ impl SecuredDacl {
         // can be freed as soon as construction finishes.
         unsafe {
             InitializeAcl(acl_ptr, acl_bytes as u32, ACL_REVISION)?;
-            AddAccessAllowedAce(acl_ptr, ACL_REVISION, generic_all_mask(), user_sid.as_psid())?;
-            AddAccessAllowedAce(acl_ptr, ACL_REVISION, generic_all_mask(), system_sid.as_psid())?;
+            AddAccessAllowedAce(
+                acl_ptr,
+                ACL_REVISION,
+                generic_all_mask(),
+                user_sid.as_psid(),
+            )?;
+            AddAccessAllowedAce(
+                acl_ptr,
+                ACL_REVISION,
+                generic_all_mask(),
+                system_sid.as_psid(),
+            )?;
             if inheritable {
                 // Set the inheritance flags on both ACEs (AddAccessAllowedAce
                 // writes flags = 0); done by re-deriving the ACEs in place.
@@ -147,11 +163,7 @@ fn generic_all_mask() -> u32 {
 ///
 /// # Safety
 /// `acl` must be a valid ACL with at least `index + 1` ACEs.
-unsafe fn set_ace_flags(
-    acl: *mut ACL,
-    index: u32,
-    flags: ACE_FLAGS,
-) -> windows::core::Result<()> {
+unsafe fn set_ace_flags(acl: *mut ACL, index: u32, flags: ACE_FLAGS) -> windows::core::Result<()> {
     // SAFETY: caller guarantees `acl` validity; `GetAce` returns a pointer
     // into the ACL buffer, which we only mutate in place.
     let mut ace: *mut core::ffi::c_void = core::ptr::null_mut();
@@ -169,10 +181,15 @@ unsafe fn set_ace_flags(
 pub(crate) fn apply_protected_dacl(path: &std::path::Path, dacl: &SecuredDacl) -> Result<(), u32> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION};
     use windows::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
+    use windows::Win32::Security::{
+        DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
 
-    let wide: Vec<u16> = OsStr::new(path.as_os_str()).encode_wide().chain(Some(0)).collect();
+    let wide: Vec<u16> = OsStr::new(path.as_os_str())
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
     // SAFETY: `wide` is NUL-terminated; the DACL pointer belongs to `dacl`,
     // which outlives this call.
     let status = unsafe {

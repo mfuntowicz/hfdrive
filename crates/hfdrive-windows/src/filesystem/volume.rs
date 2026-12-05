@@ -136,9 +136,12 @@ impl VolumeIdentity {
 pub fn query_file_state(path: &Path) -> FsResult<FileState> {
     let handle = raw::open_query(path, true).map_err(|code| classify_open(path, code))?;
     let id = raw::id_info(&handle).map_err(op("GetFileInformationByHandleEx(FileIdInfo)"))?;
-    let std = raw::standard_info(&handle).map_err(op("GetFileInformationByHandleEx(FileStandardInfo)"))?;
-    let basic = raw::basic_info(&handle).map_err(op("GetFileInformationByHandleEx(FileBasicInfo)"))?;
-    let attrs = raw::attr_tag(&handle).map_err(op("GetFileInformationByHandleEx(FileAttributeTagInfo)"))?;
+    let std = raw::standard_info(&handle)
+        .map_err(op("GetFileInformationByHandleEx(FileStandardInfo)"))?;
+    let basic =
+        raw::basic_info(&handle).map_err(op("GetFileInformationByHandleEx(FileBasicInfo)"))?;
+    let attrs =
+        raw::attr_tag(&handle).map_err(op("GetFileInformationByHandleEx(FileAttributeTagInfo)"))?;
     let usn = crate::ffi::usn::file_usn(&handle).map_err(op("FSCTL_READ_FILE_USN_DATA"))?;
     Ok(FileState {
         identity: FileIdentity {
@@ -185,9 +188,12 @@ impl GuardedObject {
     pub fn state(&self) -> FsResult<FileState> {
         let handle = &self.handle;
         let id = raw::id_info(handle).map_err(op("GetFileInformationByHandleEx(FileIdInfo)"))?;
-        let std = raw::standard_info(handle).map_err(op("GetFileInformationByHandleEx(FileStandardInfo)"))?;
-        let basic = raw::basic_info(handle).map_err(op("GetFileInformationByHandleEx(FileBasicInfo)"))?;
-        let attrs = raw::attr_tag(handle).map_err(op("GetFileInformationByHandleEx(FileAttributeTagInfo)"))?;
+        let std = raw::standard_info(handle)
+            .map_err(op("GetFileInformationByHandleEx(FileStandardInfo)"))?;
+        let basic =
+            raw::basic_info(handle).map_err(op("GetFileInformationByHandleEx(FileBasicInfo)"))?;
+        let attrs = raw::attr_tag(handle)
+            .map_err(op("GetFileInformationByHandleEx(FileAttributeTagInfo)"))?;
         let usn = crate::ffi::usn::file_usn(handle).map_err(op("FSCTL_READ_FILE_USN_DATA"))?;
         Ok(FileState {
             identity: FileIdentity {

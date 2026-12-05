@@ -422,9 +422,14 @@ impl IpcServer {
     }
 
     /// Authenticate the client connected to `connection`.
-    fn authenticate_server_side(&self, connection: &NamedPipeServer) -> Result<PeerIdentity, IpcError> {
+    fn authenticate_server_side(
+        &self,
+        connection: &NamedPipeServer,
+    ) -> Result<PeerIdentity, IpcError> {
         use std::os::windows::io::AsRawHandle;
-        let raw = windows::Win32::Foundation::HANDLE(connection.as_raw_handle() as *mut core::ffi::c_void);
+        let raw = windows::Win32::Foundation::HANDLE(
+            connection.as_raw_handle() as *mut core::ffi::c_void
+        );
         // 1. PID from the pipe itself (kernel-authoritative).
         let pid = pipe::client_pid(raw).map_err(pipe_err)?;
         // 2. Process token identity (user, session, integrity, logon SID via
@@ -466,7 +471,10 @@ impl IpcClient {
     }
 
     /// Connect to a specific pipe name (tests / non-default deployments).
-    pub async fn connect_named(policy: &IpcPolicy, name: &str) -> Result<AuthenticatedStream, IpcError> {
+    pub async fn connect_named(
+        policy: &IpcPolicy,
+        name: &str,
+    ) -> Result<AuthenticatedStream, IpcError> {
         let client = open_with_retry(name).await?;
         let identity = authenticate_client_side(&client, policy)?;
         Ok(AuthenticatedStream::Client {
@@ -610,7 +618,10 @@ fn build_identity(
 }
 
 /// Authenticate the provider from the client side, before any payload.
-fn authenticate_client_side(client: &NamedPipeClient, policy: &IpcPolicy) -> Result<PeerIdentity, IpcError> {
+fn authenticate_client_side(
+    client: &NamedPipeClient,
+    policy: &IpcPolicy,
+) -> Result<PeerIdentity, IpcError> {
     use std::os::windows::io::AsRawHandle;
     let raw = windows::Win32::Foundation::HANDLE(client.as_raw_handle() as *mut core::ffi::c_void);
     let pid = pipe::server_pid(raw).map_err(pipe_err)?;
@@ -758,16 +769,44 @@ mod tests {
 
     #[test]
     fn accepts_matching_unlogged_dev_peer() {
-        let ours = identity("S-1-5-21-1", 2, Some("S-1-5-5-1"), 8192, None, r"C:\dev\hfdrive.exe");
-        let peer = identity("S-1-5-21-1", 2, Some("S-1-5-5-1"), 8192, None, r"C:\dev\hfdrive.exe");
+        let ours = identity(
+            "S-1-5-21-1",
+            2,
+            Some("S-1-5-5-1"),
+            8192,
+            None,
+            r"C:\dev\hfdrive.exe",
+        );
+        let peer = identity(
+            "S-1-5-21-1",
+            2,
+            Some("S-1-5-5-1"),
+            8192,
+            None,
+            r"C:\dev\hfdrive.exe",
+        );
         let policy = unpackaged_policy().with_dev_allow_path(r"C:\dev\hfdrive.exe");
         assert!(policy.verify(&peer, &ours).is_ok());
     }
 
     #[test]
     fn rejects_foreign_user() {
-        let ours = identity("S-1-5-21-1", 2, Some("S-1-5-5-1"), 8192, None, r"C:\dev\a.exe");
-        let peer = identity("S-1-5-21-2", 2, Some("S-1-5-5-1"), 8192, None, r"C:\dev\a.exe");
+        let ours = identity(
+            "S-1-5-21-1",
+            2,
+            Some("S-1-5-5-1"),
+            8192,
+            None,
+            r"C:\dev\a.exe",
+        );
+        let peer = identity(
+            "S-1-5-21-2",
+            2,
+            Some("S-1-5-5-1"),
+            8192,
+            None,
+            r"C:\dev\a.exe",
+        );
         let policy = unpackaged_policy();
         assert!(matches!(
             policy.verify(&peer, &ours),
@@ -777,8 +816,22 @@ mod tests {
 
     #[test]
     fn rejects_foreign_session() {
-        let ours = identity("S-1-5-21-1", 2, Some("S-1-5-5-1"), 8192, None, r"C:\dev\a.exe");
-        let peer = identity("S-1-5-21-1", 9, Some("S-1-5-5-1"), 8192, None, r"C:\dev\a.exe");
+        let ours = identity(
+            "S-1-5-21-1",
+            2,
+            Some("S-1-5-5-1"),
+            8192,
+            None,
+            r"C:\dev\a.exe",
+        );
+        let peer = identity(
+            "S-1-5-21-1",
+            9,
+            Some("S-1-5-5-1"),
+            8192,
+            None,
+            r"C:\dev\a.exe",
+        );
         let policy = unpackaged_policy();
         assert!(matches!(
             policy.verify(&peer, &ours),
@@ -789,7 +842,14 @@ mod tests {
     #[test]
     fn rejects_missing_logon_sid_on_either_side() {
         // Peer lacks a logon SID (service context): refused.
-        let ours = identity("S-1-5-21-1", 2, Some("S-1-5-5-1"), 8192, None, r"C:\dev\a.exe");
+        let ours = identity(
+            "S-1-5-21-1",
+            2,
+            Some("S-1-5-5-1"),
+            8192,
+            None,
+            r"C:\dev\a.exe",
+        );
         let peer = identity("S-1-5-21-1", 2, None, 8192, None, r"C:\dev\a.exe");
         let policy = unpackaged_policy();
         assert!(matches!(
@@ -807,8 +867,22 @@ mod tests {
         ));
 
         // Different logon SIDs: refused.
-        let ours = identity("S-1-5-21-1", 2, Some("S-1-5-5-1"), 8192, None, r"C:\dev\a.exe");
-        let peer = identity("S-1-5-21-1", 2, Some("S-1-5-5-2"), 8192, None, r"C:\dev\a.exe");
+        let ours = identity(
+            "S-1-5-21-1",
+            2,
+            Some("S-1-5-5-1"),
+            8192,
+            None,
+            r"C:\dev\a.exe",
+        );
+        let peer = identity(
+            "S-1-5-21-1",
+            2,
+            Some("S-1-5-5-2"),
+            8192,
+            None,
+            r"C:\dev\a.exe",
+        );
         assert!(matches!(
             policy.verify(&peer, &ours),
             Err(IpcError::ForeignLogonSid)
@@ -817,12 +891,29 @@ mod tests {
 
     #[test]
     fn rejects_low_integrity() {
-        let ours = identity("S-1-5-21-1", 2, Some("S-1-5-5-1"), 8192, None, r"C:\dev\a.exe");
-        let peer = identity("S-1-5-21-1", 2, Some("S-1-5-5-1"), 4096, None, r"C:\dev\a.exe");
+        let ours = identity(
+            "S-1-5-21-1",
+            2,
+            Some("S-1-5-5-1"),
+            8192,
+            None,
+            r"C:\dev\a.exe",
+        );
+        let peer = identity(
+            "S-1-5-21-1",
+            2,
+            Some("S-1-5-5-1"),
+            4096,
+            None,
+            r"C:\dev\a.exe",
+        );
         let policy = unpackaged_policy();
         assert!(matches!(
             policy.verify(&peer, &ours),
-            Err(IpcError::InsufficientIntegrity { peer_rid: 4096, min_rid: 8192 })
+            Err(IpcError::InsufficientIntegrity {
+                peer_rid: 4096,
+                min_rid: 8192
+            })
         ));
     }
 
@@ -897,7 +988,14 @@ mod tests {
 
     #[test]
     fn dev_allowlist_is_exact_and_cannot_escape() {
-        let ours = identity("S-1-5-21-1", 2, Some("S-1-5-5-1"), 8192, None, r"C:\dev\hfdrive.exe");
+        let ours = identity(
+            "S-1-5-21-1",
+            2,
+            Some("S-1-5-5-1"),
+            8192,
+            None,
+            r"C:\dev\hfdrive.exe",
+        );
         let root = PathBuf::from(r"F:\Workspace\hfdrive");
         let allowed = canonical_dev_allowlist(&root);
         let policy = unpackaged_policy().with_default_dev_allowlist(&root);
@@ -946,7 +1044,14 @@ mod tests {
         ));
 
         // Arbitrary paths never work without an explicit allow entry.
-        let arbitrary = identity("S-1-5-21-1", 2, Some("S-1-5-5-1"), 8192, None, r"C:\other\app.exe");
+        let arbitrary = identity(
+            "S-1-5-21-1",
+            2,
+            Some("S-1-5-5-1"),
+            8192,
+            None,
+            r"C:\other\app.exe",
+        );
         assert!(matches!(
             policy.verify(&arbitrary, &ours),
             Err(IpcError::DevImageNotAllowed)
@@ -956,7 +1061,14 @@ mod tests {
     #[cfg(not(debug_assertions))]
     #[test]
     fn dev_allowlist_is_inert_in_release() {
-        let ours = identity("S-1-5-21-1", 2, Some("S-1-5-5-1"), 8192, None, r"C:\dev\hfdrive.exe");
+        let ours = identity(
+            "S-1-5-21-1",
+            2,
+            Some("S-1-5-5-1"),
+            8192,
+            None,
+            r"C:\dev\hfdrive.exe",
+        );
         let policy = unpackaged_policy().with_dev_allow_path(r"C:\dev\hfdrive.exe");
         // Even an explicitly allowlisted path is refused in release builds.
         assert!(matches!(
@@ -984,6 +1096,9 @@ mod tests {
 
     #[test]
     fn pipe_name_is_scoped_per_user() {
-        assert_eq!(pipe_name("S-1-5-21-1"), r"\\.\pipe\LOCAL\HFDrive.S-1-5-21-1.v1");
+        assert_eq!(
+            pipe_name("S-1-5-21-1"),
+            r"\\.\pipe\LOCAL\HFDrive.S-1-5-21-1.v1"
+        );
     }
 }

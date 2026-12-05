@@ -18,9 +18,9 @@
 //! latched until the consumer's channel accepts it. The notice is retried every
 //! loop cycle, so a consumer that keeps draining always learns about the loss.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -28,7 +28,7 @@ use tokio::sync::mpsc::Sender;
 
 use crate::ffi::watchdir::{BatchOutcome, RawNotify, WatchSession};
 
-use super::names::{validate_component, NameCheckError};
+use super::names::{NameCheckError, validate_component};
 use super::{FsError, FsResult};
 
 /// Change action for one relative name.
@@ -360,7 +360,12 @@ mod tests {
         let mut notice_pending = false;
         // A closed channel stops the watcher; it is not an observation loss
         // (the consumer intentionally went away), so no overflow is flagged.
-        assert!(!deliver(&sender, &overflowed, &mut notice_pending, added("a")));
+        assert!(!deliver(
+            &sender,
+            &overflowed,
+            &mut notice_pending,
+            added("a")
+        ));
         assert!(!overflowed.load(Ordering::SeqCst));
         assert_eq!(flush_notice(&sender), NoticeFlush::Closed);
     }
@@ -372,8 +377,18 @@ mod tests {
         let mut notice_pending = false;
         // The one slot fills, then a further event is dropped: the loss is
         // flagged and a notice latched, but the full channel cannot take it.
-        assert!(deliver(&sender, &overflowed, &mut notice_pending, added("first")));
-        assert!(deliver(&sender, &overflowed, &mut notice_pending, added("second")));
+        assert!(deliver(
+            &sender,
+            &overflowed,
+            &mut notice_pending,
+            added("first")
+        ));
+        assert!(deliver(
+            &sender,
+            &overflowed,
+            &mut notice_pending,
+            added("second")
+        ));
         assert!(overflowed.load(Ordering::SeqCst), "loss is surfaced");
         assert!(notice_pending);
         assert_eq!(flush_notice(&sender), NoticeFlush::Full);
@@ -437,17 +452,13 @@ mod tests {
         });
 
         assert!(
-            events
-                .iter()
-                .any(|event| event.action == WatchAction::Added
-                    && event.name.as_deref() == Some("created.txt")),
+            events.iter().any(|event| event.action == WatchAction::Added
+                && event.name.as_deref() == Some("created.txt")),
             "root file observed: {events:?}"
         );
         assert!(
-            events
-                .iter()
-                .any(|event| event.action == WatchAction::Added
-                    && event.name.as_deref() == Some("sub\\nested.txt")),
+            events.iter().any(|event| event.action == WatchAction::Added
+                && event.name.as_deref() == Some("sub\\nested.txt")),
             "subtree file observed under its root-relative name: {events:?}"
         );
         assert!(!watcher.overflowed(), "no loss in a quiet tree");

@@ -2,13 +2,13 @@
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::{
-    GetTokenInformation, SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL,
-    TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenIntegrityLevel, TokenSessionId, TokenUser,
+    GetTokenInformation, SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TOKEN_USER, TokenGroups, TokenIntegrityLevel, TokenSessionId, TokenUser,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use super::handle::OwnedHandle;
-use super::sid::{OwnedSid, find_logon_sid, sid_copy, MIN_INTEGRITY_RID};
+use super::sid::{MIN_INTEGRITY_RID, OwnedSid, find_logon_sid, sid_copy};
 
 /// The identity facts gathered from a Windows access token.
 ///
@@ -80,7 +80,8 @@ pub(crate) fn token_logon_sid(token: HANDLE) -> Option<OwnedSid> {
         if count == 0 {
             return None;
         }
-        let entries = core::slice::from_raw_parts(groups.Groups.as_ptr() as *const SID_AND_ATTRIBUTES, count);
+        let entries =
+            core::slice::from_raw_parts(groups.Groups.as_ptr() as *const SID_AND_ATTRIBUTES, count);
         find_logon_sid(entries)
     }
 }

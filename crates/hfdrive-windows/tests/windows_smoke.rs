@@ -20,14 +20,14 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 use hfdrive_core::ids::SnapshotId;
+use hfdrive_core::ids::{ItemId, WorkspaceId};
+use hfdrive_windows::cfapi::{MetadataSpec, PlaceholderIdentity};
+use hfdrive_windows::cfapi::{PlaceholderCreate, PlaceholderRequestOutcome, create_placeholders};
 use hfdrive_windows::filesystem::names::validate_component;
 use hfdrive_windows::filesystem::{
-    capture_snapshot, query_file_state, scan_metadata, usn::UsnReader, validate_sync_root,
-    DirectoryWatcher, RootContext, ScanBudget, VisitFlow, WatchAction,
+    DirectoryWatcher, RootContext, ScanBudget, VisitFlow, WatchAction, capture_snapshot,
+    query_file_state, scan_metadata, usn::UsnReader, validate_sync_root,
 };
-use hfdrive_windows::cfapi::{create_placeholders, PlaceholderCreate, PlaceholderRequestOutcome};
-use hfdrive_windows::cfapi::{MetadataSpec, PlaceholderIdentity};
-use hfdrive_core::ids::{ItemId, WorkspaceId};
 
 fn scratch(tag: &str) -> PathBuf {
     let root = std::env::var("HFDRIVE_SMOKE_ROOT")
@@ -124,7 +124,10 @@ fn smoke_capture_refuses_hardlinked_files_and_preserves_local_copy() {
     let staging = dir.join("staging");
     let result = capture_snapshot(&source, &staging, SnapshotId::new(), None);
     assert!(
-        matches!(result, Err(hfdrive_windows::filesystem::FsError::HardLinked)),
+        matches!(
+            result,
+            Err(hfdrive_windows::filesystem::FsError::HardLinked)
+        ),
         "multiply linked files are refused for upload"
     );
     assert!(source.exists(), "the local file is preserved");
@@ -308,8 +311,10 @@ fn smoke_create_placeholders_reports_existing_paths_without_overwrite() {
 #[ignore = "manual smoke: requires a pre-registered dev sync root (HFDRIVE_SMOKE_SYNC_ROOT); never registers/unregisters roots"]
 #[test]
 fn smoke_revert_to_normal_converts_placeholders_and_preserves_dirty_content() {
-    use hfdrive_windows::cfapi::{revert_to_normal, GuardOutcome, MetadataSpec, PlaceholderIdentity, PlaceholderCreate};
     use hfdrive_core::ids::{ItemId, WorkspaceId};
+    use hfdrive_windows::cfapi::{
+        GuardOutcome, MetadataSpec, PlaceholderCreate, PlaceholderIdentity, revert_to_normal,
+    };
 
     let root = std::env::var("HFDRIVE_SMOKE_SYNC_ROOT")
         .expect("set HFDRIVE_SMOKE_SYNC_ROOT to a registered dev sync root");

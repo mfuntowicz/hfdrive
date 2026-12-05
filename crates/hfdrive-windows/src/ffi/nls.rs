@@ -1,7 +1,7 @@
 //! Locale-independent string adapters (`CompareStringOrdinal`) and UTF-16
 //! helpers used by the other filesystem adapters.
 
-use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 
 /// `CompareStringOrdinal(a, b, TRUE) == CSTR_EQUAL` — the ordinal
 /// case-insensitive comparison Windows itself uses for file names.

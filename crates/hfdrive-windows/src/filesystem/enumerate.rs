@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ffi::volume as raw;
 
-use super::volume::{placeholder_state, FileIdentity, PlaceholderState};
+use super::volume::{FileIdentity, PlaceholderState, placeholder_state};
 use super::{FsError, FsResult};
 
 /// Bounds for one scan.
@@ -91,7 +91,11 @@ pub fn scan_metadata(
         }
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
-            Err(_) => {
+            Err(error) => {
+                eprintln!(
+                    "hfdrive-windows: read_dir failed {}: {error}",
+                    dir.display()
+                );
                 report.complete = false;
                 report.denied.push(relative.clone());
                 continue;
@@ -103,7 +107,11 @@ pub fn scan_metadata(
             }
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(_) => {
+                Err(error) => {
+                    eprintln!(
+                        "hfdrive-windows: directory entry failed {}: {error}",
+                        dir.display()
+                    );
                     report.complete = false;
                     report.denied.push(relative.clone());
                     continue;
@@ -115,10 +123,13 @@ pub fn scan_metadata(
                 return Ok(report);
             }
             let os_name = entry.file_name();
-            let name_valid = super::names::decode_component(
-                &os_name.encode_wide().collect::<Vec<_>>(),
-            ).is_ok();
+            let name_valid =
+                super::names::decode_component(&os_name.encode_wide().collect::<Vec<_>>()).is_ok();
             if !name_valid {
+                eprintln!(
+                    "hfdrive-windows: invalid scan name: {}",
+                    entry.path().display()
+                );
                 // Invalid UTF-16 and non-portable names never become a
                 // lossy-but-valid-looking sync path or deletion evidence.
                 report.complete = false;
@@ -127,14 +138,19 @@ pub fn scan_metadata(
             let path = entry.path();
             let state = match super::volume::query_file_state(&path) {
                 Ok(state) => state,
-                Err(_) => {
+                Err(error) => {
+                    eprintln!(
+                        "hfdrive-windows: scan state failed {}: {error}",
+                        path.display()
+                    );
                     report.complete = false;
                     report.denied.push(join(&relative, &name));
                     continue;
                 }
             };
             let is_directory = state.identity.attributes & raw::ATTR_DIRECTORY != 0;
-            let placeholder = placeholder_state(state.identity.attributes, state.identity.reparse_tag);
+            let placeholder =
+                placeholder_state(state.identity.attributes, state.identity.reparse_tag);
             let item = MetadataEntry {
                 relative_path: join(&relative, &os_name),
                 name: name.clone(),
@@ -156,6 +172,10 @@ pub fn scan_metadata(
                 if !state.identity.is_reparse_point() || placeholder.is_placeholder() {
                     stack.push((path, item.relative_path.clone(), depth + 1));
                 } else {
+                    eprintln!(
+                        "hfdrive-windows: foreign reparse directory: {}",
+                        path.display()
+                    );
                     report.complete = false;
                 }
             }

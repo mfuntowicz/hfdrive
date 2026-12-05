@@ -25,7 +25,10 @@ fn authenticated_roundtrip_over_real_pipe() {
     let own = ipc::own_identity().expect("own identity must be readable");
     if own.logon_sid.is_none() {
         let policy = IpcPolicy::for_current_process().expect("policy");
-        assert!(matches!(policy.verify(&own, &own), Err(hfdrive_windows::IpcError::ForeignLogonSid)));
+        assert!(matches!(
+            policy.verify(&own, &own),
+            Err(hfdrive_windows::IpcError::ForeignLogonSid)
+        ));
         return;
     }
 
@@ -73,17 +76,15 @@ fn authenticated_roundtrip_over_real_pipe() {
     assert_eq!(accepted.local().user_sid, accepted.peer().user_sid);
     assert!(accepted.peer().logon_sid.is_some());
 
-    runtime
-        .block_on(async {
-            let mut buf = [0u8; 16];
-            accepted.read_exact(&mut buf).await.unwrap();
-            assert_eq!(&buf, b"ping-from-client");
-            accepted.write_all(b"pong-from-server").await.unwrap();
-            accepted.flush().await.unwrap();
-        });
+    runtime.block_on(async {
+        let mut buf = [0u8; 16];
+        accepted.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping-from-client");
+        accepted.write_all(b"pong-from-server").await.unwrap();
+        accepted.flush().await.unwrap();
+    });
 
     let peer = runtime.block_on(client_task).unwrap();
     assert_eq!(peer.user_sid, own.user_sid);
     assert_eq!(peer.session_id, own.session_id);
 }
-

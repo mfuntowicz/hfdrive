@@ -1,9 +1,25 @@
-//! `StorageProviderSyncRootManager` adapters (WinRT).
+//! `StorageProviderSyncRootManager` adapters (WinRT) and the native sync
+//! root teardown.
 //!
 //! Registration goes **only** through `StorageProviderSyncRootManager`;
-//! `CfRegisterSyncRoot` is never called by HF Drive. The WinRT/COM apartment
-//! is initialized per calling thread around each call (`CoInitializeEx` in
-//! MTA mode). The apartment accounting is exact (K18):
+//! `CfRegisterSyncRoot` is never called by HF Drive. Teardown is the one
+//! native call: [`CfUnregisterSyncRoot`] on the root path Windows recorded
+//! at registration (see [`unregister`]). WinRT `Unregister` drops that
+//! registry record first and lets the cloud-files filter retire the root
+//! later, so a presence check or a root deletion issued after it races a
+//! dying sync root — an access violation waiting inside that window. The
+//! native unregister answers only after the filter has retired the root and
+//! needs no COM apartment at all. The registry record Windows keeps under
+//! the sync-root ID is WinRT's own bookkeeping and is not the native call's
+//! subject: presence is still proved from that record plus the native CFAPI
+//! query at its path.
+//!
+//! Registration is WinRT/COM, so the apartment is initialized per calling
+//! thread around each call (`CoInitializeEx` in MTA mode). One additional
+//! `CoIncrementMTAUsage` reference is retained for the process lifetime before
+//! the first projected call, keeping process-cached activation factories valid
+//! after any individual thread's final `CoUninitialize`. The per-thread
+//! apartment accounting remains exact (K18):
 //!
 //! * `CoInitializeEx` is reference-counted: both `S_OK` and `S_FALSE` are
 //!   successful calls that increment the thread's COM reference count, so
@@ -17,18 +33,23 @@
 //!   `S_OK`/`S_FALSE`/`RPC_E_CHANGED_MODE` contract is unit-testable
 //!   without touching COM.
 
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
-use windows::core::{GUID, HSTRING};
 use windows::Storage::Provider::{
     StorageProviderHardlinkPolicy, StorageProviderHydrationPolicy,
     StorageProviderHydrationPolicyModifier, StorageProviderInSyncPolicy,
-    StorageProviderPopulationPolicy, StorageProviderSyncRootInfo,
-    StorageProviderSyncRootManager,
+    StorageProviderPopulationPolicy, StorageProviderSyncRootInfo, StorageProviderSyncRootManager,
 };
 use windows::Storage::StorageFolder;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::Storage::CloudFilters::CfUnregisterSyncRoot;
+use windows::Win32::System::Com::{
+    COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx, CoUninitialize,
+};
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows::core::{GUID, HSTRING};
 use windows_future::AsyncStatus;
 
 /// The COM apartment states one `CoInitializeEx(COINIT_MULTITHREADED)` call
@@ -61,9 +82,9 @@ impl ComInit {
     /// is a failure that schedules nothing.
     pub(crate) fn from_hresult(hresult: u32) -> Self {
         match hresult {
-            0x0000_0000 => ComInit::Owned,               // S_OK
-            0x0000_0001 => ComInit::AlreadyInitialized,  // S_FALSE
-            code => ComInit::Failed { hresult: code },   // incl. RPC_E_CHANGED_MODE
+            0x0000_0000 => ComInit::Owned,              // S_OK
+            0x0000_0001 => ComInit::AlreadyInitialized, // S_FALSE
+            code => ComInit::Failed { hresult: code },  // incl. RPC_E_CHANGED_MODE
         }
     }
 
@@ -81,6 +102,22 @@ impl ComInit {
             _ => None,
         }
     }
+}
+
+/// Keep one MTA usage reference for the rest of the process. WinRT activation
+/// factories are process-cached; without this reference, dropping the last
+/// per-thread MTA initialization can unload a factory's DLL while the cache
+/// still points into it. The cookie is deliberately never decremented.
+fn retain_process_mta() -> Result<(), u32> {
+    static PROCESS_MTA: std::sync::LazyLock<Result<(), u32>> = std::sync::LazyLock::new(|| {
+        // SAFETY: no thread or apartment precondition is required here. The
+        // successful cookie is intentionally leaked as a process-lifetime
+        // usage reference, so CoDecrementMTAUsage must never be called for it.
+        unsafe { CoIncrementMTAUsage() }
+            .map(|_cookie| ())
+            .map_err(|error| super::error_code(&error))
+    });
+    *PROCESS_MTA
 }
 
 /// Per-call apartment guard: when the call's `CoInitializeEx` returned
@@ -102,9 +139,14 @@ impl MtaGuard {
     /// proceed on an uninitialized/incompatible apartment (`RPC_E_CHANGED_MODE`
     /// included).
     pub(crate) fn enter() -> Result<Self, u32> {
-        Self::from_state(map_init_result(unsafe {
+        let guard = Self::from_state(map_init_result(unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED)
-        }))
+        }))?;
+        // The per-thread guard already balances every successful init. Retain
+        // the process MTA before any projected factory is touched; on failure,
+        // dropping `guard` still performs this thread's matching teardown.
+        retain_process_mta()?;
+        Ok(guard)
     }
 
     /// Pure half of [`MtaGuard::enter`], testable without COM: a failed
@@ -148,6 +190,69 @@ pub(crate) fn map_init_result(result: windows::core::HRESULT) -> ComInit {
     ComInit::from_hresult(result.0 as u32)
 }
 
+/// A per-user, cross-process fence for every sync-root registration change.
+/// Registration and teardown share this one namespace across all roots and
+/// IDs, so a same-path replacement under another ID cannot interleave.
+pub(crate) struct RegistrationFence {
+    mutex: super::handle::OwnedHandle,
+}
+
+/// Acquire the registration fence. Infinite waiting is intentional: timing
+/// out must never authorize an unfenced native path removal.
+pub(crate) fn acquire_registration_fence() -> Result<RegistrationFence, u32> {
+    let user =
+        super::token::current_process_user_sid().map_err(|error| super::error_code(&error))?;
+    let sid = user.to_string().ok_or(1337u32)?; // ERROR_INVALID_SID
+    RegistrationFence::acquire_named(
+        &format!(r"Global\HFDrive.SyncRootRegistration.{sid}"),
+        &user,
+    )
+}
+
+impl RegistrationFence {
+    fn acquire_named(name: &str, user: &super::sid::OwnedSid) -> Result<Self, u32> {
+        let user_copy = super::sid::OwnedSid::copy_from(user.as_psid())
+            .map_err(|error| super::error_code(&error))?;
+        let mut dacl = super::acl::SecuredDacl::user_and_system(user_copy, false)
+            .map_err(|error| super::error_code(&error))?;
+        let attrs = dacl.attributes();
+        let wide: Vec<u16> = std::ffi::OsStr::new(name)
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        // SAFETY: the security attributes and terminated name outlive the
+        // call. A successful handle has exactly one owner, transferred below.
+        let handle = unsafe {
+            CreateMutexW(
+                Some(&attrs as *const windows::Win32::Security::SECURITY_ATTRIBUTES),
+                false,
+                windows::core::PCWSTR(wide.as_ptr()),
+            )
+        }
+        .map_err(|_| super::last_error_code())?;
+        // SAFETY: `handle` is a new owned kernel handle returned above.
+        let mutex = unsafe { super::handle::OwnedHandle::from_raw(handle) }.ok_or(6u32)?;
+        // SAFETY: the handle remains live while waiting. WAIT_ABANDONED still
+        // transfers ownership when the previous process exited unexpectedly.
+        let wait = unsafe { WaitForSingleObject(mutex.as_win(), u32::MAX) };
+        match wait {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self { mutex }),
+            _ => Err(super::last_error_code()),
+        }
+    }
+}
+
+impl Drop for RegistrationFence {
+    fn drop(&mut self) {
+        // SAFETY: this guard acquired the mutex on the current thread and is
+        // dropped without crossing an await, releasing exactly that ownership
+        // before the owned handle closes.
+        unsafe {
+            let _ = ReleaseMutex(self.mutex.as_win());
+        }
+    }
+}
+
 /// Explorer display/icon resources for HF Drive sync roots.
 pub(crate) struct RootDisplay {
     pub display_name: String,
@@ -176,7 +281,9 @@ fn map_policies(
     StorageProviderInSyncPolicy,
     StorageProviderHardlinkPolicy,
 ) {
-    use crate::cfapi::registration::{HardlinkPolicy, HydrationModifiers, HydrationPolicy, PopulationPolicy};
+    use crate::cfapi::registration::{
+        HardlinkPolicy, HydrationModifiers, HydrationPolicy, PopulationPolicy,
+    };
     use windows::Storage::Provider::{
         StorageProviderHydrationPolicyModifier as Mod, StorageProviderInSyncPolicy as InSync,
         StorageProviderPopulationPolicy as Pop,
@@ -208,27 +315,60 @@ fn map_policies(
     (hydration, modifier, population, in_sync, hardlink)
 }
 
+/// Build the native registration context through the same projected
+/// `DataWriter` activation used by registration. The caller holds `MtaGuard`.
+fn registration_context(id: &str) -> Result<windows::Storage::Streams::IBuffer, u32> {
+    let context =
+        windows::Storage::Streams::DataWriter::new().map_err(|e| super::error_code(&e))?;
+    context
+        .WriteBytes(id.as_bytes())
+        .map_err(|e| super::error_code(&e))?;
+    context.DetachBuffer().map_err(|e| super::error_code(&e))
+}
+
 /// Register (or idempotently re-register) one sync root.
 pub(crate) fn register(request: &RegistrationRequest) -> Result<(), u32> {
     // COM initialization failure is returned before any WinRT call runs.
-    let _mta = MtaGuard::enter()?;
+    let _mta = MtaGuard::enter().map_err(|code| {
+        tracing::warn!(code, "sync root COM initialization failed");
+        code
+    })?;
     let (hydration, modifier, population, in_sync, hardlink) = map_policies(&request.policy);
-    let info = StorageProviderSyncRootInfo::new().map_err(|e| super::error_code(&e))?;
+    let info = StorageProviderSyncRootInfo::new().map_err(|e| {
+        tracing::warn!(error = %e, "sync root info construction failed");
+        super::error_code(&e)
+    })?;
     info.SetId(&HSTRING::from(request.id.as_str()))
-        .map_err(|e| super::error_code(&e))?;
-    let folder = resolve_folder(&request.path)?;
+        .map_err(|e| {
+            tracing::warn!(error = %e, "sync root SetId failed");
+            super::error_code(&e)
+        })?;
+    let folder = resolve_folder(&request.path).map_err(|code| {
+        tracing::warn!(code, "sync root folder resolution failed");
+        code
+    })?;
     info.SetPath(&folder).map_err(|e| super::error_code(&e))?;
+    // CF_SYNC_ROOT_INFO_STANDARD exposes this context as SyncRootIdentity.
+    // Persist the stable ID there so a stale registration can never authorize
+    // path-based teardown of a different connection's replacement root.
+    let context = registration_context(&request.id)?;
+    info.SetContext(&context)
+        .map_err(|e| super::error_code(&e))?;
     info.SetDisplayNameResource(&HSTRING::from(request.display.display_name.as_str()))
         .map_err(|e| super::error_code(&e))?;
     info.SetIconResource(&HSTRING::from(request.display.icon_resource.as_str()))
-        .map_err(|e| super::error_code(&e))?;
+        .map_err(|e| {
+            tracing::warn!(error = %e, "sync root icon resource failed");
+            super::error_code(&e)
+        })?;
     info.SetHydrationPolicy(hydration)
         .map_err(|e| super::error_code(&e))?;
     info.SetHydrationPolicyModifier(modifier)
         .map_err(|e| super::error_code(&e))?;
     info.SetPopulationPolicy(population)
         .map_err(|e| super::error_code(&e))?;
-    info.SetInSyncPolicy(in_sync).map_err(|e| super::error_code(&e))?;
+    info.SetInSyncPolicy(in_sync)
+        .map_err(|e| super::error_code(&e))?;
     info.SetHardlinkPolicy(hardlink)
         .map_err(|e| super::error_code(&e))?;
     info.SetShowSiblingsAsGroup(false)
@@ -242,12 +382,40 @@ pub(crate) fn register(request: &RegistrationRequest) -> Result<(), u32> {
     StorageProviderSyncRootManager::Register(&info).map_err(|e| super::error_code(&e))
 }
 
-/// Unregister the sync root with `id`. Callers treat "not found" as an
+/// Unregister the sync root registered at `path` with the native
+/// `CfUnregisterSyncRoot`. Callers treat "not found" as an
 /// already-unregistered success.
-pub(crate) fn unregister(id: &str) -> Result<(), u32> {
+///
+/// The call is synchronous: it answers only after the cloud-files filter has
+/// retired the root (tree traversal included), so nothing a caller does
+/// afterwards — a presence check or the deletion of the root tree — can race
+/// a dying sync root. WinRT's `StorageProviderSyncRootManager::Unregister`
+/// offers no such boundary: it drops the registry record first while the
+/// filter retires the root later. No COM apartment is involved.
+pub(crate) fn unregister(path: &Path) -> Result<(), u32> {
+    let path = HSTRING::from(path.to_string_lossy().as_ref());
+    // SAFETY: `path` is a NUL-terminated wide string, borrowed only for the
+    // duration of the synchronous call. Recorded root paths reject interior
+    // NULs where they are read.
+    unsafe { CfUnregisterSyncRoot(&path) }.map_err(|e| super::error_code(&e))
+}
+
+/// Retire only the WinRT registration record under `id`. This never names a
+/// filesystem path and therefore cannot tear down a replacement root. The
+/// COM apartment outlives the call and every projected object it uses.
+pub(crate) fn unregister_id(id: &str) -> Result<bool, u32> {
     let _mta = MtaGuard::enter()?;
-    StorageProviderSyncRootManager::Unregister(&HSTRING::from(id))
-        .map_err(|e| super::error_code(&e))
+    match StorageProviderSyncRootManager::Unregister(&HSTRING::from(id)) {
+        Ok(()) => Ok(true),
+        Err(error) => {
+            let code = super::error_code(&error);
+            if matches!(code, 2 | 1168 | 0x8007_0002 | 0x8007_0021 | 0x8007_00A1) {
+                Ok(false)
+            } else {
+                Err(code)
+            }
+        }
+    }
 }
 
 /// One currently registered sync root on this machine/user (any provider).
@@ -284,7 +452,9 @@ pub(crate) fn sync_root_info_for_id(id: &str) -> Result<StorageProviderSyncRootI
 /// resolving a WinRT folder object. `IStorageFolder` resolution can crash
 /// when a registered folder was deleted.
 pub(crate) fn recorded_root_path(id: &str, sid: &str) -> Result<Option<PathBuf>, u32> {
-    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_INVALID_NAME};
+    use windows::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_INVALID_NAME,
+    };
     use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 
     if id.is_empty() || id.contains(['\\', '/', '\0']) {
@@ -296,8 +466,17 @@ pub(crate) fn recorded_root_path(id: &str, sid: &str) -> Result<Option<PathBuf>,
     let sid = HSTRING::from(sid);
     let mut bytes = 0;
     // SAFETY: both strings are terminated; the first call queries the size.
-    let result = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, &key, &sid, RRF_RT_REG_SZ,
-        None, None, Some(&mut bytes)) };
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            &key,
+            &sid,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut bytes),
+        )
+    };
     if result == ERROR_FILE_NOT_FOUND {
         return Ok(None);
     }
@@ -309,15 +488,26 @@ pub(crate) fn recorded_root_path(id: &str, sid: &str) -> Result<Option<PathBuf>,
     }
     let mut data = vec![0u16; bytes as usize / 2];
     // SAFETY: `bytes` is the exact capacity of the initialized buffer.
-    let result = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, &key, &sid, RRF_RT_REG_SZ,
-        None, Some(data.as_mut_ptr().cast()), Some(&mut bytes)) };
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            &key,
+            &sid,
+            RRF_RT_REG_SZ,
+            None,
+            Some(data.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
     if result == ERROR_FILE_NOT_FOUND {
         return Ok(None);
     }
     if result.0 != 0 {
         return Err(result.0);
     }
-    let units = data.get(..(bytes as usize / 2)).ok_or(ERROR_INVALID_DATA.0)?;
+    let units = data
+        .get(..(bytes as usize / 2))
+        .ok_or(ERROR_INVALID_DATA.0)?;
     let path = units.strip_suffix(&[0]).ok_or(ERROR_INVALID_DATA.0)?;
     if bytes % 2 != 0 || path.contains(&0) {
         return Err(ERROR_INVALID_DATA.0);
@@ -341,9 +531,7 @@ pub(crate) fn resolve_folder(path: &Path) -> Result<StorageFolder, u32> {
     // code independent of the enum's derive set.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        let status = operation
-            .Status()
-            .map_err(|e| super::error_code(&e))?;
+        let status = operation.Status().map_err(|e| super::error_code(&e))?;
         if status.0 == AsyncStatus::Completed.0 {
             return operation.GetResults().map_err(|e| super::error_code(&e));
         }
@@ -430,7 +618,13 @@ mod tests {
     /// the mapping, exhaustively over the three documented outcomes.
     #[test]
     fn only_success_codes_schedule_teardown() {
-        for hresult in [0x0000_0000u32, 0x0000_0001, 0x8001_0106, 0x8000_4005, 0x8007_000E] {
+        for hresult in [
+            0x0000_0000u32,
+            0x0000_0001,
+            0x8001_0106,
+            0x8000_4005,
+            0x8007_000E,
+        ] {
             let state = ComInit::from_hresult(hresult);
             let should_uninit = hresult == 0x0000_0000 || hresult == 0x0000_0001;
             assert_eq!(
@@ -459,10 +653,7 @@ mod tests {
                 hresult: 0x8001_0106
             }
         );
-        assert_eq!(
-            map_init_result(windows::core::HRESULT(0)),
-            ComInit::Owned
-        );
+        assert_eq!(map_init_result(windows::core::HRESULT(0)), ComInit::Owned);
         assert_eq!(
             map_init_result(windows::core::HRESULT(1)),
             ComInit::AlreadyInitialized
@@ -518,11 +709,49 @@ mod tests {
         let raw = windows::core::HRESULT(0x8001_0106u32 as i32);
         let err = MtaGuard::from_state(map_init_result(raw))
             .expect_err("RPC_E_CHANGED_MODE must stop before any COM call");
-        assert_eq!(err, 0x8001_0106, "the raw HRESULT bits are preserved exactly");
+        assert_eq!(
+            err, 0x8001_0106,
+            "the raw HRESULT bits are preserved exactly"
+        );
 
         let raw = windows::core::HRESULT(0x8007_000Eu32 as i32);
         let err = MtaGuard::from_state(map_init_result(raw))
             .expect_err("a failed HRESULT must stop before any COM call");
-        assert_eq!(err, 0x8007_000E, "the raw HRESULT bits are preserved exactly");
+        assert_eq!(
+            err, 0x8007_000E,
+            "the raw HRESULT bits are preserved exactly"
+        );
+    }
+
+    /// The DataWriter factory remains usable after the first thread's MTA
+    /// lifetime ends and COM is explicitly asked to unload unused libraries.
+    /// Each iteration constructs the real projected registration context on a
+    /// fresh thread, then drops both the projected objects and its MTA guard.
+    #[test]
+    fn projected_context_construction_survives_separate_mta_lifetimes() {
+        const ID: &str = "HFDrive!S-1-5-21-1-2-3-1001!context-lifetime";
+        for lifetime in 0..2 {
+            std::thread::spawn(move || {
+                let mta = MtaGuard::enter().unwrap_or_else(|code| {
+                    panic!("MTA lifetime {lifetime} init failed: {code:#x}")
+                });
+                let context = registration_context(ID).unwrap_or_else(|code| {
+                    panic!("MTA lifetime {lifetime} context construction failed: {code:#x}")
+                });
+                assert_eq!(
+                    context.Length().expect("detached context buffer length"),
+                    ID.len() as u32,
+                    "the projected context contains the complete registration ID"
+                );
+                drop(context);
+                drop(mta);
+                // SAFETY: this thread has released its projected objects and
+                // balanced CoInitializeEx. The process-lifetime MTA usage
+                // reference must keep the cached factory's DLL loaded.
+                unsafe { windows::Win32::System::Com::CoFreeUnusedLibraries() };
+            })
+            .join()
+            .unwrap_or_else(|_| panic!("MTA lifetime {lifetime} panicked"));
+        }
     }
 }

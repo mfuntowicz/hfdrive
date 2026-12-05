@@ -200,14 +200,17 @@ impl CredentialStore {
         plaintext: &[u8],
         entropy: Option<&[u8]>,
     ) -> Result<(), CredentialError> {
-        let ciphertext = protect(plaintext, entropy).map_err(|code| CredentialError::ProtectFailed { code })?;
+        let ciphertext =
+            protect(plaintext, entropy).map_err(|code| CredentialError::ProtectFailed { code })?;
         let envelope = build_envelope(&ciphertext)?;
         let target = self.record_path(name);
         let tmp = self.temp_path(name);
         let mut dacl = user_system_dacl()?;
         let attrs = dacl.attributes();
         let handle = file::create_exclusive(&tmp, Some(&attrs)).map_err(|error| {
-            CredentialError::Io(std::io::Error::from_raw_os_error(crate::ffi::error_code(&error) as i32))
+            CredentialError::Io(std::io::Error::from_raw_os_error(
+                crate::ffi::error_code(&error) as i32,
+            ))
         })?;
         let write = (|| -> windows::core::Result<()> {
             file::write_all(handle.as_win(), &envelope)?;
@@ -250,11 +253,12 @@ impl CredentialStore {
                 )))
             }
         })?;
-        let bytes = file::read_all(handle.as_win(), MAX_RECORD_BYTES)
-            .map_err(|e| CredentialError::Io(std::io::Error::other(format!(
+        let bytes = file::read_all(handle.as_win(), MAX_RECORD_BYTES).map_err(|e| {
+            CredentialError::Io(std::io::Error::other(format!(
                 "failed reading credential record (win32={})",
                 crate::ffi::error_code(&e)
-            ))))?;
+            )))
+        })?;
         drop(handle);
         let ciphertext = parse_envelope(&bytes)?;
         unprotect(&ciphertext, entropy).map_err(|code| CredentialError::UnprotectFailed { code })
@@ -265,7 +269,9 @@ impl CredentialStore {
     pub fn delete_record(&self, name: &RecordName) -> Result<bool, CredentialError> {
         let path = self.record_path(name);
         file::delete_if_exists(&path).map_err(|error| {
-            CredentialError::Io(std::io::Error::from_raw_os_error(crate::ffi::error_code(&error) as i32))
+            CredentialError::Io(std::io::Error::from_raw_os_error(
+                crate::ffi::error_code(&error) as i32,
+            ))
         })
     }
 
@@ -280,7 +286,9 @@ impl CredentialStore {
                 continue;
             }
             let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else { continue };
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
             let Some(stem) = name.strip_suffix(RECORD_SUFFIX) else {
                 continue;
             };
@@ -479,7 +487,9 @@ mod tests {
         assert_eq!(loaded.expose(), &secret[..]);
 
         // Wrong entropy must fail with UnprotectFailed, not succeed or leak.
-        let err = store.load_record(&name, Some(b"other-context")).unwrap_err();
+        let err = store
+            .load_record(&name, Some(b"other-context"))
+            .unwrap_err();
         assert!(matches!(err, CredentialError::UnprotectFailed { .. }));
         let display = format!("{err}");
         assert!(!display.contains("HFD_TEST_MARKER_SECRET"));
@@ -517,7 +527,10 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
-        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
     }
 
     #[test]

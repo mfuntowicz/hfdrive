@@ -34,23 +34,22 @@ pub use events::{
     FetchFailure, FetchRequest, PlaceholdersRequest, ProviderEvent, RenameCompletion,
     RenameNotification, TransferStatus,
 };
-pub use identity::{IdentityError, PlaceholderIdentity, IDENTITY_LEN};
+pub use identity::{IDENTITY_LEN, IdentityError, PlaceholderIdentity};
 pub use ops::{
+    FreeSpaceEvidence, GuardMismatch, GuardOutcome, MetadataSpec, PinOutcome, PinRequest,
+    PlaceholderCreate, PlaceholderOutcome, PlaceholderRequestOutcome, UpdateSpec,
     convert_published, create_placeholders, dehydrate, hydrate_range, read_placeholder_identity,
-    revert_to_normal, set_in_sync, set_pin_state, update_placeholder, FreeSpaceEvidence,
-    GuardMismatch, GuardOutcome, MetadataSpec, PinOutcome, PinRequest, PlaceholderCreate,
-    PlaceholderOutcome, PlaceholderRequestOutcome, UpdateSpec,
+    revert_to_normal, set_in_sync, set_pin_state, update_placeholder,
 };
 pub use registration::{
-    register_sync_root, registered_sync_roots, sync_root_id, sync_root_info_for_id,
+    HFDRIVE_PROVIDER_GUID, HardlinkPolicy, HydrationModifiers, HydrationPolicy, PopulationPolicy,
+    RegisteredRoot, RegistrationInfo, RegistrationOutcome, SYNC_POLICY, SYNC_ROOT_ID_MAX_LEN,
+    SyncPolicy, register_sync_root, registered_sync_roots, sync_root_id, sync_root_info_for_id,
     sync_root_registered_at_path, unregister_sync_root,
-    HardlinkPolicy, HydrationModifiers, HydrationPolicy, PopulationPolicy, RegisteredRoot,
-    RegistrationInfo, RegistrationOutcome, SyncPolicy, HFDRIVE_PROVIDER_GUID,
-    SYNC_POLICY, SYNC_ROOT_ID_MAX_LEN,
 };
 pub use transfers::{
-    plan_chunks, validate_chunk, TransferChunk, TransferCompletion, MAX_OPTIONAL_READAHEAD,
-    MAX_TRANSFER_BUFFER, TRANSFER_ALIGNMENT,
+    MAX_OPTIONAL_READAHEAD, MAX_TRANSFER_BUFFER, TRANSFER_ALIGNMENT, TransferChunk,
+    TransferCompletion, plan_chunks, validate_chunk,
 };
 
 pub use callbacks::{ProviderStreams, QueueCapacity};
