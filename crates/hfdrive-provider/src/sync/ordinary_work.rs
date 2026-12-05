@@ -1418,24 +1418,16 @@ pub(crate) async fn collect_ordinary<R: RemoteOps>(
             }
         }
         // A manually removed old name leaves both the listing and the
-        // committed catalog. Its locally pending row is still a candidate:
-        // reloading the shared record lets a writable peer's settlement clear
-        // this device's stale instruction and pending count too.
+        // committed catalog. Every agreement row is still reloaded: a settled
+        // local mirror is not proof that the shared record stayed unchanged,
+        // and a peer may install new pending work at this old name. Skipping
+        // settled rows would hide that work behind zero local pending counts.
         for row in rows.values() {
             let path = &row.row.path;
             let catalog_file = committed_paths
                 .get(path)
                 .is_some_and(|state| state.kind == ItemKind::File);
             if tree.files.contains_key(path) || catalog_file {
-                continue;
-            }
-            let recorded = ordinary_agreement::decode_work(row)?;
-            if recorded.record.pending.is_none()
-                && !recorded
-                    .staging
-                    .as_ref()
-                    .is_some_and(|staging| staging.pre_cas_journal)
-            {
                 continue;
             }
             let work = match load_agreement(ctx, path).await {

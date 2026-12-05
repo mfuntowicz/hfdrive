@@ -5776,7 +5776,8 @@ mod tests {
         let health = runtime.health().await;
         assert!(!health.ordinary_incomplete);
         assert!(!health.ordinary_current);
-        let drift_error = "ordinary synchronization has 1 unresolved change(s) and 0 exact-path issue(s) pending";
+        let drift_error =
+            "ordinary synchronization has 1 unresolved change(s) and 0 exact-path issue(s) pending";
         assert_eq!(health.last_error.as_deref(), Some(drift_error));
 
         // A completed local scan must keep the drift pending instead of

@@ -4001,7 +4001,16 @@ async fn finish_remote_application<R: RemoteOps>(
     if actions.requeued != 0
         && !requeued_intents_settled_or_retained(ctx, &planned.retain_base).await?
     {
-        advance_base_with_requeued(ctx, head.head.commit_id, &[], planned, committed).await?;
+        // A remote-only refusal with no successful materialization has no
+        // newly applied namespace to seal. Keep the previous applied commit
+        // and common base until the replacement is published; sealing the
+        // remote view here would adopt the very rename/delete that the local
+        // guard refused. Partial first-attach application is different: its
+        // successful members may seal while unresolved items retain their
+        // previous records.
+        if actions.applied != 0 {
+            advance_base_with_requeued(ctx, head.head.commit_id, &[], planned, committed).await?;
+        }
         return Ok(());
     }
     // Nothing was published in this round: the actual committed view is the
