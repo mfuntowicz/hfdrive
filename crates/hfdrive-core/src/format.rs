@@ -11,8 +11,8 @@
 
 use crate::ids::{CommitId, DeviceId, GenerationId, ItemId, OperationId, VersionId, WorkspaceId};
 use crate::storage::{PayloadKey, Sha256Digest, XetFileId};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use std::fmt;
 
@@ -35,6 +35,23 @@ pub const MAX_DECODER_DEPTH: usize = 64;
 pub const FORMAT_NAME: &str = "hfdrive";
 /// The v1 schema number.
 pub const SCHEMA_VERSION: u32 = 1;
+/// The required format feature of the ordinary-bucket workspace layout: the
+/// managed namespace `.hfdrive/` shares the bucket with ordinary user objects
+/// at their exact bucket paths. Every v1 HEAD record must name it.
+pub const BUCKET_TREE_FEATURE: &str = "bucket-tree-v1";
+
+/// The feature list this build implements, in canonical order.
+const SUPPORTED_FEATURES: &[&str] = &[BUCKET_TREE_FEATURE];
+
+/// The canonical `required_features` list every v1 HEAD record must carry.
+/// Constructors use this helper; a HEAD with any other list is not a valid
+/// record and cannot be published.
+pub fn required_features() -> Vec<String> {
+    SUPPORTED_FEATURES
+        .iter()
+        .map(|feature| (*feature).to_owned())
+        .collect()
+}
 
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum FormatError {
@@ -58,7 +75,7 @@ pub enum FormatError {
     InvalidDigest,
     #[error("record names a format schema this build cannot read")]
     NewerSchema,
-    #[error("record requires format features this build does not implement")]
+    #[error("record does not carry exactly the required format features")]
     UnsupportedFeature,
 }
 
@@ -104,7 +121,9 @@ pub struct HeadV1 {
     pub root_item_id: ItemId,
     pub commit_id: CommitId,
     pub generation: GenerationId,
-    /// Empty for v1. A nonempty list names features this build must implement.
+    /// Exactly [`required_features`] (v1: one entry, `bucket-tree-v1`).
+    /// Any other list is rejected: an older writer without the feature cannot
+    /// publish a valid HEAD.
     pub required_features: Vec<String>,
 }
 
@@ -301,7 +320,11 @@ pub struct RetentionSnapshot {
 
 impl Default for RetentionSnapshot {
     fn default() -> Self {
-        Self { epoch: 0, retained_commits: 0, pending_upload_reservations: 0 }
+        Self {
+            epoch: 0,
+            retained_commits: 0,
+            pending_upload_reservations: 0,
+        }
     }
 }
 
@@ -319,7 +342,14 @@ pub fn check_format_identity(format: &str, schema_version: u32) -> Result<(), Fo
 }
 
 fn check_required_features(features: &[String]) -> Result<(), FormatError> {
-    if features.is_empty() {
+    // Exactly the supported list: empty (an older writer), unknown, duplicate
+    // or additional features are all unreadable and rejected.
+    let supported = features.len() == SUPPORTED_FEATURES.len()
+        && features
+            .iter()
+            .zip(SUPPORTED_FEATURES)
+            .all(|(found, expected)| found == expected);
+    if supported {
         Ok(())
     } else {
         Err(FormatError::UnsupportedFeature)
@@ -367,7 +397,9 @@ fn is_canonical_name(name: &str) -> bool {
 fn is_canonical_key(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= 1024
-        && !key.chars().any(|c| c.is_control() || matches!(c, '\\' | ':' | '?' | '#' | '%'))
+        && !key
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\\' | ':' | '?' | '#' | '%'))
         && key.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
@@ -479,7 +511,10 @@ pub fn decode_value(bytes: &[u8]) -> Result<Value, FormatError> {
         return Err(FormatError::TooLarge);
     }
     let text = std::str::from_utf8(bytes).map_err(|_| FormatError::NonCanonical)?;
-    let mut parser = Parser { bytes: text.as_bytes(), at: 0 };
+    let mut parser = Parser {
+        bytes: text.as_bytes(),
+        at: 0,
+    };
     let value = parser.parse_value(0)?;
     parser.reject_whitespace()?;
     if parser.at != parser.bytes.len() {
@@ -547,8 +582,8 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), Some(b'.' | b'e' | b'E' | b'-' | b'+')) {
             return Err(FormatError::NonCanonical);
         }
-        let text =
-            std::str::from_utf8(&self.bytes[start..self.at]).map_err(|_| FormatError::NonCanonical)?;
+        let text = std::str::from_utf8(&self.bytes[start..self.at])
+            .map_err(|_| FormatError::NonCanonical)?;
         let n = text.parse::<u64>().map_err(|_| FormatError::InvalidShape)?;
         Ok(Value::U64(n))
     }
@@ -761,7 +796,9 @@ pub fn to_child_entry_bytes(item_id: ItemId) -> Result<Vec<u8>, FormatError> {
 /// Parses a live-child index value from canonical bytes.
 pub fn from_child_entry_bytes(bytes: &[u8]) -> Result<ChildEntry, FormatError> {
     Ok(ChildEntry {
-        item_id: single_item_from_members(Members { members: as_object(decode_value(bytes)?)? })?,
+        item_id: single_item_from_members(Members {
+            members: as_object(decode_value(bytes)?)?,
+        })?,
     })
 }
 
@@ -773,7 +810,9 @@ pub fn to_name_entry_bytes(item_id: ItemId) -> Result<Vec<u8>, FormatError> {
 /// Parses a uniqueness index value from canonical bytes.
 pub fn from_name_entry_bytes(bytes: &[u8]) -> Result<NameEntry, FormatError> {
     Ok(NameEntry {
-        item_id: single_item_from_members(Members { members: as_object(decode_value(bytes)?)? })?,
+        item_id: single_item_from_members(Members {
+            members: as_object(decode_value(bytes)?)?,
+        })?,
     })
 }
 
@@ -785,7 +824,9 @@ pub fn to_item_record_bytes(item: &ItemRecord) -> Result<Vec<u8>, FormatError> {
 
 /// Parses an item record from canonical bytes.
 pub fn from_item_record_bytes(bytes: &[u8]) -> Result<ItemRecord, FormatError> {
-    item_record_from_members(Members { members: as_object(decode_value(bytes)?)? })
+    item_record_from_members(Members {
+        members: as_object(decode_value(bytes)?)?,
+    })
 }
 
 fn as_array(value: Value) -> Result<Vec<Value>, FormatError> {
@@ -824,10 +865,19 @@ fn head_members(head: &HeadV1) -> Vec<(String, Value)> {
         ("generation".to_owned(), id_into_value(&head.generation)),
         (
             "required_features".to_owned(),
-            Value::Array(head.required_features.iter().cloned().map(Value::Str).collect()),
+            Value::Array(
+                head.required_features
+                    .iter()
+                    .cloned()
+                    .map(Value::Str)
+                    .collect(),
+            ),
         ),
         ("root_item_id".to_owned(), id_into_value(&head.root_item_id)),
-        ("schema_version".to_owned(), Value::U64(u64::from(head.schema_version))),
+        (
+            "schema_version".to_owned(),
+            Value::U64(u64::from(head.schema_version)),
+        ),
         ("workspace_id".to_owned(), id_into_value(&head.workspace_id)),
     ]
 }
@@ -866,7 +916,9 @@ pub fn from_head_bytes(bytes: &[u8]) -> Result<HeadV1, FormatError> {
     if bytes.len() > MAX_HEAD_BYTES {
         return Err(FormatError::TooLarge);
     }
-    head_from_members(Members { members: as_object(decode_value(bytes)?)? })
+    head_from_members(Members {
+        members: as_object(decode_value(bytes)?)?,
+    })
 }
 
 /// Validates a HEAD record's format identity and feature list.
@@ -886,7 +938,10 @@ fn item_change_members(change: &ItemChange) -> Value {
     let mut members = vec![
         ("change".to_owned(), Value::Str(change_kind.to_owned())),
         ("item_id".to_owned(), id_into_value(&change.item_id)),
-        ("new_revision".to_owned(), id_into_value(&change.new_revision)),
+        (
+            "new_revision".to_owned(),
+            id_into_value(&change.new_revision),
+        ),
         (
             "old_revision".to_owned(),
             match &change.old_revision {
@@ -903,15 +958,27 @@ fn item_change_members(change: &ItemChange) -> Value {
 fn commit_members(commit: &CommitV1) -> Vec<(String, Value)> {
     let changes: Vec<Value> = commit.changes.iter().map(item_change_members).collect();
     vec![
-        ("catalog_root".to_owned(), Value::Str(commit.catalog_root.to_string())),
+        (
+            "catalog_root".to_owned(),
+            Value::Str(commit.catalog_root.to_string()),
+        ),
         ("changes".to_owned(), Value::Array(changes)),
         ("commit_id".to_owned(), id_into_value(&commit.commit_id)),
-        ("created_at".to_owned(), Value::Str(commit.created_at.clone())),
+        (
+            "created_at".to_owned(),
+            Value::Str(commit.created_at.clone()),
+        ),
         ("device_id".to_owned(), id_into_value(&commit.device_id)),
         ("format".to_owned(), Value::Str(commit.format.clone())),
         (
             "operation_ids".to_owned(),
-            Value::Array(commit.operation_ids.iter().map(|id| id_into_value(id)).collect()),
+            Value::Array(
+                commit
+                    .operation_ids
+                    .iter()
+                    .map(|id| id_into_value(id))
+                    .collect(),
+            ),
         ),
         (
             "parent_commit_id".to_owned(),
@@ -920,8 +987,14 @@ fn commit_members(commit: &CommitV1) -> Vec<(String, Value)> {
                 None => Value::Null,
             },
         ),
-        ("schema_version".to_owned(), Value::U64(u64::from(commit.schema_version))),
-        ("workspace_id".to_owned(), id_into_value(&commit.workspace_id)),
+        (
+            "schema_version".to_owned(),
+            Value::U64(u64::from(commit.schema_version)),
+        ),
+        (
+            "workspace_id".to_owned(),
+            id_into_value(&commit.workspace_id),
+        ),
     ]
 }
 
@@ -947,7 +1020,9 @@ fn commit_from_members(mut members: Members) -> Result<CommitV1, FormatError> {
     };
     // `changes` decode in strictly ascending item-ID order (canonical form).
     for value in as_array(members.take("changes")?)? {
-        let mut change_members = Members { members: as_object(value)? };
+        let mut change_members = Members {
+            members: as_object(value)?,
+        };
         let change = ItemChange {
             item_id: id_from_value(change_members.take("item_id")?)?,
             change: match as_str(change_members.take("change")?)?.as_str() {
@@ -987,7 +1062,9 @@ pub fn from_commit_bytes(bytes: &[u8]) -> Result<CommitV1, FormatError> {
     if bytes.len() > MAX_COMMIT_BYTES {
         return Err(FormatError::TooLarge);
     }
-    commit_from_members(Members { members: as_object(decode_value(bytes)?)? })
+    commit_from_members(Members {
+        members: as_object(decode_value(bytes)?)?,
+    })
 }
 
 /// Validates commit-level invariants: bound sizes, canonical timestamp,
@@ -1005,7 +1082,11 @@ pub fn validate_commit(commit: &CommitV1) -> Result<(), FormatError> {
     if commit.operation_ids.windows(2).any(|w| w[0] >= w[1]) {
         return Err(FormatError::InvalidShape);
     }
-    if commit.changes.windows(2).any(|w| w[0].item_id >= w[1].item_id) {
+    if commit
+        .changes
+        .windows(2)
+        .any(|w| w[0].item_id >= w[1].item_id)
+    {
         return Err(FormatError::InvalidShape);
     }
     for change in &commit.changes {
@@ -1028,17 +1109,29 @@ fn version_members(version: &VersionV1) -> Vec<(String, Value)> {
         (
             "display".to_owned(),
             Value::Object(vec![
-                ("modified_at".to_owned(), Value::Str(version.display.modified_at.clone())),
+                (
+                    "modified_at".to_owned(),
+                    Value::Str(version.display.modified_at.clone()),
+                ),
                 ("name".to_owned(), Value::Str(version.display.name.clone())),
             ]),
         ),
         ("format".to_owned(), Value::Str(version.format.clone())),
-        ("object_key".to_owned(), Value::Str(version.object_key.to_string())),
-        ("schema_version".to_owned(), Value::U64(u64::from(version.schema_version))),
+        (
+            "object_key".to_owned(),
+            Value::Str(version.object_key.to_string()),
+        ),
+        (
+            "schema_version".to_owned(),
+            Value::U64(u64::from(version.schema_version)),
+        ),
         ("sha256".to_owned(), Value::Str(version.sha256.to_string())),
         ("size".to_owned(), Value::U64(version.size)),
         ("version_id".to_owned(), id_into_value(&version.version_id)),
-        ("workspace_id".to_owned(), id_into_value(&version.workspace_id)),
+        (
+            "workspace_id".to_owned(),
+            id_into_value(&version.workspace_id),
+        ),
         (
             "xet_file_id".to_owned(),
             match &version.xet_file_id {
@@ -1051,7 +1144,9 @@ fn version_members(version: &VersionV1) -> Vec<(String, Value)> {
 
 /// Builds and validates a version record from its canonical members.
 fn version_from_members(mut members: Members) -> Result<VersionV1, FormatError> {
-    let mut display_members = Members { members: as_object(members.take("display")?)? };
+    let mut display_members = Members {
+        members: as_object(members.take("display")?)?,
+    };
     let display = DisplayMetadata {
         name: as_str(display_members.take("name")?)?,
         modified_at: as_str(display_members.take("modified_at")?)?,
@@ -1094,7 +1189,9 @@ pub fn from_version_bytes(bytes: &[u8]) -> Result<VersionV1, FormatError> {
     if bytes.len() > MAX_VERSION_BYTES {
         return Err(FormatError::TooLarge);
     }
-    version_from_members(Members { members: as_object(decode_value(bytes)?)? })
+    version_from_members(Members {
+        members: as_object(decode_value(bytes)?)?,
+    })
 }
 
 /// Validates a version record: format identity, display shape, and the
@@ -1112,7 +1209,10 @@ pub fn validate_version(version: &VersionV1) -> Result<(), FormatError> {
 
 fn item_record_members(item: &ItemRecord) -> Vec<(String, Value)> {
     let mut members = vec![
-        ("content_operation".to_owned(), id_into_value(&item.content_operation)),
+        (
+            "content_operation".to_owned(),
+            id_into_value(&item.content_operation),
+        ),
         (
             "content_version_id".to_owned(),
             match &item.content_version_id {
@@ -1129,7 +1229,10 @@ fn item_record_members(item: &ItemRecord) -> Vec<(String, Value)> {
         ),
         ("deleted".to_owned(), Value::Bool(item.deleted)),
         ("item_id".to_owned(), id_into_value(&item.item_id)),
-        ("item_revision".to_owned(), id_into_value(&item.item_revision)),
+        (
+            "item_revision".to_owned(),
+            id_into_value(&item.item_revision),
+        ),
         (
             "kind".to_owned(),
             Value::Str(
@@ -1140,7 +1243,10 @@ fn item_record_members(item: &ItemRecord) -> Vec<(String, Value)> {
                 .to_owned(),
             ),
         ),
-        ("location_operation".to_owned(), id_into_value(&item.location_operation)),
+        (
+            "location_operation".to_owned(),
+            id_into_value(&item.location_operation),
+        ),
         ("name".to_owned(), Value::Str(item.name.clone())),
         (
             "parent_id".to_owned(),
@@ -1253,9 +1359,18 @@ pub fn name_key_prefix(parent_id: ItemId) -> String {
 /// responsible for matching index kinds and identities to the connection.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IndexKey {
-    Item { item_id: ItemId },
-    Child { parent_id: ItemId, name: String, item_id: ItemId },
-    Name { parent_id: ItemId, collision_key: Vec<u8> },
+    Item {
+        item_id: ItemId,
+    },
+    Child {
+        parent_id: ItemId,
+        name: String,
+        item_id: ItemId,
+    },
+    Name {
+        parent_id: ItemId,
+        collision_key: Vec<u8>,
+    },
 }
 
 impl IndexKey {
@@ -1301,18 +1416,26 @@ pub fn parse_index_key(key: &str) -> Result<IndexKey, FormatError> {
             if segments.next().is_some() {
                 return Err(FormatError::InvalidShape);
             }
-            Ok(IndexKey::Child { parent_id, name, item_id })
+            Ok(IndexKey::Child {
+                parent_id,
+                name,
+                item_id,
+            })
         }
         "n" => {
             let parent_id = uuid(segments.next().ok_or(FormatError::InvalidShape)?)?;
-            let collision_key = decode_hex_segment(segments.next().ok_or(FormatError::InvalidShape)?)?;
+            let collision_key =
+                decode_hex_segment(segments.next().ok_or(FormatError::InvalidShape)?)?;
             if collision_key.is_empty() {
                 return Err(FormatError::InvalidShape);
             }
             if segments.next().is_some() {
                 return Err(FormatError::InvalidShape);
             }
-            Ok(IndexKey::Name { parent_id, collision_key })
+            Ok(IndexKey::Name {
+                parent_id,
+                collision_key,
+            })
         }
         _ => Err(FormatError::InvalidShape),
     }
@@ -1321,7 +1444,9 @@ pub fn parse_index_key(key: &str) -> Result<IndexKey, FormatError> {
 fn decode_hex_segment(segment: &str) -> Result<Vec<u8>, FormatError> {
     if segment.is_empty()
         || segment.len() % 2 != 0
-        || !segment.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !segment
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
         return Err(FormatError::InvalidShape);
     }
@@ -1344,16 +1469,18 @@ fn index_value_members(value: &IndexValue) -> Vec<(String, Value)> {
 fn index_value_from_members(key: &str, members: Members) -> Result<IndexValue, FormatError> {
     match parse_index_key(key)? {
         IndexKey::Item { .. } => Ok(IndexValue::Item(item_record_from_members(members)?)),
-        IndexKey::Child { item_id: expected, .. } => {
+        IndexKey::Child {
+            item_id: expected, ..
+        } => {
             let item_id = single_item_from_members(members)?;
             if item_id != expected {
                 return Err(FormatError::InvalidShape);
             }
             Ok(IndexValue::Ref { item_id })
         }
-        IndexKey::Name { .. } => {
-            Ok(IndexValue::Ref { item_id: single_item_from_members(members)? })
-        }
+        IndexKey::Name { .. } => Ok(IndexValue::Ref {
+            item_id: single_item_from_members(members)?,
+        }),
     }
 }
 
@@ -1367,7 +1494,10 @@ fn page_members(page: &CatalogPage) -> Vec<(String, Value)> {
                 .map(|entry| {
                     Value::Object(vec![
                         ("key".to_owned(), Value::Str(entry.key.clone())),
-                        ("value".to_owned(), Value::Object(index_value_members(&entry.value))),
+                        (
+                            "value".to_owned(),
+                            Value::Object(index_value_members(&entry.value)),
+                        ),
                     ])
                 })
                 .collect();
@@ -1375,7 +1505,10 @@ fn page_members(page: &CatalogPage) -> Vec<(String, Value)> {
                 ("entries".to_owned(), Value::Array(entries)),
                 ("format".to_owned(), Value::Str(leaf.format.clone())),
                 ("kind".to_owned(), Value::Str("leaf".to_owned())),
-                ("schema_version".to_owned(), Value::U64(u64::from(leaf.schema_version))),
+                (
+                    "schema_version".to_owned(),
+                    Value::U64(u64::from(leaf.schema_version)),
+                ),
             ]
         }
         CatalogPage::Branch(branch) => {
@@ -1393,7 +1526,10 @@ fn page_members(page: &CatalogPage) -> Vec<(String, Value)> {
                 ("children".to_owned(), Value::Array(children)),
                 ("format".to_owned(), Value::Str(branch.format.clone())),
                 ("kind".to_owned(), Value::Str("branch".to_owned())),
-                ("schema_version".to_owned(), Value::U64(u64::from(branch.schema_version))),
+                (
+                    "schema_version".to_owned(),
+                    Value::U64(u64::from(branch.schema_version)),
+                ),
             ]
         }
     }
@@ -1408,14 +1544,18 @@ fn page_from_members(mut members: Members) -> Result<CatalogPage, FormatError> {
         "leaf" => {
             let mut entries = Vec::new();
             for value in as_array(members.take("entries")?)? {
-                let mut entry_members = Members { members: as_object(value)? };
+                let mut entry_members = Members {
+                    members: as_object(value)?,
+                };
                 let key = as_str(entry_members.take("key")?)?;
                 if !is_canonical_key(&key) {
                     return Err(FormatError::InvalidShape);
                 }
                 let value = index_value_from_members(
                     &key,
-                    Members { members: as_object(entry_members.take("value")?)? },
+                    Members {
+                        members: as_object(entry_members.take("value")?)?,
+                    },
                 )?;
                 entry_members.finish()?;
                 entries.push(LeafEntry { key, value });
@@ -1425,7 +1565,9 @@ fn page_from_members(mut members: Members) -> Result<CatalogPage, FormatError> {
         "branch" => {
             let mut children = Vec::new();
             for value in as_array(members.take("children")?)? {
-                let mut child_members = Members { members: as_object(value)? };
+                let mut child_members = Members {
+                    members: as_object(value)?,
+                };
                 let first_key = as_str(child_members.take("first_key")?)?;
                 if !is_canonical_key(&first_key) {
                     return Err(FormatError::InvalidShape);
@@ -1458,7 +1600,9 @@ pub fn from_page_bytes(bytes: &[u8]) -> Result<CatalogPage, FormatError> {
     if bytes.len() > MAX_PAGE_BYTES {
         return Err(FormatError::TooLarge);
     }
-    page_from_members(Members { members: as_object(decode_value(bytes)?)? })
+    page_from_members(Members {
+        members: as_object(decode_value(bytes)?)?,
+    })
 }
 
 /// Validates a page's format identity, fanout, key shapes, ordering and the
@@ -1502,7 +1646,11 @@ pub fn validate_page(page: &CatalogPage) -> Result<(), FormatError> {
             if branch.children.len() > MAX_PAGE_FANOUT {
                 return Err(FormatError::TooLarge);
             }
-            if branch.children.windows(2).any(|w| w[0].first_key >= w[1].first_key) {
+            if branch
+                .children
+                .windows(2)
+                .any(|w| w[0].first_key >= w[1].first_key)
+            {
                 return Err(FormatError::InvalidShape);
             }
             for child in &branch.children {
@@ -1581,14 +1729,20 @@ impl<'de> Deserialize<'de> for Value {
             fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Value, E> {
                 Ok(Value::Str(value))
             }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Value, A::Error> {
                 let mut items = Vec::new();
                 while let Some(item) = seq.next_element()? {
                     items.push(item);
                 }
                 Ok(Value::Array(items))
             }
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Value, A::Error> {
                 let mut members: Vec<(String, Value)> = Vec::new();
                 while let Some((key, value)) = map.next_entry::<String, Value>()? {
                     // Canonical members are strictly ascending by UTF-8 key
@@ -1608,9 +1762,10 @@ impl<'de> Deserialize<'de> for Value {
 }
 
 macro_rules! serde_via_value {
-    ($ty:ty, $members:ident, $from:ident) => {
+    ($ty:ty, $members:ident, $from:ident, $validate:ident) => {
         impl Serialize for $ty {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                $validate(self).map_err(serde::ser::Error::custom)?;
                 Value::Object($members(self)).serialize(serializer)
             }
         }
@@ -1624,11 +1779,26 @@ macro_rules! serde_via_value {
     };
 }
 
-serde_via_value!(HeadV1, head_members, head_from_members);
-serde_via_value!(CommitV1, commit_members, commit_from_members);
-serde_via_value!(VersionV1, version_members, version_from_members);
-serde_via_value!(ItemRecord, item_record_members, item_record_from_members);
-serde_via_value!(CatalogPage, page_members, page_from_members);
+serde_via_value!(HeadV1, head_members, head_from_members, validate_head);
+serde_via_value!(
+    CommitV1,
+    commit_members,
+    commit_from_members,
+    validate_commit
+);
+serde_via_value!(
+    VersionV1,
+    version_members,
+    version_from_members,
+    validate_version
+);
+serde_via_value!(
+    ItemRecord,
+    item_record_members,
+    item_record_from_members,
+    validate_item_record
+);
+serde_via_value!(CatalogPage, page_members, page_from_members, validate_page);
 
 #[cfg(test)]
 mod tests {
@@ -1655,9 +1825,11 @@ mod tests {
         let mut name = String::from("x");
         name.push('\n');
         name.push('t');
-        let bytes =
-            encode_object(&[("b".to_owned(), Value::Str(name)), ("a".to_owned(), Value::U64(0))])
-                .unwrap();
+        let bytes = encode_object(&[
+            ("b".to_owned(), Value::Str(name)),
+            ("a".to_owned(), Value::U64(0)),
+        ])
+        .unwrap();
         let mut expected = Vec::new();
         expected.extend_from_slice(br#"{"a":0,"b":"x"#);
         expected.push(BS);
@@ -1685,7 +1857,10 @@ mod tests {
         let mut pair_tail = Vec::new();
         pair_tail.push(BS);
         pair_tail.extend_from_slice(b"ude00");
-        rejected.push(json_string_input("ud83d", std::str::from_utf8(&pair_tail).unwrap()));
+        rejected.push(json_string_input(
+            "ud83d",
+            std::str::from_utf8(&pair_tail).unwrap(),
+        ));
         rejected.push(json_string_input("u000a", ""));
         // Raw control bytes and raw DEL inside a string are unescaped and
         // therefore non-canonical.

@@ -6,10 +6,10 @@
 //! frozen Unicode data versions. See `spec/remote-v1.md`.
 
 use hfdrive_core::format::{
-    from_commit_bytes, from_head_bytes, from_item_record_bytes, from_page_bytes, from_version_bytes,
-    to_commit_bytes, to_head_bytes, to_item_record_bytes, to_page_bytes, to_version_bytes,
-    BranchChild, CatalogPage, ChangeKind, CommitV1, DisplayMetadata, HeadV1, IndexValue, ItemChange,
-    ItemKind, ItemRecord, LeafEntry, VersionV1,
+    BranchChild, CatalogPage, ChangeKind, CommitV1, DisplayMetadata, FormatError, HeadV1,
+    IndexValue, ItemChange, ItemKind, ItemRecord, LeafEntry, VersionV1, from_commit_bytes,
+    from_head_bytes, from_item_record_bytes, from_page_bytes, from_version_bytes, to_commit_bytes,
+    to_head_bytes, to_item_record_bytes, to_page_bytes, to_version_bytes,
 };
 use hfdrive_core::names;
 use hfdrive_core::storage::PayloadKey;
@@ -81,7 +81,7 @@ fn expected_head() -> HeadV1 {
         root_item_id: typed(ROOT_ITEM),
         commit_id: typed(COMMIT),
         generation: typed(GENERATION),
-        required_features: Vec::new(),
+        required_features: hfdrive_core::format::required_features(),
     }
 }
 
@@ -182,14 +182,61 @@ fn golden_pages_round_trip_byte_for_byte() {
 }
 
 #[test]
-fn golden_head_rejects_unknown_features_and_newer_schemas() {
+fn golden_head_carries_the_bucket_tree_feature() {
+    assert_eq!(hfdrive_core::format::BUCKET_TREE_FEATURE, "bucket-tree-v1");
+    assert_eq!(
+        hfdrive_core::format::required_features(),
+        vec!["bucket-tree-v1".to_owned()]
+    );
     let text = String::from_utf8(golden_bytes("head")).unwrap();
-    let with_feature = text.replace("\"required_features\":[]", "\"required_features\":[\"xet-v2\"]");
-    let err = from_head_bytes(with_feature.as_bytes()).unwrap_err();
-    assert_eq!(err, hfdrive_core::format::FormatError::UnsupportedFeature);
+    assert!(
+        text.contains("\"required_features\":[\"bucket-tree-v1\"]"),
+        "golden head lacks the feature"
+    );
+}
+
+#[test]
+fn golden_head_rejects_every_other_feature_list_and_newer_schemas() {
+    let text = String::from_utf8(golden_bytes("head")).unwrap();
+    let golden = "\"required_features\":[\"bucket-tree-v1\"]";
+    for list in [
+        // An older writer without the feature cannot publish a valid HEAD.
+        "[]",
+        "[\"xet-v2\"]",
+        "[\"bucket-tree-v1\",\"xet-v2\"]",
+        "[\"bucket-tree-v1\",\"bucket-tree-v1\"]",
+        "[\"Bucket-Tree-V1\"]",
+    ] {
+        let candidate = text.replace(golden, &format!("\"required_features\":{list}"));
+        let err = from_head_bytes(candidate.as_bytes()).unwrap_err();
+        assert_eq!(err, FormatError::UnsupportedFeature, "accepted {list}");
+    }
     let with_schema = text.replace("\"schema_version\":1", "\"schema_version\":2");
     let err = from_head_bytes(with_schema.as_bytes()).unwrap_err();
-    assert_eq!(err, hfdrive_core::format::FormatError::NewerSchema);
+    assert_eq!(err, FormatError::NewerSchema);
+}
+
+#[test]
+fn head_without_the_bucket_tree_feature_cannot_publish_bytes() {
+    let mut head = expected_head();
+    head.required_features = Vec::new();
+    assert_eq!(
+        to_head_bytes(&head).unwrap_err(),
+        FormatError::UnsupportedFeature
+    );
+    assert!(
+        serde_json::to_vec(&head).is_err(),
+        "Serde bypassed the required-feature gate"
+    );
+    head.required_features = vec!["xet-v2".to_owned()];
+    assert_eq!(
+        to_head_bytes(&head).unwrap_err(),
+        FormatError::UnsupportedFeature
+    );
+    assert!(
+        serde_json::to_vec(&head).is_err(),
+        "Serde emitted an unsupported feature list"
+    );
 }
 
 #[test]
@@ -200,7 +247,11 @@ fn name_collision_vectors_match_frozen_data_versions() {
     let versions = &file["unicode_data_versions"];
     assert_eq!(
         versions["unicode_normalization_nfc"],
-        serde_json::json!([names::NFC_DATA_VERSION.0, names::NFC_DATA_VERSION.1, names::NFC_DATA_VERSION.2])
+        serde_json::json!([
+            names::NFC_DATA_VERSION.0,
+            names::NFC_DATA_VERSION.1,
+            names::NFC_DATA_VERSION.2
+        ])
     );
     assert_eq!(
         versions["unicode_casefold_default_full"],

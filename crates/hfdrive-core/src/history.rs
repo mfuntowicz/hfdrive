@@ -15,10 +15,10 @@ use crate::format::{self, ChangeKind, CommitV1, DisplayMetadata, ItemChange, Ite
 use crate::ids::{CommitId, ItemId, OperationId, VersionId, WorkspaceId};
 use crate::names;
 use crate::reconcile::{
-    conflict_identity, conflict_name, CatalogView, ConflictKind, ConflictNames, ConflictOutcome,
-    ConflictRecord, ConflictSide, IdSource, IntentOutcome, IntentOutcomeKind, ItemState,
-    LocalAction, LocalActionKind, MissingRef, ReconcileError, ReconcileMode, ReconcilePlan,
-    RemoteOp,
+    CatalogView, ConflictKind, ConflictNames, ConflictOutcome, ConflictRecord, ConflictSide,
+    IdSource, IntentOutcome, IntentOutcomeKind, ItemState, LocalAction, LocalActionKind,
+    MissingRef, ReconcileError, ReconcileMode, ReconcilePlan, RemoteOp, conflict_identity,
+    conflict_name,
 };
 use crate::storage::ObjectRef;
 use std::collections::BTreeSet;
@@ -103,7 +103,11 @@ pub struct HistoryOptions {
 
 impl Default for HistoryOptions {
     fn default() -> Self {
-        Self { filter: None, page_limit: 200, max_loads_per_page: 1024 }
+        Self {
+            filter: None,
+            page_limit: 200,
+            max_loads_per_page: 1024,
+        }
     }
 }
 
@@ -156,7 +160,9 @@ pub async fn history_page<S: CommitSource>(
             });
         }
         if !seen.insert(commit_id) {
-            return Err(HistoryError::CorruptAncestry("parent cycle in committed ancestry"));
+            return Err(HistoryError::CorruptAncestry(
+                "parent cycle in committed ancestry",
+            ));
         }
         let commit = source
             .load_commit(commit_id)
@@ -176,7 +182,11 @@ pub async fn history_page<S: CommitSource>(
             entries.push(commit);
         }
     }
-    Ok(HistoryPage { entries, next_cursor: None, commits_loaded })
+    Ok(HistoryPage {
+        entries,
+        next_cursor: None,
+        commits_loaded,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -235,7 +245,9 @@ pub fn plan_restore(
     let mut recovered_dirs: Vec<ItemState> = Vec::new();
 
     // Retained location: the tombstone keeps its parent and name.
-    let mut parent_id = cur.parent_id.ok_or(ReconcileError::InvalidView("file without parent"))?;
+    let mut parent_id = cur
+        .parent_id
+        .ok_or(ReconcileError::InvalidView("file without parent"))?;
     let mut name = cur.name.clone();
 
     // Parent liveness: a retained parent that is gone gets its deterministic
@@ -244,7 +256,9 @@ pub fn plan_restore(
         if parent.deleted || parent.kind != ItemKind::Directory {
             let del_ops: Vec<OperationId> = parent.deletion_operation.into_iter().collect();
             if del_ops.is_empty() {
-                return Err(ReconcileError::InvalidView("restore parent state is inconsistent"));
+                return Err(ReconcileError::InvalidView(
+                    "restore parent state is inconsistent",
+                ));
             }
             let ident = conflict_identity(
                 workspace_id,
@@ -289,9 +303,10 @@ pub fn plan_restore(
             recovered_dirs.push(dir);
         }
     } else {
-        return Err(ReconcileError::MissingContext(vec![
-            MissingRef::Ancestor { item_id: spec.item_id, missing: parent_id },
-        ]));
+        return Err(ReconcileError::MissingContext(vec![MissingRef::Ancestor {
+            item_id: spec.item_id,
+            missing: parent_id,
+        }]));
     }
 
     // The retained name slot may now belong to another live item (a tombstone
@@ -469,7 +484,11 @@ pub fn plan_restore(
         old_revision: Some(cur.item_revision),
         new_revision: record.item_revision,
     });
-    remote_ops.push(RemoteOp { record, change, old_revision: Some(cur.item_revision) });
+    remote_ops.push(RemoteOp {
+        record,
+        change,
+        old_revision: Some(cur.item_revision),
+    });
     changes.sort_by_key(|c| c.item_id);
 
     // The historical version record already exists; nothing is re-uploaded

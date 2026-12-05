@@ -41,10 +41,18 @@ pub enum SettingsError {
 
 impl Settings {
     pub fn validate(&self) -> Result<(), SettingsError> {
-        if self.transfer_memory_bytes < 8 * MIB { return Err(SettingsError::TransferMemory); }
-        if [self.transfer_memory_bytes, self.range_cache_bytes,
-            self.staging_admission_bytes, self.minimum_free_bytes]
-            .into_iter().any(|n| n > i64::MAX as u64) {
+        if self.transfer_memory_bytes < 8 * MIB {
+            return Err(SettingsError::TransferMemory);
+        }
+        if [
+            self.transfer_memory_bytes,
+            self.range_cache_bytes,
+            self.staging_admission_bytes,
+            self.minimum_free_bytes,
+        ]
+        .into_iter()
+        .any(|n| n > i64::MAX as u64)
+        {
             return Err(SettingsError::StorageRange);
         }
         Ok(())

@@ -60,7 +60,11 @@ fn validate_import_id(import_id: &str) -> Result<(), StorageValueError> {
         && Uuid::parse_str(import_id)
             .map(|id| id.hyphenated().to_string() == import_id)
             .unwrap_or(false);
-    if ok { Ok(()) } else { Err(StorageValueError::Key) }
+    if ok {
+        Ok(())
+    } else {
+        Err(StorageValueError::Key)
+    }
 }
 
 /// One local file mapped to its exact bucket-relative key below the import
@@ -120,9 +124,17 @@ pub enum RawKeyError {
     #[error("source #{index} has no usable basename")]
     NoBasename { index: usize },
     #[error("source #{index} path {relative:?} is not portable key material: {reason}")]
-    Component { index: usize, relative: String, reason: String },
+    Component {
+        index: usize,
+        relative: String,
+        reason: String,
+    },
     #[error("source #{index} path {relative:?} cannot be a canonical relative key: {reason}")]
-    UnsupportedKey { index: usize, relative: String, reason: String },
+    UnsupportedKey {
+        index: usize,
+        relative: String,
+        reason: String,
+    },
     #[error("source #{index} path {relative:?} duplicates another source's raw key")]
     DuplicateKey { index: usize, relative: String },
     #[error("the request selects no files or directories")]
@@ -226,7 +238,10 @@ pub fn plan_raw_keys_with_limit(
 
     // Derive exact keys. Uniqueness is enforced within the request under both
     // equality rules; nothing ever collides silently.
-    let mut plan = RawKeyPlan { files: Vec::new(), empty_directories: Vec::new() };
+    let mut plan = RawKeyPlan {
+        files: Vec::new(),
+        empty_directories: Vec::new(),
+    };
     let mut used_keys: Vec<Vec<u8>> = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         if entry.is_dir {
@@ -236,11 +251,16 @@ pub fn plan_raw_keys_with_limit(
         let root_name = root_names[root_of[index]]
             .clone()
             .ok_or(RawKeyError::NoBasename { index })?;
-        let suffix = if relative.is_empty() { root_name } else { format!("{root_name}/{relative}") };
+        let suffix = if relative.is_empty() {
+            root_name
+        } else {
+            format!("{root_name}/{relative}")
+        };
         let key = import_key(import_id, &suffix).map_err(|_| RawKeyError::UnsupportedKey {
             index,
             relative: entry.relative_path.clone(),
-            reason: "key exceeds the canonical relative-key bound or carries forbidden characters".to_owned(),
+            reason: "key exceeds the canonical relative-key bound or carries forbidden characters"
+                .to_owned(),
         })?;
         let fingerprint = key_fingerprint(key.as_str());
         if used_keys.iter().any(|existing| existing == &fingerprint) {
@@ -269,7 +289,11 @@ pub fn plan_raw_keys_with_limit(
         }
         let relative = validate_relative_path(index, &entry.relative_path)?;
         let root = root_of[index];
-        let prefix = if relative.is_empty() { String::new() } else { format!("{relative}/") };
+        let prefix = if relative.is_empty() {
+            String::new()
+        } else {
+            format!("{relative}/")
+        };
         let has_files = entries.iter().enumerate().any(|(other, candidate)| {
             !candidate.is_dir
                 && root_of[other] == root
@@ -297,7 +321,11 @@ pub fn plan_raw_keys_with_limit(
 fn basename(source: &str) -> Option<String> {
     let trimmed = source.trim_end_matches(['\\', '/']);
     let cut = trimmed.rsplit(['\\', '/']).next()?;
-    if cut.is_empty() { None } else { Some(cut.to_owned()) }
+    if cut.is_empty() {
+        None
+    } else {
+        Some(cut.to_owned())
+    }
 }
 
 /// Validate one `/`-separated relative path of portable final components and
@@ -348,7 +376,11 @@ fn key_fingerprint(key: &str) -> Vec<u8> {
 /// Conservative Windows case-insensitive fold (Unicode simple uppercase
 /// mapping). Two keys that differ only by case never share one request.
 fn windows_fold(value: &str) -> Vec<u8> {
-    value.chars().flat_map(char::to_uppercase).collect::<String>().into_bytes()
+    value
+        .chars()
+        .flat_map(char::to_uppercase)
+        .collect::<String>()
+        .into_bytes()
 }
 
 #[cfg(test)]
@@ -359,7 +391,11 @@ mod tests {
     const PREFIX: &str = "hfdrive-imports/00112233-4455-4677-8899-aabbccddeeff";
 
     fn root(source: &str) -> RawKeySource {
-        RawKeySource { source: source.to_owned(), is_dir: false, relative_path: String::new() }
+        RawKeySource {
+            source: source.to_owned(),
+            is_dir: false,
+            relative_path: String::new(),
+        }
     }
 
     fn folder(source: &str, children: &[(&str, bool)]) -> Vec<RawKeySource> {
@@ -378,7 +414,11 @@ mod tests {
 
     #[test]
     fn file_roots_take_their_basename() {
-        let plan = plan_raw_keys(ID, &[root("C:\\Users\\a\\hello.txt"), root("C:\\tmp\\data.bin")]).unwrap();
+        let plan = plan_raw_keys(
+            ID,
+            &[root("C:\\Users\\a\\hello.txt"), root("C:\\tmp\\data.bin")],
+        )
+        .unwrap();
         assert_eq!(plan.files[0].key, format!("{PREFIX}/hello.txt"));
         assert_eq!(plan.files[1].key, format!("{PREFIX}/data.bin"));
     }
@@ -387,7 +427,10 @@ mod tests {
     fn folder_roots_prefix_their_children() {
         let plan = plan_raw_keys(
             ID,
-            &folder("C:\\Users\\a\\photos", &[("img.png", false), ("raw", true), ("raw/img.cr2", false)]),
+            &folder(
+                "C:\\Users\\a\\photos",
+                &[("img.png", false), ("raw", true), ("raw/img.cr2", false)],
+            ),
         )
         .unwrap();
         assert_eq!(plan.files[0].key, format!("{PREFIX}/photos/img.png"));
@@ -442,7 +485,10 @@ mod tests {
             ID,
             &folder("C:\\a\\root", &[("X.txt", false), ("x.txt", false)]),
         );
-        assert!(matches!(plan, Err(RawKeyError::DuplicateKey { index: 2, .. })));
+        assert!(matches!(
+            plan,
+            Err(RawKeyError::DuplicateKey { index: 2, .. })
+        ));
     }
 
     #[test]
@@ -450,20 +496,37 @@ mod tests {
         // `%` is legal in a Windows name but a canonical RelativeKey cannot
         // carry it (no URL encoding is ever applied).
         let plan = plan_raw_keys(ID, &[root("C:\\a\\100%.txt")]);
-        assert!(matches!(plan, Err(RawKeyError::UnsupportedKey { index: 0, .. })));
+        assert!(matches!(
+            plan,
+            Err(RawKeyError::UnsupportedKey { index: 0, .. })
+        ));
         // Reserved device names are refused as portable components.
         let plan = plan_raw_keys(ID, &[root("C:\\a\\CON")]);
         assert!(matches!(plan, Err(RawKeyError::Component { index: 0, .. })));
         // Overlong derived keys are refused, never truncated: six 210-char
         // segments exceed the 1024-byte canonical key bound.
         let segment = "x".repeat(210);
-        let deep_path = (0..6).map(|_| segment.clone()).collect::<Vec<_>>().join("/");
+        let deep_path = (0..6)
+            .map(|_| segment.clone())
+            .collect::<Vec<_>>()
+            .join("/");
         let entries = vec![
-            RawKeySource { source: "C:\\a\\deep".to_owned(), is_dir: true, relative_path: String::new() },
-            RawKeySource { source: "C:\\a\\deep".to_owned(), is_dir: false, relative_path: deep_path },
+            RawKeySource {
+                source: "C:\\a\\deep".to_owned(),
+                is_dir: true,
+                relative_path: String::new(),
+            },
+            RawKeySource {
+                source: "C:\\a\\deep".to_owned(),
+                is_dir: false,
+                relative_path: deep_path,
+            },
         ];
         let plan = plan_raw_keys(ID, &entries);
-        assert!(matches!(plan, Err(RawKeyError::UnsupportedKey { .. }) | Err(RawKeyError::Component { .. })));
+        assert!(matches!(
+            plan,
+            Err(RawKeyError::UnsupportedKey { .. }) | Err(RawKeyError::Component { .. })
+        ));
     }
 
     #[test]
@@ -476,7 +539,10 @@ mod tests {
         assert_eq!(plan.files.len(), 1);
         assert_eq!(plan.empty_directories.len(), 1);
         assert_eq!(plan.empty_directories[0].relative_path, "empty");
-        assert_eq!(plan.empty_directories[0].reason, "directory contains no importable files");
+        assert_eq!(
+            plan.empty_directories[0].reason,
+            "directory contains no importable files"
+        );
 
         // An entirely empty selection is an explicit result with no files and
         // one reported empty directory, never a claimed import.
@@ -492,7 +558,10 @@ mod tests {
     #[test]
     fn import_key_matches_the_shared_prefix_contract() {
         assert_eq!(import_prefix(ID).unwrap().as_str(), PREFIX);
-        assert_eq!(import_key(ID, "docs/a.txt").unwrap().as_str(), format!("{PREFIX}/docs/a.txt"));
+        assert_eq!(
+            import_key(ID, "docs/a.txt").unwrap().as_str(),
+            format!("{PREFIX}/docs/a.txt")
+        );
         assert!(import_prefix("not-a-uuid").is_err());
         assert!(import_prefix("00112233-4455-4677-8899-AABBCCDDEEFF").is_err());
         assert!(import_key(ID, "").is_err());
@@ -514,6 +583,9 @@ mod tests {
             is_dir: false,
             relative_path: "x.txt".to_owned(),
         }];
-        assert!(matches!(plan_raw_keys(ID, &orphan), Err(RawKeyError::Component { .. })));
+        assert!(matches!(
+            plan_raw_keys(ID, &orphan),
+            Err(RawKeyError::Component { .. })
+        ));
     }
 }

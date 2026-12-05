@@ -11,7 +11,7 @@
 //! pairs entries by key. Only `i/` item entries are compared; the derived
 //! `c/` and `n/` indexes never produce item deltas.
 
-use crate::catalog::{encode_and_hash, CatalogError, CatalogRoot, PageSource};
+use crate::catalog::{CatalogError, CatalogRoot, PageSource, encode_and_hash};
 use crate::format::{self, CatalogPage, IndexValue, ItemRecord};
 use crate::ids::ItemId;
 use crate::storage::Sha256Digest;
@@ -104,8 +104,8 @@ pub async fn diff_items<S: PageSource>(
         }
         let resolved_a = resolve(source, task.a, &mut cache, &mut diff).await?;
         let resolved_b = resolve(source, task.b, &mut cache, &mut diff).await?;
-        let has_branch = matches!(resolved_a, Resolved::Branch(_))
-            || matches!(resolved_b, Resolved::Branch(_));
+        let has_branch =
+            matches!(resolved_a, Resolved::Branch(_)) || matches!(resolved_b, Resolved::Branch(_));
         if !has_branch {
             // Both sides are flat entry lists (or absent): compare inline.
             let entries_a = into_entries(resolved_a);
@@ -123,7 +123,11 @@ pub async fn diff_items<S: PageSource>(
     }
     for (item_id, (before, after)) in deltas {
         if before != after {
-            diff.deltas.push(ItemDelta { item_id, before, after });
+            diff.deltas.push(ItemDelta {
+                item_id,
+                before,
+                after,
+            });
         }
     }
     Ok(diff)
@@ -158,8 +162,7 @@ async fn resolve<S: PageSource>(
             };
             Ok(match page.as_ref() {
                 CatalogPage::Leaf(leaf) => Resolved::Leaf(
-                    leaf
-                        .entries
+                    leaf.entries
                         .iter()
                         .map(|entry| (entry.key.clone(), entry.value.clone()))
                         .collect(),
@@ -186,11 +189,7 @@ fn into_entries(resolved: Resolved) -> Vec<(String, IndexValue)> {
 /// Tiles `[lo, hi)` with the side's segments: one segment for a leaf or an
 /// absent side, one segment per child for a branch. The first segment starts
 /// exactly at `lo`, so entries below a retained `first_key` remain covered.
-fn segments(
-    resolved: Resolved,
-    lo: &[u8],
-    hi: &[u8],
-) -> Vec<(Vec<u8>, Vec<u8>, Seg)> {
+fn segments(resolved: Resolved, lo: &[u8], hi: &[u8]) -> Vec<(Vec<u8>, Vec<u8>, Seg)> {
     match resolved {
         Resolved::Absent => vec![(lo.to_vec(), hi.to_vec(), Seg::Absent)],
         Resolved::Leaf(entries) => {
@@ -233,11 +232,7 @@ fn segments(
 }
 
 fn greater(a: &[u8], b: &[u8]) -> Vec<u8> {
-    if a > b {
-        a.to_vec()
-    } else {
-        b.to_vec()
-    }
+    if a > b { a.to_vec() } else { b.to_vec() }
 }
 
 /// Interval-merges two segment lists that both tile `[lo, hi)`, producing one
@@ -296,7 +291,12 @@ fn zip_segments(
             .get(j)
             .map(|(_, _, seg)| narrow(seg.clone(), &cursor, &end))
             .unwrap_or(Seg::Absent);
-        tasks.push(Task { a, b, lo: cursor.clone(), hi: end.clone() });
+        tasks.push(Task {
+            a,
+            b,
+            lo: cursor.clone(),
+            hi: end.clone(),
+        });
         cursor = end.clone();
         if end_a.as_deref() == Some(end.as_slice()) {
             i += 1;

@@ -2,13 +2,13 @@
 //! boundary changes, deletes, subtree reuse, and page-identity verification.
 
 use hfdrive_core::catalog::{
-    initialize, verify, CatalogWriter, InMemoryPageStore, PageSink, PageSource, PublishSet,
+    CatalogWriter, InMemoryPageStore, PageSink, PageSource, PublishSet, initialize, verify,
 };
-use hfdrive_core::catalog_diff::{diff_items, ItemDelta};
+use hfdrive_core::catalog_diff::{ItemDelta, diff_items};
+use hfdrive_core::format::FormatError;
 use hfdrive_core::format::{CatalogPage, ItemKind, ItemRecord};
 use hfdrive_core::ids::{ItemId, OperationId, VersionId};
 use hfdrive_core::storage::Sha256Digest;
-use hfdrive_core::format::FormatError;
 use uuid::Uuid;
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -91,7 +91,10 @@ fn identical_roots_yield_no_deltas() {
     assert_eq!(root_a.digest(), root_b.digest());
     let diff = block_on(diff_items(&mut store_a, root_a, root_b)).unwrap();
     assert_eq!(diff.deltas.len(), 0);
-    assert!(diff.subtrees_skipped >= 1, "the shared root is skipped by hash");
+    assert!(
+        diff.subtrees_skipped >= 1,
+        "the shared root is skipped by hash"
+    );
     let diff = block_on(diff_items(&mut store_b, root_a, root_b)).unwrap();
     assert_eq!(diff.deltas.len(), 0);
 }
@@ -112,8 +115,14 @@ fn single_change_yields_one_exact_delta() {
     let delta = &diff.deltas[0];
     assert!(delta.is_change());
     assert_eq!(delta.item_id, base[17].item_id);
-    assert_eq!(delta.before.as_ref().unwrap().item_revision, base[17].item_revision);
-    assert_eq!(delta.after.as_ref().unwrap().item_revision, changed[17].item_revision);
+    assert_eq!(
+        delta.before.as_ref().unwrap().item_revision,
+        base[17].item_revision
+    );
+    assert_eq!(
+        delta.after.as_ref().unwrap().item_revision,
+        changed[17].item_revision
+    );
 }
 
 #[test]
@@ -152,8 +161,7 @@ fn unequal_split_shapes_yield_only_real_changes() {
 fn hash_skipping_reports_skipped_subtrees_and_avoids_full_scan() {
     let base: Vec<ItemRecord> = (0..300u128).map(|n| file(0x3000 + n, 0x4000 + n)).collect();
     let mut changed = base.clone();
-    changed[0].item_revision =
-        OperationId::from_uuid(Uuid::from_u128(0x4000 + 0x1000)).unwrap();
+    changed[0].item_revision = OperationId::from_uuid(Uuid::from_u128(0x4000 + 0x1000)).unwrap();
     changed[0].content_operation = changed[0].item_revision;
     let (root_a, mut store) = build(&base);
     let (root_b, store_b) = build(&changed);
@@ -194,10 +202,7 @@ fn removed_item_entry_yields_exactly_one_remove_delta() {
             writer.insert_item(record).await.unwrap();
         }
         writer
-            .apply_entry(
-                hfdrive_core::format::item_key(records[4].item_id),
-                None,
-            )
+            .apply_entry(hfdrive_core::format::item_key(records[4].item_id), None)
             .await
             .unwrap();
         let set = writer.commit().unwrap();
@@ -247,11 +252,13 @@ fn corrupt_page_identity_is_rejected() {
     let records: Vec<ItemRecord> = (0..10u128).map(|n| file(0x3000 + n, 0x4000 + n)).collect();
     let (root_a, inner) = build(&records);
     let mut changed = records.clone();
-    changed[0].item_revision =
-        OperationId::from_uuid(Uuid::from_u128(0x4000 + 0x1000)).unwrap();
+    changed[0].item_revision = OperationId::from_uuid(Uuid::from_u128(0x4000 + 0x1000)).unwrap();
     changed[0].content_operation = changed[0].item_revision;
     let (root_b, store_b) = build(&changed);
-    let mut store = CorruptStore { inner, corrupt: root_a.digest() };
+    let mut store = CorruptStore {
+        inner,
+        corrupt: root_a.digest(),
+    };
     store.inner.extend(store_b);
     let result = block_on(diff_items(&mut store, root_a, root_b));
     match result {

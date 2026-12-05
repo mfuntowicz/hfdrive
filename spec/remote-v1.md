@@ -1,8 +1,8 @@
 # HF Drive remote format v1
 
-Normative specification of the managed remote format stored under one managed
-prefix of an HF Bucket. The Rust model and canonical codec live in
-`crates/hfdrive-core/src/format.rs`; the catalog tree lives in
+Normative specification of the managed remote format stored under the managed
+namespace `.hfdrive/` of an HF Bucket. The Rust model and canonical codec live
+in `crates/hfdrive-core/src/format.rs`; the catalog tree lives in
 `crates/hfdrive-core/src/catalog.rs`; portable names live in
 `crates/hfdrive-core/src/names.rs`. Golden bytes are frozen in
 `spec/fixtures/remote-v1/`. Any disagreement is resolved in favour of this
@@ -14,9 +14,13 @@ bytes. A decoder MUST accept only canonical bytes; an unknown required feature
 or a newer schema MUST be rejected as unsupported, never reinterpreted, and a
 managed prefix MUST NOT be initialized over an unsupported or foreign layout.
 
-## Managed prefix layout
+## Managed namespace layout
 
-Under the configured managed prefix the application owns exactly:
+HF Drive owns exactly one top-level bucket name, `.hfdrive` (the workspace
+prefix). Every full managed key begins `.hfdrive/`; the relative record
+references spelled inside records (`objects/<id>`, `HEAD`, …) are the
+suffixes below that prefix. Relative to `.hfdrive/` the application owns
+exactly:
 
 | Key | Object | Mutability |
 | --- | --- | --- |
@@ -25,10 +29,56 @@ Under the configured managed prefix the application owns exactly:
 | `catalog/<sha256>.json` | catalog page | immutable |
 | `versions/<version-uuid>.json` | version record | immutable |
 | `objects/<upload-uuid>` | payload bytes | immutable |
+| `sync/…` | setup and sync bookkeeping records | conditional, CAS-updated |
+| `probes/<run-uuid>/…` | one capability-probe run's fixtures | run-owned records |
 
 UUID segments are lowercase hyphenated; `<sha256>` is 64 lowercase hex
-characters. Ordinary objects outside this set are never imported or rewritten.
-`HEAD` is never an immutable upload.
+characters. `HEAD` is never an immutable upload.
+
+A managed prefix is not freely configurable: exactly two spellings are valid,
+the workspace `.hfdrive` and one probe run namespace
+`.hfdrive/probes/<run-uuid>` with a non-nil lowercase hyphenated run UUID. No
+other spelling — an empty or bucket-root prefix, `hfdrive/…`,
+`hfdrive-probe/…`, or any arbitrary path — is a valid managed prefix. There is
+no legacy discovery, migration or recovery: a noncanonical connection is never
+dispatched as this layout. Objects under `.hfdrive/` outside the set above are
+not v1 records and are never interpreted.
+
+Only the first path component `.hfdrive` is reserved from user files. Root
+`HEAD`, root `objects/…` keys, `.hfdrive-notes`, nested `team/.hfdrive/readme`
+and every other ordinary name are user paths. A root file named `.hfdrive`, or
+a root name Windows would collide with it (any spelling with the same
+collision key), is never created, deleted, overwritten or hidden by HF Drive;
+such a root is reported by its exact path and is not managed over.
+
+## Ordinary bucket paths
+
+Every object outside `.hfdrive/` is an ordinary user object at its ordinary
+bucket path, and the Hub tree of ordinary objects is a peer of the committed
+catalog. An ordinary path is validated, never rewritten:
+
+- It is a nonempty `/`-separated sequence of components; every component is a
+  portable file name under the name rules below. Unicode spelling, spaces,
+  `%` and `#` are preserved literally; nothing is normalized, case-folded,
+  re-cased or otherwise rewritten.
+- Empty components (leading, doubled or trailing `/`) and the traversal
+  components `.` and `..` are rejected. An object key never ends in `/`; a
+  directory is addressed as its own name.
+- The first component must not be `.hfdrive` or any Windows case/collision
+  equivalent of it (equal collision key). Only that first component is
+  reserved: nested names such as `team/.hfdrive/readme` are ordinary, and
+  sibling-name collisions are resolved by the catalog uniqueness rules, not
+  by path validation.
+- The whole path fits in 1024 UTF-8 bytes and every component in 255 UTF-16
+  code units.
+- Every rejection surfaces the exact candidate path; case, file/directory,
+  length and Windows representability conflicts are reported by exact path
+  rather than silently rewritten.
+
+Ordinary paths use this grammar only. The relative references inside records
+use the separate canonical key grammar of `RelativeKey` (additionally free of
+`%`, `#`, `:`, `?`, `\` and control characters) and never carry ordinary
+paths.
 
 ## Canonical JSON encoding
 
@@ -66,6 +116,35 @@ All managed records are UTF-8 JSON objects with exactly one accepted spelling:
 
 ## Records
 
+### Workspace binding and per-path agreement
+
+`sync/binding.json` is a bounded canonical JSON record with schema
+`hfdrive-binding-v1`. It binds stable owner/bucket identities to one workspace
+and root item and carries the initial operation, commit, generation, probe-run
+and canonical creation-time identities. A new initializer persists those same
+identities in its local reviewed setup record before any remote effect and
+creates the binding once with `If-None-Match: *`. It is never unconditionally
+replaced. A racing initializer reads and verifies the winner but must obtain a
+fresh review before joining it.
+
+A valid binding without HEAD is an incomplete recognized bootstrap and resumes
+with the same identities. A valid HEAD is an established workspace; a missing
+binding does not authorize reinitialization and may be completed only after
+review. Neither binding nor HEAD plus any other control content is foreign or
+incomplete data, not an empty workspace. Only neither binding nor HEAD plus no
+other control content is a new Enable; ordinary objects may be present and are
+left unchanged. Read-only clients attach only to a valid committed HEAD and
+never create the binding or run probes.
+
+`sync/entries/<path-hash>.json` records are bounded canonical JSON documents.
+The key hash is SHA-256 of the exact ordinary path's UTF-8 bytes. Each record
+repeats that path and its stable bucket/workspace binding, a last-agreed base
+and an optional pending transition; readers reject any mismatch. Updates use
+strong-ETag CAS. Pending transitions reuse their operation identity across
+interruption and are settled only after direct destination and committed
+ancestry evidence agrees. Records and retained history follow bucket
+visibility; neither contains credentials or local absolute roots.
+
 ### HEAD
 
 Size bound 16 KiB. Members: `commit_id`, `format`, `generation`,
@@ -74,10 +153,14 @@ Size bound 16 KiB. Members: `commit_id`, `format`, `generation`,
 - `format` is the string `hfdrive`; anything else is not an HF Drive record.
 - `schema_version` is the integer `1` for this document. Any other value is an
   unsupported schema.
-- `required_features` is an array of feature names required to interpret the
-  prefix. It is empty for v1; a nonempty array names features this build does
-  not implement and is rejected as unsupported. The array is canonically
-  sorted and unique.
+- `required_features` is exactly the one-element array
+  `["bucket-tree-v1"]`, the required format feature of the ordinary-bucket
+  workspace layout: the managed namespace shares the bucket with ordinary
+  user objects at their exact bucket paths. The canonical list is produced by
+  the constructor helper (`format::required_features` in `format.rs`). An
+  empty list (an older writer), an unknown feature, duplicates or any
+  additional entry are all rejected as unsupported: a writer without
+  `bucket-tree-v1` cannot publish a valid HEAD.
 - `workspace_id` identifies the managed workspace; `root_item_id` identifies
   the single live root directory of the catalog.
 - `commit_id` is the current committed publication; `generation` is a fresh
@@ -237,11 +320,13 @@ method. Unknown usage is reported as unknown.
 | Catalog page | 256 KiB, 128 entries/children |
 | JSON nesting | 64 |
 | Name | 255 UTF-16 code units |
+| Ordinary path | 1024 UTF-8 bytes |
 
 ## Versioning and migration
 
-`schema_version` is `1`. A reader that meets a newer schema or an unknown
-required feature rejects the record as unsupported and never initializes over
-it. Canonical spelling, index grammar, name rules and the frozen collision
-data versions are part of the format: changing any of them is a schema
-migration with new golden fixtures, not an in-place edit.
+`schema_version` is `1`. A reader that meets a newer schema or a
+`required_features` list other than exactly `["bucket-tree-v1"]` rejects the
+record as unsupported and never initializes over it. Canonical spelling,
+index grammar, name rules and the frozen collision data versions are part of
+the format: changing any of them is a schema migration with new golden
+fixtures, not an in-place edit.

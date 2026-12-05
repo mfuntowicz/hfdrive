@@ -120,7 +120,9 @@ impl PublishSet {
     pub fn upload_bytes(&self) -> Result<u64, FormatError> {
         self.pages.iter().try_fold(0u64, |total, (_, page)| {
             let bytes = format::to_page_bytes(page)?;
-            total.checked_add(bytes.len() as u64).ok_or(FormatError::TooLarge)
+            total
+                .checked_add(bytes.len() as u64)
+                .ok_or(FormatError::TooLarge)
         })
     }
 }
@@ -169,7 +171,11 @@ impl InMemoryPageStore {
         Ok(Some(page))
     }
 
-    fn store_inner(&mut self, page_id: Sha256Digest, page: &CatalogPage) -> Result<(), FormatError> {
+    fn store_inner(
+        &mut self,
+        page_id: Sha256Digest,
+        page: &CatalogPage,
+    ) -> Result<(), FormatError> {
         let (hash, bytes) = encode_and_hash(page)?;
         if hash != page_id {
             return Err(FormatError::NonCanonical);
@@ -223,9 +229,7 @@ fn first_key_of(page: &CatalogPage) -> Result<String, FormatError> {
 /// at most [`MAX_PAGE_FANOUT`] entries and at most [`MAX_PAGE_BYTES`] encoded.
 /// Overflow splits at the median and recurses into both halves; a single entry
 /// is always far below both bounds.
-fn chunk_leaf(
-    entries: Vec<LeafEntry>,
-) -> Result<Vec<(Sha256Digest, CatalogPage)>, FormatError> {
+fn chunk_leaf(entries: Vec<LeafEntry>) -> Result<Vec<(Sha256Digest, CatalogPage)>, FormatError> {
     if entries.is_empty() {
         return Err(FormatError::InvalidShape);
     }
@@ -235,7 +239,9 @@ fn chunk_leaf(
         Err(FormatError::TooLarge) => {}
         Err(error) => return Err(error),
     }
-    let CatalogPage::Leaf(leaf) = page else { unreachable!() };
+    let CatalogPage::Leaf(leaf) = page else {
+        unreachable!()
+    };
     let mut entries = leaf.entries;
     if entries.len() < 2 {
         return Err(FormatError::TooLarge);
@@ -258,7 +264,9 @@ fn chunk_branch(
         Err(FormatError::TooLarge) => {}
         Err(error) => return Err(error),
     }
-    let CatalogPage::Branch(branch) = page else { unreachable!() };
+    let CatalogPage::Branch(branch) = page else {
+        unreachable!()
+    };
     let mut children = branch.children;
     if children.len() < 2 {
         return Err(FormatError::TooLarge);
@@ -298,7 +306,12 @@ pub struct CatalogReader<'s, S: PageSource> {
 
 impl<'s, S: PageSource> CatalogReader<'s, S> {
     pub fn new(source: &'s mut S, root: CatalogRoot) -> Self {
-        Self { source, root, cache: BTreeMap::new(), loaded_pages: 0 }
+        Self {
+            source,
+            root,
+            cache: BTreeMap::new(),
+            loaded_pages: 0,
+        }
     }
     pub fn root(&self) -> CatalogRoot {
         self.root
@@ -349,9 +362,8 @@ impl<'s, S: PageSource> CatalogReader<'s, S> {
                         .map(|entry| entry.value.clone()));
                 }
                 CatalogPage::Branch(branch) => {
-                    let index =
-                        covering_child_index(&branch.children, key.as_bytes())
-                            .map_err(CatalogError::Format)?;
+                    let index = covering_child_index(&branch.children, key.as_bytes())
+                        .map_err(CatalogError::Format)?;
                     page_id = branch.children[index].page_id;
                 }
             }
@@ -377,18 +389,21 @@ impl<'s, S: PageSource> CatalogReader<'s, S> {
         let prefix = format::child_key_prefix(parent_id);
         let mut refs = Vec::new();
         {
-            let mut collect = |key: String, value: IndexValue| -> Result<(), CatalogError<S::Error>> {
-                let IndexValue::Ref { item_id } = value else {
-                    return Err(CatalogError::Invariant("child index without reference"));
-                };
-                match format::parse_index_key(&key).map_err(CatalogError::Format)? {
-                    format::IndexKey::Child { item_id: key_id, .. } if key_id == item_id => {
-                        refs.push(item_id);
-                        Ok(())
+            let mut collect =
+                |key: String, value: IndexValue| -> Result<(), CatalogError<S::Error>> {
+                    let IndexValue::Ref { item_id } = value else {
+                        return Err(CatalogError::Invariant("child index without reference"));
+                    };
+                    match format::parse_index_key(&key).map_err(CatalogError::Format)? {
+                        format::IndexKey::Child {
+                            item_id: key_id, ..
+                        } if key_id == item_id => {
+                            refs.push(item_id);
+                            Ok(())
+                        }
+                        _ => Err(CatalogError::Invariant("child key/value mismatch")),
                     }
-                    _ => Err(CatalogError::Invariant("child key/value mismatch")),
-                }
-            };
+                };
             self.scan_prefix(&prefix, &mut collect).await?;
         }
         let mut out = Vec::with_capacity(refs.len());
@@ -441,7 +456,9 @@ impl<'s, S: PageSource> CatalogReader<'s, S> {
 /// bound and its upper bound is above the prefix itself.
 fn subtree_may_contain(children: &[BranchChild], index: usize, prefix: &[u8]) -> bool {
     let lower = children[index].first_key.as_bytes();
-    let upper = children.get(index + 1).map(|child| child.first_key.as_bytes());
+    let upper = children
+        .get(index + 1)
+        .map(|child| child.first_key.as_bytes());
     let lower_ok = lower.starts_with(prefix) || lower < prefix;
     let upper_ok = match upper {
         None => true,
@@ -537,9 +554,8 @@ impl<'s, S: PageSource> CatalogWriter<'s, S> {
                         .map(|entry| entry.value.clone()));
                 }
                 CatalogPage::Branch(branch) => {
-                    let index =
-                        covering_child_index(&branch.children, key.as_bytes())
-                            .map_err(CatalogError::Format)?;
+                    let index = covering_child_index(&branch.children, key.as_bytes())
+                        .map_err(CatalogError::Format)?;
                     page_id = branch.children[index].page_id;
                 }
             }
@@ -569,15 +585,25 @@ impl<'s, S: PageSource> CatalogWriter<'s, S> {
             let (hash, page) = &pages[0];
             if *hash == old_id {
                 self.reused_pages += 1;
-                let first_key = first_key_of(page).map_err(CatalogError::Format)?.into_bytes();
-                return Ok(vec![Chunk { first_key, page_id: *hash }]);
+                let first_key = first_key_of(page)
+                    .map_err(CatalogError::Format)?
+                    .into_bytes();
+                return Ok(vec![Chunk {
+                    first_key,
+                    page_id: *hash,
+                }]);
             }
         }
         let mut out = Vec::with_capacity(pages.len());
         for (hash, page) in pages {
-            let first_key = first_key_of(&page).map_err(CatalogError::Format)?.into_bytes();
+            let first_key = first_key_of(&page)
+                .map_err(CatalogError::Format)?
+                .into_bytes();
             self.write_page(hash, page);
-            out.push(Chunk { first_key, page_id: hash });
+            out.push(Chunk {
+                first_key,
+                page_id: hash,
+            });
         }
         Ok(out)
     }
@@ -600,9 +626,14 @@ impl<'s, S: PageSource> CatalogWriter<'s, S> {
             let pages = chunk_branch(children).map_err(CatalogError::Format)?;
             let mut next = Vec::with_capacity(pages.len());
             for (hash, page) in pages {
-                let first_key = first_key_of(&page).map_err(CatalogError::Format)?.into_bytes();
+                let first_key = first_key_of(&page)
+                    .map_err(CatalogError::Format)?
+                    .into_bytes();
                 self.write_page(hash, page);
-                next.push(Chunk { first_key, page_id: hash });
+                next.push(Chunk {
+                    first_key,
+                    page_id: hash,
+                });
             }
             level = next;
         }
@@ -680,7 +711,10 @@ impl<'s, S: PageSource> CatalogWriter<'s, S> {
                         (Some(new), false) => {
                             entries.insert(
                                 at,
-                                LeafEntry { key: key.clone(), value: new.clone() },
+                                LeafEntry {
+                                    key: key.clone(),
+                                    value: new.clone(),
+                                },
                             );
                             true
                         }
@@ -709,16 +743,17 @@ impl<'s, S: PageSource> CatalogWriter<'s, S> {
                         .map_err(CatalogError::Format)?;
                     children.splice(
                         index..=index,
-                        produced.iter().map(|chunk| {
-                            Ok(BranchChild {
-                                first_key: String::from_utf8(chunk.first_key.clone())
-                                    .map_err(|_| {
-                                        CatalogError::Invariant("non-UTF-8 first key")
-                                    })?,
-                                page_id: chunk.page_id,
+                        produced
+                            .iter()
+                            .map(|chunk| {
+                                Ok(BranchChild {
+                                    first_key: String::from_utf8(chunk.first_key.clone()).map_err(
+                                        |_| CatalogError::Invariant("non-UTF-8 first key"),
+                                    )?,
+                                    page_id: chunk.page_id,
+                                })
                             })
-                        })
-                        .collect::<Result<Vec<_>, CatalogError<S::Error>>>()?,
+                            .collect::<Result<Vec<_>, CatalogError<S::Error>>>()?,
                     );
                     if children.is_empty() {
                         produced = Vec::new();
@@ -742,7 +777,9 @@ impl<'s, S: PageSource> CatalogWriter<'s, S> {
     pub async fn insert_item(&mut self, item: &ItemRecord) -> Result<(), CatalogError<S::Error>> {
         format::validate_item_record(item).map_err(CatalogError::Format)?;
         if item.deleted {
-            return Err(CatalogError::Invariant("insert_item requires a live record"));
+            return Err(CatalogError::Invariant(
+                "insert_item requires a live record",
+            ));
         }
         let old = match self.get_encoded(&format::item_key(item.item_id)).await? {
             Some(IndexValue::Item(old)) => Some(old),
@@ -758,7 +795,10 @@ impl<'s, S: PageSource> CatalogWriter<'s, S> {
             if parent.deleted || parent.kind != ItemKind::Directory {
                 return Err(CatalogError::NotADirectory);
             }
-            if old.as_ref().is_some_and(|old| old.parent_id != item.parent_id) {
+            if old
+                .as_ref()
+                .is_some_and(|old| old.parent_id != item.parent_id)
+            {
                 self.check_acyclic_move(item.item_id, parent_id).await?;
             }
         } else if !(item.name.is_empty() && item.kind == ItemKind::Directory) {
@@ -784,8 +824,7 @@ impl<'s, S: PageSource> CatalogWriter<'s, S> {
         if let Some(old) = &old {
             if !old.deleted {
                 if let Some(parent_id) = old.parent_id {
-                    let location_changed =
-                        old.parent_id != item.parent_id || old.name != item.name;
+                    let location_changed = old.parent_id != item.parent_id || old.name != item.name;
                     if location_changed {
                         self.apply_entry(
                             format::child_key(parent_id, &old.name, old.item_id),
@@ -793,10 +832,7 @@ impl<'s, S: PageSource> CatalogWriter<'s, S> {
                         )
                         .await?;
                         self.apply_entry(
-                            format::name_key(
-                                parent_id,
-                                &names::collision_key(&old.name),
-                            ),
+                            format::name_key(parent_id, &names::collision_key(&old.name)),
                             None,
                         )
                         .await?;
@@ -806,10 +842,20 @@ impl<'s, S: PageSource> CatalogWriter<'s, S> {
         }
 
         if let Some((name_key, child_key)) = name_slot {
-            self.apply_entry(child_key, Some(IndexValue::Ref { item_id: item.item_id }))
-                .await?;
-            self.apply_entry(name_key, Some(IndexValue::Ref { item_id: item.item_id }))
-                .await?;
+            self.apply_entry(
+                child_key,
+                Some(IndexValue::Ref {
+                    item_id: item.item_id,
+                }),
+            )
+            .await?;
+            self.apply_entry(
+                name_key,
+                Some(IndexValue::Ref {
+                    item_id: item.item_id,
+                }),
+            )
+            .await?;
         }
         self.apply_entry(
             format::item_key(item.item_id),
@@ -831,26 +877,52 @@ impl<'s, S: PageSource> CatalogWriter<'s, S> {
     ) -> Result<(), CatalogError<S::Error>> {
         format::validate_item_record(deletion).map_err(CatalogError::Format)?;
         if !deletion.deleted {
-            return Err(CatalogError::Invariant("tombstone_item requires a deleted record"));
+            return Err(CatalogError::Invariant(
+                "tombstone_item requires a deleted record",
+            ));
         }
-        let old = self.get_item(deletion.item_id).await?;
-        if old.deleted {
-            return Err(CatalogError::Invariant("item is already a tombstone"));
-        }
-        if old.parent_id != deletion.parent_id
-            || old.name != deletion.name
-            || old.kind != deletion.kind
+        let old = match self
+            .get_encoded(&format::item_key(deletion.item_id))
+            .await?
         {
-            return Err(CatalogError::Invariant("deletion record changes identity/location"));
+            Some(IndexValue::Item(old)) => Some(old),
+            Some(_) => return Err(CatalogError::Invariant("item index without record")),
+            None => None,
+        };
+        if let Some(old) = &old {
+            if old.deleted {
+                return Err(CatalogError::Invariant("item is already a tombstone"));
+            }
+            if old.parent_id != deletion.parent_id
+                || old.name != deletion.name
+                || old.kind != deletion.kind
+            {
+                return Err(CatalogError::Invariant(
+                    "deletion record changes identity/location",
+                ));
+            }
+        } else if let Some(parent_id) = deletion.parent_id {
+            // Reconciliation can create and delete an item before any
+            // committed catalog contains it. Its tombstone still needs a
+            // valid directory parent, but there is no live record to replace.
+            if parent_id == deletion.item_id {
+                return Err(CatalogError::Cycle);
+            }
+            names::validate_name(&deletion.name)?;
+            if self.get_item(parent_id).await?.kind != ItemKind::Directory {
+                return Err(CatalogError::NotADirectory);
+            }
         }
-        if let Some(parent_id) = old.parent_id {
-            self.apply_entry(format::child_key(parent_id, &old.name, old.item_id), None)
+        if let Some(old) = &old {
+            if let Some(parent_id) = old.parent_id {
+                self.apply_entry(format::child_key(parent_id, &old.name, old.item_id), None)
+                    .await?;
+                self.apply_entry(
+                    format::name_key(parent_id, &names::collision_key(&old.name)),
+                    None,
+                )
                 .await?;
-            self.apply_entry(
-                format::name_key(parent_id, &names::collision_key(&old.name)),
-                None,
-            )
-            .await?;
+            }
         }
         self.apply_entry(
             format::item_key(deletion.item_id),
@@ -919,7 +991,9 @@ impl<'s, S: PageSource> CatalogWriter<'s, S> {
     ) -> Result<PublishSet, CatalogError<S::Error>> {
         let set = self.commit()?;
         for (hash, page) in &set.pages {
-            sink.store(*hash, page).await.map_err(CatalogError::Storage)?;
+            sink.store(*hash, page)
+                .await
+                .map_err(CatalogError::Storage)?;
         }
         Ok(set)
     }
@@ -1039,7 +1113,11 @@ pub async fn verify<S: PageSource>(
                             stats.item_entries += 1;
                         }
                         (
-                            format::IndexKey::Child { parent_id, name, item_id },
+                            format::IndexKey::Child {
+                                parent_id,
+                                name,
+                                item_id,
+                            },
                             IndexValue::Ref { item_id: ref_id },
                         ) => {
                             if *ref_id != item_id {
@@ -1049,7 +1127,10 @@ pub async fn verify<S: PageSource>(
                             stats.child_indexes += 1;
                         }
                         (
-                            format::IndexKey::Name { parent_id, collision_key },
+                            format::IndexKey::Name {
+                                parent_id,
+                                collision_key,
+                            },
                             IndexValue::Ref { item_id },
                         ) => {
                             name_indexes.insert((parent_id, collision_key), *item_id);
@@ -1122,8 +1203,9 @@ pub async fn verify<S: PageSource>(
             continue;
         }
         if let Some(parent_id) = item.parent_id {
-            let parent =
-                items.get(&parent_id).ok_or(CatalogError::Invariant("missing parent"))?;
+            let parent = items
+                .get(&parent_id)
+                .ok_or(CatalogError::Invariant("missing parent"))?;
             if parent.deleted || parent.kind != ItemKind::Directory {
                 return Err(CatalogError::Invariant(
                     "live item without live directory parent",
@@ -1142,7 +1224,11 @@ pub async fn verify<S: PageSource>(
     for ((parent_id, _), owner) in &child_indexes {
         match items.get(owner) {
             Some(item) if !item.deleted && item.parent_id == Some(*parent_id) => {}
-            _ => return Err(CatalogError::Invariant("child index points at a foreign item")),
+            _ => {
+                return Err(CatalogError::Invariant(
+                    "child index points at a foreign item",
+                ));
+            }
         }
     }
     for ((parent_id, collision_key), owner) in &name_indexes {
@@ -1150,10 +1236,12 @@ pub async fn verify<S: PageSource>(
             Some(item)
                 if !item.deleted
                     && item.parent_id == Some(*parent_id)
-                    && names::collision_key(&item.name) == *collision_key =>
-            {
+                    && names::collision_key(&item.name) == *collision_key => {}
+            _ => {
+                return Err(CatalogError::Invariant(
+                    "name index points at a foreign item",
+                ));
             }
-            _ => return Err(CatalogError::Invariant("name index points at a foreign item")),
         }
     }
     Ok(stats)
@@ -1257,7 +1345,8 @@ mod tests {
         assert_eq!(stats.child_indexes, 0);
         assert_eq!(stats.name_indexes, 0);
         assert_eq!(stats.pages, 1);
-        let item = block_on(CatalogReader::new(&mut store, root).get_item(root_item.item_id)).unwrap();
+        let item =
+            block_on(CatalogReader::new(&mut store, root).get_item(root_item.item_id)).unwrap();
         assert_eq!(item.parent_id, None);
         assert!(item.name.is_empty());
     }
@@ -1291,6 +1380,70 @@ mod tests {
     }
 
     #[test]
+    fn tombstone_can_reference_an_unpublished_item() {
+        let (mut store, root, root_item) = store_with_root();
+        let mut deletion = file(root_item.item_id, "transient.txt");
+        deletion.deleted = true;
+        deletion.deletion_operation = Some(deletion.item_revision);
+        let root = {
+            let mut writer = CatalogWriter::new(&mut store, root);
+            block_on(writer.tombstone_item(&deletion)).unwrap();
+            commit!(writer, store).root
+        };
+
+        let item =
+            block_on(CatalogReader::new(&mut store, root).get_item(deletion.item_id)).unwrap();
+        assert!(item.deleted);
+        assert_eq!(item.deletion_operation, deletion.deletion_operation);
+        let stats = block_on(verify(&mut store, root)).unwrap();
+        assert_eq!(stats.item_entries, 2);
+        assert_eq!(stats.live_items, 1);
+        assert_eq!(stats.child_indexes, 0);
+        assert_eq!(stats.name_indexes, 0);
+    }
+
+    #[test]
+    fn absent_tombstone_preserves_peer_live_item_at_same_name() {
+        let (mut store, root, root_item) = store_with_root();
+        let mut deletion = file(root_item.item_id, "shared.txt");
+        deletion.deleted = true;
+        deletion.deletion_operation = Some(deletion.item_revision);
+        let peer = file(root_item.item_id, "shared.txt");
+        assert_ne!(deletion.item_id, peer.item_id);
+        let root = {
+            let mut writer = CatalogWriter::new(&mut store, root);
+            block_on(writer.insert_item(&peer)).unwrap();
+            commit!(writer, store).root
+        };
+        let root = {
+            let mut writer = CatalogWriter::new(&mut store, root);
+            block_on(writer.tombstone_item(&deletion)).unwrap();
+            commit!(writer, store).root
+        };
+
+        let mut reader = CatalogReader::new(&mut store, root);
+        assert_eq!(block_on(reader.get_item(peer.item_id)).unwrap(), peer);
+        assert!(block_on(reader.get_item(deletion.item_id)).unwrap().deleted);
+        let children = block_on(reader.children(root_item.item_id)).unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].item_id, peer.item_id);
+        assert!(matches!(
+            block_on(reader.get_encoded(&format::name_key(
+                root_item.item_id,
+                &names::collision_key(&peer.name)
+            )))
+            .unwrap(),
+            Some(IndexValue::Ref { item_id }) if item_id == peer.item_id
+        ));
+        drop(reader);
+        let stats = block_on(verify(&mut store, root)).unwrap();
+        assert_eq!(stats.item_entries, 3);
+        assert_eq!(stats.live_items, 2);
+        assert_eq!(stats.child_indexes, 1);
+        assert_eq!(stats.name_indexes, 1);
+    }
+
+    #[test]
     fn one_save_rewrites_only_the_affected_path() {
         let (mut store, root, root_item) = store_with_root();
         let mut root = root;
@@ -1305,7 +1458,11 @@ mod tests {
         }
         let stats = block_on(verify(&mut store, root)).unwrap();
         assert_eq!(stats.live_items, 401);
-        assert!(stats.pages >= 5, "tree must be paginated: {} pages", stats.pages);
+        assert!(
+            stats.pages >= 5,
+            "tree must be paginated: {} pages",
+            stats.pages
+        );
 
         let mut writer = CatalogWriter::new(&mut store, root);
         let inserted = dir(Some(root_item.item_id), "d9999");
@@ -1313,12 +1470,24 @@ mod tests {
         let set = writer.commit().unwrap();
         // One insert touches only the root-to-leaf paths of its three indexes
         // plus at most one split per rewritten page.
-        assert!(set.pages.len() <= 12, "one save wrote {} pages", set.pages.len());
-        for (hash, page) in &set.pages { block_on(store.store(*hash, page)).unwrap(); }
+        assert!(
+            set.pages.len() <= 12,
+            "one save wrote {} pages",
+            set.pages.len()
+        );
+        for (hash, page) in &set.pages {
+            block_on(store.store(*hash, page)).unwrap();
+        }
         let mut old_reader = CatalogReader::new(&mut store, root);
-        assert!(matches!(block_on(old_reader.get_item(inserted.item_id)), Err(CatalogError::MissingItem)));
+        assert!(matches!(
+            block_on(old_reader.get_item(inserted.item_id)),
+            Err(CatalogError::MissingItem)
+        ));
         let mut new_reader = CatalogReader::new(&mut store, set.root);
-        assert_eq!(block_on(new_reader.get_item(inserted.item_id)).unwrap(), inserted);
+        assert_eq!(
+            block_on(new_reader.get_item(inserted.item_id)).unwrap(),
+            inserted
+        );
     }
 
     #[test]
@@ -1349,10 +1518,7 @@ mod tests {
         block_on(writer.insert_item(&dir(Some(root_item.item_id), "R\u{e9}sum\u{e9}"))).unwrap();
         // A decomposed spelling collides with the composed one.
         assert!(matches!(
-            block_on(writer.insert_item(&dir(
-                Some(root_item.item_id),
-                "Re\u{301}sume\u{301}"
-            ))),
+            block_on(writer.insert_item(&dir(Some(root_item.item_id), "Re\u{301}sume\u{301}"))),
             Err(CatalogError::DuplicateName)
         ));
         // Distinct names remain distinct.
@@ -1386,26 +1552,32 @@ mod tests {
         let tomb = block_on(reader.get_item(item.item_id)).unwrap();
         assert!(tomb.deleted);
         // Its live indexes are gone; the sibling's remain.
-        assert!(block_on(reader.get_encoded(&format::child_key(
-            root_item.item_id,
-            &item.name,
-            item.item_id
-        )))
-        .unwrap()
-        .is_none());
-        assert!(block_on(reader.get_encoded(&format::name_key(
-            root_item.item_id,
-            &names::collision_key(&item.name)
-        )))
-        .unwrap()
-        .is_none());
-        assert!(block_on(reader.get_encoded(&format::child_key(
-            root_item.item_id,
-            &sibling.name,
-            sibling.item_id
-        )))
-        .unwrap()
-        .is_some());
+        assert!(
+            block_on(reader.get_encoded(&format::child_key(
+                root_item.item_id,
+                &item.name,
+                item.item_id
+            )))
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            block_on(reader.get_encoded(&format::name_key(
+                root_item.item_id,
+                &names::collision_key(&item.name)
+            )))
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            block_on(reader.get_encoded(&format::child_key(
+                root_item.item_id,
+                &sibling.name,
+                sibling.item_id
+            )))
+            .unwrap()
+            .is_some()
+        );
         drop(reader);
         let stats = block_on(verify(&mut store, root)).unwrap();
         assert_eq!(stats.tombstones, 1);
@@ -1438,27 +1610,33 @@ mod tests {
             root = commit!(writer, store).root;
         }
         let mut reader = CatalogReader::new(&mut store, root);
-        assert!(block_on(reader.get_encoded(&format::child_key(
-            parent_a.item_id,
-            &item.name,
-            item.item_id
-        )))
-        .unwrap()
-        .is_none());
-        assert!(block_on(reader.get_encoded(&format::child_key(
-            parent_b.item_id,
-            "nAME",
-            item.item_id
-        )))
-        .unwrap()
-        .is_some());
+        assert!(
+            block_on(reader.get_encoded(&format::child_key(
+                parent_a.item_id,
+                &item.name,
+                item.item_id
+            )))
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            block_on(reader.get_encoded(&format::child_key(
+                parent_b.item_id,
+                "nAME",
+                item.item_id
+            )))
+            .unwrap()
+            .is_some()
+        );
         // The name slot follows the item: same collision key, new parent.
-        assert!(block_on(reader.get_encoded(&format::name_key(
-            parent_b.item_id,
-            &names::collision_key("nAME")
-        )))
-        .unwrap()
-        .is_some());
+        assert!(
+            block_on(reader.get_encoded(&format::name_key(
+                parent_b.item_id,
+                &names::collision_key("nAME")
+            )))
+            .unwrap()
+            .is_some()
+        );
         drop(reader);
         let stats = block_on(verify(&mut store, root)).unwrap();
         assert_eq!(stats.child_indexes, 3);
@@ -1529,13 +1707,20 @@ mod tests {
         // Valid canonical bytes under the wrong content hash must never be accepted.
         let root_id = root.digest();
         let mut page = format::from_page_bytes(store.get_bytes(&root_id).unwrap()).unwrap();
-        let CatalogPage::Leaf(leaf) = &mut page else { panic!("initial root must be a leaf") };
-        let IndexValue::Item(item) = &mut leaf.entries[0].value else { panic!("root item") };
+        let CatalogPage::Leaf(leaf) = &mut page else {
+            panic!("initial root must be a leaf")
+        };
+        let IndexValue::Item(item) = &mut leaf.entries[0].value else {
+            panic!("root item")
+        };
         item.item_revision = "00000000-0000-4000-8000-000000000009".parse().unwrap();
         let bytes = format::to_page_bytes(&page).unwrap();
         store.pages.insert(root_id, bytes);
         let err = block_on(verify(&mut store, root)).unwrap_err();
-        assert!(matches!(err, CatalogError::Storage(FormatError::NonCanonical)));
+        assert!(matches!(
+            err,
+            CatalogError::Storage(FormatError::NonCanonical)
+        ));
     }
 
     #[test]

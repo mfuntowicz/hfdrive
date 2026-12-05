@@ -8,7 +8,7 @@
 //! real encoding and hashing work and can take about a minute.
 
 use hfdrive_core::catalog::{
-    initialize, verify, CatalogWriter, InMemoryPageStore, PageSink, PublishSet,
+    CatalogWriter, InMemoryPageStore, PageSink, PublishSet, initialize, verify,
 };
 use hfdrive_core::format::{ItemKind, ItemRecord};
 use hfdrive_core::ids::{ItemId, OperationId, VersionId};
@@ -52,7 +52,9 @@ fn file(parent: ItemId, name: &str) -> ItemRecord {
         name: name.to_owned(),
         kind: ItemKind::File,
         item_revision: op,
-        content_version_id: Some(VersionId::from_uuid(Uuid::new_v5(item_id.as_uuid(), b"fixture-content")).unwrap()),
+        content_version_id: Some(
+            VersionId::from_uuid(Uuid::new_v5(item_id.as_uuid(), b"fixture-content")).unwrap(),
+        ),
         deleted: false,
         content_operation: op,
         location_operation: op,
@@ -69,8 +71,10 @@ fn store_pages(store: &mut InMemoryPageStore, set: &PublishSet) {
 #[test]
 fn one_save_on_a_100k_item_catalog_rewrites_only_affected_pages() {
     let mut store = InMemoryPageStore::new();
-    let root_id = ItemId::from_uuid(Uuid::from_u128(0x7b53b6cb_0c58_4e9d_8d4b_2caad4b15e01)).unwrap();
-    let init_op = OperationId::from_uuid(Uuid::from_u128(0x7b53b6cb_0c58_4e9d_8d4b_2caad4b15e02)).unwrap();
+    let root_id =
+        ItemId::from_uuid(Uuid::from_u128(0x7b53b6cb_0c58_4e9d_8d4b_2caad4b15e01)).unwrap();
+    let init_op =
+        OperationId::from_uuid(Uuid::from_u128(0x7b53b6cb_0c58_4e9d_8d4b_2caad4b15e02)).unwrap();
     let (mut root, initial) = initialize(root_id, init_op).unwrap();
     store_pages(&mut store, &initial);
     let root_item = ItemRecord {
@@ -106,7 +110,10 @@ fn one_save_on_a_100k_item_catalog_rewrites_only_affected_pages() {
     for (directory_index, parent) in dirs.iter().enumerate() {
         for index in 0..1000u32 {
             if index == 0 {
-                eprintln!("catalog scale: inserting directory {} of 100", directory_index + 1);
+                eprintln!(
+                    "catalog scale: inserting directory {} of 100",
+                    directory_index + 1
+                );
             }
             let item = file(parent.item_id, &format!("item-{index:04}.bin"));
             block_on(writer.insert_item(&item)).unwrap();
@@ -128,8 +135,16 @@ fn one_save_on_a_100k_item_catalog_rewrites_only_affected_pages() {
     assert_eq!(stats.item_entries, 1 + 100 + 100_000);
     assert_eq!(stats.child_indexes, 100 + 100_000);
     assert_eq!(stats.name_indexes, 100 + 100_000);
-    assert!(stats.pages > 2_000, "manifest is paginated: {} pages", stats.pages);
-    assert!(stats.bytes > 8 * 1024 * 1024, "manifest is material: {} bytes", stats.bytes);
+    assert!(
+        stats.pages > 2_000,
+        "manifest is paginated: {} pages",
+        stats.pages
+    );
+    assert!(
+        stats.bytes > 8 * 1024 * 1024,
+        "manifest is material: {} bytes",
+        stats.bytes
+    );
 
     // The measured save: one more file in an existing directory.
     eprintln!("catalog scale: measuring one-save upload set");
@@ -139,10 +154,20 @@ fn one_save_on_a_100k_item_catalog_rewrites_only_affected_pages() {
 
     // The save rewrites only its root-to-leaf paths (three index kinds) plus
     // at most one median split per rewritten page.
-    assert!(set.pages.len() <= 12, "one save wrote {} pages", set.pages.len());
+    assert!(
+        set.pages.len() <= 12,
+        "one save wrote {} pages",
+        set.pages.len()
+    );
     let upload_bytes = set.upload_bytes().unwrap();
-    eprintln!("catalog evidence: items={} manifest_pages={} manifest_bytes={} save_pages={} save_bytes={}",
-        stats.live_items, stats.pages, stats.bytes, set.pages.len(), upload_bytes);
+    eprintln!(
+        "catalog evidence: items={} manifest_pages={} manifest_bytes={} save_pages={} save_bytes={}",
+        stats.live_items,
+        stats.pages,
+        stats.bytes,
+        set.pages.len(),
+        upload_bytes
+    );
     assert!(
         upload_bytes * 20 < stats.bytes,
         "one save wrote {} of {} manifest bytes",

@@ -22,7 +22,7 @@ pub const CASEFOLD_DATA_VERSION: (u64, u64, u64) = unicode_casefold::UNICODE_VER
 /// Maximum name length in UTF-16 code units, the Windows component limit.
 pub const MAX_NAME_UTF16_UNITS: usize = 255;
 
-#[derive(Debug, thiserror::Error, Eq, PartialEq)]
+#[derive(Clone, Debug, thiserror::Error, Eq, PartialEq)]
 pub enum NameError {
     #[error("an item name cannot be empty")]
     Empty,
@@ -116,22 +116,46 @@ mod tests {
         assert_eq!(validate_name("name "), Err(NameError::TrailingDotOrSpace));
         assert_eq!(validate_name("CON"), Err(NameError::ReservedDeviceName));
         assert_eq!(validate_name("con.txt"), Err(NameError::ReservedDeviceName));
-        assert_eq!(validate_name("NUL.tar.gz"), Err(NameError::ReservedDeviceName));
+        assert_eq!(
+            validate_name("NUL.tar.gz"),
+            Err(NameError::ReservedDeviceName)
+        );
         assert_eq!(validate_name("COM0"), Err(NameError::ReservedDeviceName));
-        assert_eq!(validate_name("lpt9.log"), Err(NameError::ReservedDeviceName));
-        assert_eq!(validate_name("COM\u{b9}"), Err(NameError::ReservedDeviceName));
-        assert_eq!(validate_name("LPT\u{b3}.txt"), Err(NameError::ReservedDeviceName));
-        assert_eq!(validate_name("COM\u{2074}"), Err(NameError::ReservedDeviceName));
+        assert_eq!(
+            validate_name("lpt9.log"),
+            Err(NameError::ReservedDeviceName)
+        );
+        assert_eq!(
+            validate_name("COM\u{b9}"),
+            Err(NameError::ReservedDeviceName)
+        );
+        assert_eq!(
+            validate_name("LPT\u{b3}.txt"),
+            Err(NameError::ReservedDeviceName)
+        );
+        assert_eq!(
+            validate_name("COM\u{2074}"),
+            Err(NameError::ReservedDeviceName)
+        );
         assert_eq!(validate_name("conin$"), Err(NameError::ReservedDeviceName));
-        assert_eq!(validate_name("CONOUT$.log"), Err(NameError::ReservedDeviceName));
+        assert_eq!(
+            validate_name("CONOUT$.log"),
+            Err(NameError::ReservedDeviceName)
+        );
         assert_eq!(validate_name("COMPUTER"), Ok(()));
         assert_eq!(validate_name("COMA"), Ok(()));
         assert_eq!(validate_name(&"x".repeat(255)), Ok(()));
         assert_eq!(validate_name(&"x".repeat(256)), Err(NameError::TooLong));
         // Length counts UTF-16 code units: astral characters count as two.
         assert_eq!(validate_name(&"\u{e9}".repeat(255)), Ok(()));
-        assert_eq!(validate_name(&"\u{e9}".repeat(256)), Err(NameError::TooLong));
-        assert_eq!(validate_name(&"\u{1f600}".repeat(128)), Err(NameError::TooLong));
+        assert_eq!(
+            validate_name(&"\u{e9}".repeat(256)),
+            Err(NameError::TooLong)
+        );
+        assert_eq!(
+            validate_name(&"\u{1f600}".repeat(128)),
+            Err(NameError::TooLong)
+        );
     }
 
     #[test]

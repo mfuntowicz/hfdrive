@@ -1,11 +1,11 @@
 //! Bounded paginated history traversal and restore-as-new-mutation planning.
 
 use hfdrive_core::format::{
-    ChangeKind, CommitV1, DisplayMetadata, ItemChange, ItemKind, FORMAT_NAME, SCHEMA_VERSION,
+    ChangeKind, CommitV1, DisplayMetadata, FORMAT_NAME, ItemChange, ItemKind, SCHEMA_VERSION,
 };
 use hfdrive_core::history::{
-    history_page, plan_restore, CommitSource, HistoryCursor, HistoryError, HistoryOptions,
-    InvalidCursor, RestoreSpec,
+    CommitSource, HistoryCursor, HistoryError, HistoryOptions, InvalidCursor, RestoreSpec,
+    history_page, plan_restore,
 };
 use hfdrive_core::ids::{CommitId, ItemId, OperationId, UploadId, VersionId, WorkspaceId};
 use hfdrive_core::reconcile::{
@@ -116,7 +116,11 @@ fn history_pages_are_bounded_and_resumable() {
     let head = Some(commit_id(6));
 
     // Full walk in pages of two: newest first, cursors resume exactly.
-    let options = HistoryOptions { filter: None, page_limit: 2, max_loads_per_page: 1024 };
+    let options = HistoryOptions {
+        filter: None,
+        page_limit: 2,
+        max_loads_per_page: 1024,
+    };
     let page1 = block_on(history_page(&mut source, head, None, &options)).unwrap();
     assert_eq!(page1.entries.len(), 2);
     assert_eq!(page1.entries[0].commit_id, commit_id(6));
@@ -126,15 +130,26 @@ fn history_pages_are_bounded_and_resumable() {
 
     let page2 = block_on(history_page(&mut source, head, Some(cursor), &options)).unwrap();
     assert_eq!(
-        page2.entries.iter().map(|c| c.commit_id).collect::<Vec<_>>(),
+        page2
+            .entries
+            .iter()
+            .map(|c| c.commit_id)
+            .collect::<Vec<_>>(),
         vec![commit_id(4), commit_id(3)]
     );
     let page3 = block_on(history_page(&mut source, head, page2.next_cursor, &options)).unwrap();
     assert_eq!(
-        page3.entries.iter().map(|c| c.commit_id).collect::<Vec<_>>(),
+        page3
+            .entries
+            .iter()
+            .map(|c| c.commit_id)
+            .collect::<Vec<_>>(),
         vec![commit_id(2), commit_id(1)]
     );
-    assert!(page3.next_cursor.is_none(), "the walk ends at the initial commit");
+    assert!(
+        page3.next_cursor.is_none(),
+        "the walk ends at the initial commit"
+    );
 
     // Item filter returns only matching commits, still bounded and ordered.
     let options = HistoryOptions {
@@ -150,9 +165,17 @@ fn history_pages_are_bounded_and_resumable() {
     assert!(page.next_cursor.is_none());
 
     // A tiny load budget returns a resumable cursor even for an empty page.
-    let options = HistoryOptions { filter: None, page_limit: 10, max_loads_per_page: 1 };
+    let options = HistoryOptions {
+        filter: None,
+        page_limit: 10,
+        max_loads_per_page: 1,
+    };
     let page = block_on(history_page(&mut source, head, None, &options)).unwrap();
-    assert_eq!(page.entries.len(), 1, "the first commit is loaded and returned");
+    assert_eq!(
+        page.entries.len(),
+        1,
+        "the first commit is loaded and returned"
+    );
     let cursor = page.next_cursor.expect("budget exhausted resumes later");
     let page = block_on(history_page(&mut source, head, Some(cursor), &options)).unwrap();
     assert_eq!(page.entries.len(), 1);
@@ -167,12 +190,20 @@ fn history_rejects_bad_cursors_missing_commits_and_cycles() {
     assert!(HistoryCursor::decode("x1-00000000-0000-0000-0000-000000000005").is_err());
     assert!(HistoryCursor::decode("h1-00000000000000000000000000000005").is_err());
     assert!(HistoryCursor::decode("h1-00000000-0000-0000-0000-00000000000A").is_err());
-    assert!(matches!(HistoryCursor::decode("h1-zzz"), Err(InvalidCursor)));
+    assert!(matches!(
+        HistoryCursor::decode("h1-zzz"),
+        Err(InvalidCursor)
+    ));
 
     // Missing intermediate commit is an error, never a silent stop.
     let mut source = MemCommits(BTreeMap::new());
     let options = HistoryOptions::default();
-    let result = block_on(history_page(&mut source, Some(commit_id(1)), None, &options));
+    let result = block_on(history_page(
+        &mut source,
+        Some(commit_id(1)),
+        None,
+        &options,
+    ));
     match result {
         Err(HistoryError::MissingCommit(id)) => assert_eq!(id, commit_id(1)),
         other => panic!("expected MissingCommit, got {other:?}"),
@@ -180,12 +211,25 @@ fn history_rejects_bad_cursors_missing_commits_and_cycles() {
 
     // A parent cycle is detected instead of walked forever.
     let mut commits = BTreeMap::new();
-    let c1 = commit(1, Some(commit_id(2)), vec![change(0xAAAA, ChangeKind::Content)]);
-    let c2 = commit(2, Some(commit_id(1)), vec![change(0xAAAA, ChangeKind::Content)]);
+    let c1 = commit(
+        1,
+        Some(commit_id(2)),
+        vec![change(0xAAAA, ChangeKind::Content)],
+    );
+    let c2 = commit(
+        2,
+        Some(commit_id(1)),
+        vec![change(0xAAAA, ChangeKind::Content)],
+    );
     commits.insert(c1.commit_id, c1);
     commits.insert(c2.commit_id, c2);
     let mut source = MemCommits(commits);
-    let result = block_on(history_page(&mut source, Some(commit_id(1)), None, &options));
+    let result = block_on(history_page(
+        &mut source,
+        Some(commit_id(1)),
+        None,
+        &options,
+    ));
     match result {
         Err(HistoryError::CorruptAncestry(_)) => {}
         other => panic!("expected CorruptAncestry, got {other:?}"),
@@ -261,8 +305,15 @@ fn restore_is_a_new_mutation_over_the_latest_state() {
     assert_eq!(restore_op.record.item_id, uid(0xAAAA));
     assert_eq!(restore_op.record.content_version_id, Some(ver(1)));
     assert_eq!(restore_op.record.item_revision, op(0x0001));
-    assert_eq!(restore_op.old_revision, Some(op(0x3000)), "the latest revision is superseded, not rewound");
-    assert!(plan.versions.is_empty(), "the historical version record already exists");
+    assert_eq!(
+        restore_op.old_revision,
+        Some(op(0x3000)),
+        "the latest revision is superseded, not rewound"
+    );
+    assert!(
+        plan.versions.is_empty(),
+        "the historical version record already exists"
+    );
     assert!(
         plan.operation_ids.contains(&op(0x0001)),
         "the restore operation is searchable in committed ancestry"
@@ -277,10 +328,7 @@ fn restore_is_a_new_mutation_over_the_latest_state() {
         Some(digest(1)),
         "the restored payload is the historical one"
     );
-    assert_eq!(
-        plan.intents[0].outcome,
-        IntentOutcomeKind::Published
-    );
+    assert_eq!(plan.intents[0].outcome, IntentOutcomeKind::Published);
 
     // Restoring the version already bound is a no-op convergence.
     let plan = plan_restore(
@@ -331,7 +379,11 @@ fn restore_of_deleted_item_with_occupied_name_gets_a_stable_conflict_name() {
     let restored = &plan.remote_ops[0];
     assert_eq!(restored.change, ChangeKind::Undelete);
     assert!(!restored.record.deleted);
-    assert!(restored.record.name.starts_with("report (conflict "), "{}", restored.record.name);
+    assert!(
+        restored.record.name.starts_with("report (conflict "),
+        "{}",
+        restored.record.name
+    );
     assert_eq!(restored.record.content_version_id, Some(ver(1)));
     let collision = plan
         .conflicts
@@ -344,7 +396,10 @@ fn restore_of_deleted_item_with_occupied_name_gets_a_stable_conflict_name() {
     let mut ids = DeterministicIds::new(NS);
     let again = plan_restore(ws(), ReconcileMode::Writable, &current, &spec, &mut ids).unwrap();
     assert_eq!(again.remote_ops[0].record.name, restored.record.name);
-    assert_eq!(again.conflicts[0].conflict_id, plan.conflicts[0].conflict_id);
+    assert_eq!(
+        again.conflicts[0].conflict_id,
+        plan.conflicts[0].conflict_id
+    );
 }
 
 #[test]

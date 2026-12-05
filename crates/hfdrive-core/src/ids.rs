@@ -51,8 +51,22 @@ macro_rules! identifier {
     )+};
 }
 
-identifier!(ConnectionId, WorkspaceId, ItemId, VersionId, OperationId, CommitId,
-    GenerationId, DeviceId, UploadId, SnapshotId, TransferId, ActionId, SetupId, ConflictId);
+identifier!(
+    ConnectionId,
+    WorkspaceId,
+    ItemId,
+    VersionId,
+    OperationId,
+    CommitId,
+    GenerationId,
+    DeviceId,
+    UploadId,
+    SnapshotId,
+    TransferId,
+    ActionId,
+    SetupId,
+    ConflictId
+);
 
 /// Stable credential partition; namespace display names never select an account.
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -66,21 +80,31 @@ impl AccountKey {
         digest.update(subject.as_bytes());
         Self(digest.finalize().into())
     }
-    pub const fn as_bytes(&self) -> &[u8; 32] { &self.0 }
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 impl fmt::Display for AccountKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0 { write!(f, "{byte:02x}")?; }
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
         Ok(())
     }
 }
 impl fmt::Debug for AccountKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::Display::fmt(self, f) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
 }
 impl FromStr for AccountKey {
     type Err = InvalidId;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        if value.len() != 64
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
             return Err(InvalidId);
         }
         let mut bytes = [0; 32];
@@ -107,7 +131,9 @@ where
 {
     struct ParseId<T>(std::marker::PhantomData<T>);
     impl<'de, T: FromStr> serde::de::Visitor<'de> for ParseId<T>
-    where T::Err: fmt::Display {
+    where
+        T::Err: fmt::Display,
+    {
         type Value = T;
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
             formatter.write_str("a canonical HF Drive identifier")
