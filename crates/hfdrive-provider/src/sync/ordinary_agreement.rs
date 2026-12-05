@@ -251,6 +251,74 @@ pub(crate) fn decode_work(row: &PathAgreementWorkRow) -> Result<AgreementWork, O
     })
 }
 
+/// The settled deletion state of one record: agreed deleted with no pending
+/// transition of its own. A record with a pending transition is never settled,
+/// whatever its agreed state.
+fn settled_deletion(record: &PathAgreement) -> Option<&AgreedDeletion> {
+    if record.pending.is_some() {
+        return None;
+    }
+    match &record.agreed {
+        AgreedState::Deleted(deletion) => Some(deletion),
+        AgreedState::Present(_) => None,
+    }
+}
+
+/// True when the stored mirror is this device's validated local settlement of
+/// exactly the shared record now re-read: one local record step past the
+/// shared revision, still bound to that record object's strong validator,
+/// carrying the settled deletion of the shared record's exact item and no
+/// pending transition. Only a removal is ever settled this way: the shared
+/// record's pending transition must be the Delete or RenameCleanup this
+/// settlement retires (under its own durable operation identity), or the
+/// record must be the historical Present agreement a committed tombstone or
+/// move retired. An Adopt, Publish or Restore pending record is never covered
+/// — its transition is never suppressed — and a shared record that moved to a
+/// different revision, validator, item or operation is never claimed either.
+fn local_settlement_of(
+    stored: &AgreementWork,
+    shared: &PathAgreement,
+    shared_etag: Option<&str>,
+) -> bool {
+    if stored.record.revision != shared.revision.saturating_add(1) {
+        return false;
+    }
+    // The settlement is bound to the unchanged strong validator of the exact
+    // shared record object. The production read-only native record path
+    // carries no validator at all ("none is ever fabricated"), and there the
+    // exact record content below is the equally narrow durable proof: the same
+    // revision step, the same settled shape, the same item and the same
+    // retired operation identity. Anything else — a changed validator, or
+    // mixed presence as a transport starts or stops reporting one — falls back
+    // to the shared evidence; its pending transition is never suppressed by an
+    // unbound mirror row.
+    match (stored.etag.as_deref(), shared_etag) {
+        (Some(bound), Some(observed)) if bound == observed => {}
+        (None, None) => {}
+        _ => return false,
+    }
+    let Some(deletion) = settled_deletion(&stored.record) else {
+        return false;
+    };
+    let AgreedState::Present(content) = &shared.agreed else {
+        return false;
+    };
+    if deletion.item_id != content.item_id {
+        return false;
+    }
+    match shared.pending.as_ref() {
+        Some(pending) => {
+            matches!(
+                pending.kind,
+                TransitionKind::Delete | TransitionKind::RenameCleanup
+            ) && deletion.revision == pending.operation_id
+        }
+        // A historical Present agreement settles under the committed proof's
+        // operation, which the shared record alone cannot reconstruct.
+        None => true,
+    }
+}
+
 /// Loads the agreement of one exact path from the shared remote record and
 /// re-mirrors it locally. Decisions are never made against a stale mirror:
 /// the shared record is the truth and the local row is a cache (plus this
@@ -282,6 +350,39 @@ pub(crate) async fn load<R: RemoteOps>(
             None => Ok(None),
         };
     };
+    if let Some(existing) = &stored
+        && existing.row.revision > record.revision
+    {
+        // The local mirror stepped one revision past the shared record: only
+        // this device's own local settlement of a removal does that. While the
+        // shared record is unchanged — the same strong validator and the same
+        // revision the settlement was proved against — the settlement stands
+        // and survives every reload; the shared record's old pending record is
+        // never restored over it. A shared record that moved is never erased:
+        // its own state is followed without a mirror write (which could only
+        // move the mirror backwards) until it advances past the local row
+        // again.
+        let work = decode_work(existing)?;
+        work.record
+            .check_key_and_binding(path_agreement::entry_key(path).as_str(), binding)?;
+        return Ok(Some(
+            if local_settlement_of(&work, &record, etag.as_deref()) {
+                work
+            } else {
+                // The mirror cannot follow this shared record yet, so the row's
+                // evidence is never attached to it: staging of the row's own
+                // operation must not authorize or resume a different shared
+                // pending transition. The durable evidence stays in the row and is
+                // revalidated (and retired if unowned) once the mirror can follow
+                // the shared record again.
+                AgreementWork {
+                    record,
+                    etag,
+                    staging: None,
+                }
+            },
+        ));
+    }
     let staging = stored
         .as_ref()
         .and_then(|row| row.row.staging_json.clone())
@@ -394,6 +495,23 @@ pub(crate) async fn load<R: RemoteOps>(
                     state
                         .project_path_agreement_manual_action(row, existing.row.revision)
                         .await?;
+                } else if settled_deletion(&existing_work.record).is_some() {
+                    // The mirror row holds this device's local settlement of
+                    // the previous shared record while a peer rewrote the
+                    // record at the same revision. The mirror may only ever
+                    // advance its revision, so two different same-revision
+                    // records can never be merged here. A peer record that
+                    // carries no pending transition leaves the work counts
+                    // coherent as they stand and is followed as the truth; one
+                    // carrying work this settled row cannot count is failed
+                    // closed — its pending transition is never suppressed
+                    // behind a settled mirror row — and the mirror follows the
+                    // shared record forward again as soon as it advances past
+                    // the local row.
+                    if work.record.pending.is_none() {
+                        return Ok(Some(work));
+                    }
+                    return Err(OrdinaryError::Format);
                 } else {
                     let mut expected = work.record.clone();
                     if let Some(pending) = expected.pending.as_mut() {
@@ -764,9 +882,18 @@ pub(crate) async fn mirror_manual_action(
         work.etag.clone(),
         work.staging.as_ref(),
     )?;
-    let row = state
+    let row = match state
         .project_path_agreement_manual_action(row, work.record.revision)
-        .await?;
+        .await
+    {
+        Ok(row) => row,
+        // The mirror row moved underneath this projection (it may hold this
+        // device's local settlement a revision ahead of the shared record):
+        // the projection is moot this round and is re-decided against a fresh
+        // load, never forced onto the moved row.
+        Err(StateError::RevisionMismatch { .. }) => return Err(OrdinaryError::Stale),
+        Err(error) => return Err(error.into()),
+    };
     decode_work(&row)
 }
 
@@ -1271,6 +1398,48 @@ pub(crate) async fn settle_deleted<R: RemoteOps>(
         cancel,
     )
     .await
+}
+
+/// Settles one path as an agreed deletion **without any remote write**: the
+/// exact record the CAS settlement installs, mirrored locally by read-only
+/// connections whose direct observation and committed catalog already agree
+/// the path is gone. The mirror row steps one revision past the shared record
+/// and stays bound to that record's strong validator, so [`load`] preserves
+/// this settlement across every reload while the shared record is unchanged
+/// and never restores its old pending record over it; a shared record that
+/// moved is never erased. Writable connections keep using [`settle_deleted`].
+///
+/// Like [`settle_deleted`] this settles only the agreement revision the
+/// verification proved (the mirror update is CAS on that revision) and the
+/// settled transition's staged work retires with it.
+pub(crate) async fn settle_deleted_local(
+    state: &AccountStore,
+    connection: ConnectionId,
+    binding: &AgreementBinding,
+    path: &OrdinaryPath,
+    proved: &AgreementWork,
+    deletion: &AgreedDeletion,
+) -> Result<AgreementWork, OrdinaryError> {
+    let record = next_record(
+        Some(proved),
+        path,
+        binding,
+        AgreedState::Deleted(deletion.clone()),
+        None,
+    )?;
+    let row = row_for(connection, path, &record, proved.etag.clone(), None)?;
+    let row = match state
+        .update_path_agreement(row, proved.record.revision)
+        .await
+    {
+        Ok(row) => row,
+        Err(StateError::RevisionMismatch { .. }) => return Err(OrdinaryError::Stale),
+        Err(error) => return Err(error.into()),
+    };
+    // The staged work retires only after the settlement lands: a lost mirror
+    // CAS leaves the transition's durable source intact for the next proof.
+    retire_dropped_snapshot(state, connection, proved.staging.as_ref(), None).await;
+    decode_work(&row)
 }
 
 /// The candidate evidence of one staged ordinary transition.

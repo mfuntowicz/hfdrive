@@ -1363,21 +1363,40 @@ pub(crate) async fn collect_ordinary<R: RemoteOps>(
             // still outstanding, a settle not yet proven — stays pending.
             let settled = match load_agreement(ctx, path).await {
                 Ok(work) => {
-                    let work = match work {
-                        Some(work)
-                            if work.record.pending.as_ref().is_some_and(|pending| {
-                                matches!(
-                                    pending.kind,
-                                    TransitionKind::Delete | TransitionKind::RenameCleanup
-                                )
-                            }) =>
-                        {
-                            Some(
-                                revalidate_read_only_removal(ctx, path, &work, &committed_paths)
+                    // The directly observed absence plus the committed
+                    // tombstone settle the removal locally first — a read-only
+                    // device converges here without ever writing remotely.
+                    let work = match settle_read_only_removal(
+                        ctx,
+                        path,
+                        work.as_ref(),
+                        &committed_paths,
+                        complete,
+                    )
+                    .await?
+                    {
+                        Some(settled) => Some(settled),
+                        None => match work {
+                            Some(work)
+                                if work.record.pending.as_ref().is_some_and(|pending| {
+                                    matches!(
+                                        pending.kind,
+                                        TransitionKind::Delete | TransitionKind::RenameCleanup
+                                    )
+                                }) =>
+                            {
+                                Some(
+                                    revalidate_read_only_removal(
+                                        ctx,
+                                        path,
+                                        &work,
+                                        &committed_paths,
+                                    )
                                     .await?,
-                            )
-                        }
-                        work => work,
+                                )
+                            }
+                            work => work,
+                        },
                     };
                     match work.as_ref() {
                         Some(work) => {
@@ -1427,18 +1446,36 @@ pub(crate) async fn collect_ordinary<R: RemoteOps>(
                 }
                 Err(error) => return Err(error),
             };
-            let work = match work {
-                Some(work)
-                    if work.record.pending.as_ref().is_some_and(|pending| {
-                        matches!(
-                            pending.kind,
-                            TransitionKind::Delete | TransitionKind::RenameCleanup
+            // The directly observed absence plus the identity's committed
+            // tombstone or live move destination settle the removal locally
+            // first — a read-only device converges here without ever writing
+            // remotely. A listing gap alone settles nothing.
+            let work = match settle_read_only_removal(
+                ctx,
+                path,
+                work.as_ref(),
+                &committed_paths,
+                complete,
+            )
+            .await?
+            {
+                Some(settled) => Some(settled),
+                None => match work {
+                    Some(work)
+                        if work.record.pending.as_ref().is_some_and(|pending| {
+                            matches!(
+                                pending.kind,
+                                TransitionKind::Delete | TransitionKind::RenameCleanup
+                            )
+                        }) =>
+                    {
+                        Some(
+                            revalidate_read_only_removal(ctx, path, &work, &committed_paths)
+                                .await?,
                         )
-                    }) =>
-                {
-                    Some(revalidate_read_only_removal(ctx, path, &work, &committed_paths).await?)
-                }
-                work => work,
+                    }
+                    work => work,
+                },
             };
             let settled = work.is_some_and(|work| {
                 work.record.pending.is_none()
@@ -1633,17 +1670,30 @@ fn agreement_binds_committed(agreed: &AgreedState, committed: Option<&ItemState>
     }
 }
 
-/// The committed proof that retires a historical Present agreement at a path
-/// with no live catalog occupant. A tombstone at the old name does not hide a
-/// move: the same identity's live destination is the move proof. With no
-/// destination, only a tombstone of that exact identity is deletion proof.
+/// The committed proof that retires a Present agreement at a path with no
+/// live catalog occupant: a historical agreement, or one still carrying a
+/// pending removal (Delete, RenameCleanup) that this proof settles. A
+/// tombstone at the old name does not hide a move: the same identity's live
+/// destination is the move proof. With no destination, only a tombstone of
+/// that exact identity is deletion proof. A pending content transition is
+/// never retired by this proof — Adopt, Publish and Restore pendings stay
+/// authoritative — and a live occupant at the path hides nothing into a
+/// deletion.
 fn historical_agreement_deletion(
     path: &OrdinaryPath,
     work: &AgreementWork,
     committed: Option<&ItemState>,
     paths: &Occupancy,
 ) -> Option<AgreedDeletion> {
-    if work.record.pending.is_some() || committed.is_some_and(|state| !state.deleted) {
+    if committed.is_some_and(|state| !state.deleted) {
+        return None;
+    }
+    if work.record.pending.as_ref().is_some_and(|pending| {
+        !matches!(
+            pending.kind,
+            TransitionKind::Delete | TransitionKind::RenameCleanup
+        )
+    }) {
         return None;
     }
     let AgreedState::Present(content) = &work.record.agreed else {
@@ -1667,6 +1717,114 @@ fn historical_agreement_deletion(
     })
 }
 
+/// One read-only pass's proof that the exact ordinary key is absent: the
+/// complete inventory walked every key without listing it, or one direct
+/// native observation of the exact key found it gone. A gap in an incomplete
+/// listing is never absence, and an observation failure proves nothing.
+async fn read_only_absence_proved<R: RemoteOps>(
+    ctx: &OrdinaryContext<'_, R>,
+    path: &OrdinaryPath,
+    complete: bool,
+) -> bool {
+    if complete {
+        return true;
+    }
+    matches!(
+        ctx.remote.observe_ordinary_native(path, ctx.cancel).await,
+        Ok(None)
+    )
+}
+
+/// Settles one read-only device's removal agreement locally — no remote write
+/// at all — when both exact proofs are in: the ordinary key is observed absent
+/// and the committed catalog carries that exact item's tombstone, or the exact
+/// identity's live move destination. This is how a connection that may not CAS
+/// the shared record converges after another device committed the removal and
+/// stopped before agreement settlement: the shared record's old pending record
+/// stays untouched while the local mirror holds the settlement against its
+/// unchanged strong validator (see [`ordinary_agreement::load`]). Returns the
+/// settled work, or `None` while any proof is missing — a gap in an incomplete
+/// listing, an unproven absence or an unproven identity keeps the transition
+/// pending and never claims it current.
+async fn settle_read_only_removal<R: RemoteOps>(
+    ctx: &OrdinaryContext<'_, R>,
+    path: &OrdinaryPath,
+    work: Option<&AgreementWork>,
+    paths: &Occupancy,
+    complete: bool,
+) -> Result<Option<AgreementWork>, OrdinaryError> {
+    let Some(work) = work else {
+        return Ok(None);
+    };
+    let Some(proof) = historical_agreement_deletion(path, work, paths.get(path), paths) else {
+        return Ok(None);
+    };
+    if !read_only_absence_proved(ctx, path, complete).await {
+        return Ok(None);
+    }
+    // A pending removal settles under its own durable operation identity —
+    // exactly the record the writable CAS settlement installs. A historical
+    // Present agreement settles under the committed proof's operation.
+    let deletion = match work.record.pending.as_ref() {
+        Some(pending) => AgreedDeletion {
+            item_id: proof.item_id,
+            revision: pending.operation_id,
+        },
+        None => proof,
+    };
+    match ordinary_agreement::settle_deleted_local(
+        ctx.state,
+        ctx.connection,
+        &ctx.binding,
+        path,
+        work,
+        &deletion,
+    )
+    .await
+    {
+        // A concurrent local writer advanced the mirror underneath this
+        // settlement: it settles nothing this round and is re-proven next.
+        Err(OrdinaryError::Stale) => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+/// Settles one proved deletion at a path: a writable connection installs the
+/// settled record in the shared agreement by CAS, a read-only one settles its
+/// own mirror alone — never a remote write. Both install the exact same
+/// settled record under the same durable identities, so a later settlement by
+/// the other kind of connection meets it byte for byte.
+async fn settle_proved_deletion<R: RemoteOps>(
+    ctx: &OrdinaryContext<'_, R>,
+    path: &OrdinaryPath,
+    work: &AgreementWork,
+    deletion: &AgreedDeletion,
+) -> Result<AgreementWork, OrdinaryError> {
+    if ctx.writable {
+        ordinary_agreement::settle_deleted(
+            ctx.state,
+            ctx.remote,
+            ctx.connection,
+            &ctx.binding,
+            path,
+            work,
+            deletion,
+            ctx.cancel,
+        )
+        .await
+    } else {
+        ordinary_agreement::settle_deleted_local(
+            ctx.state,
+            ctx.connection,
+            &ctx.binding,
+            path,
+            work,
+            deletion,
+        )
+        .await
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn step_present<R: RemoteOps>(
     ctx: &OrdinaryContext<'_, R>,
@@ -1688,18 +1846,7 @@ async fn step_present<R: RemoteOps>(
         .and_then(|work| historical_agreement_deletion(path, work, committed.as_ref(), paths));
     if let Some(deletion) = historical_deletion {
         let current = work.as_ref().ok_or(OrdinaryError::Format)?;
-        match ordinary_agreement::settle_deleted(
-            ctx.state,
-            ctx.remote,
-            ctx.connection,
-            &ctx.binding,
-            path,
-            current,
-            &deletion,
-            ctx.cancel,
-        )
-        .await
-        {
+        match settle_proved_deletion(ctx, path, current, &deletion).await {
             Ok(settled) => work = Some(settled),
             Err(OrdinaryError::Stale) => {
                 overlay.drift += 1;
@@ -1875,18 +2022,7 @@ async fn step_absent<R: RemoteOps>(
                 historical_agreement_deletion(path, work, committed.as_ref(), paths)
         {
             overlay.guards.insert(path.clone(), None);
-            match ordinary_agreement::settle_deleted(
-                ctx.state,
-                ctx.remote,
-                ctx.connection,
-                &ctx.binding,
-                path,
-                work,
-                &deletion,
-                ctx.cancel,
-            )
-            .await
-            {
+            match settle_proved_deletion(ctx, path, work, &deletion).await {
                 Ok(_) => {}
                 Err(OrdinaryError::Stale) => overlay.drift += 1,
                 Err(error) => return Err(error),
@@ -2863,18 +2999,7 @@ async fn step_pending<R: RemoteOps>(
                                 item_id: agreed_item_id(&work.record.agreed),
                                 revision: pending.operation_id,
                             };
-                            match ordinary_agreement::settle_deleted(
-                                ctx.state,
-                                ctx.remote,
-                                ctx.connection,
-                                &ctx.binding,
-                                path,
-                                work,
-                                &deletion,
-                                ctx.cancel,
-                            )
-                            .await
-                            {
+                            match settle_proved_deletion(ctx, path, work, &deletion).await {
                                 Ok(_) => {}
                                 // A peer installed its own transition between
                                 // the proving observation and the CAS: its
@@ -3795,7 +3920,16 @@ async fn revalidate_read_only_removal<R: RemoteOps>(
     // revalidation starts. Withdraw the status projection before either
     // native request can block or fail; only complete positive proof below
     // may restore it.
-    ordinary_agreement::mirror_manual_action(ctx.state, ctx.connection, path, work, None).await?;
+    ordinary_agreement::mirror_manual_action(ctx.state, ctx.connection, path, work, None)
+        .await
+        .or_else(|error| match error {
+            // The mirror row holds this device's local settlement a revision
+            // ahead of this shared record: no projection can land on it, the
+            // path simply stays pending this round and nothing is claimed
+            // current.
+            OrdinaryError::Stale => Ok(work.clone()),
+            error => Err(error),
+        })?;
     let source_safe = match (&work.record.agreed, pending.evidence.destination.as_ref()) {
         (AgreedState::Present(content), Some(expected))
             if expected.size == content.size && expected.sha256 == content.sha256 =>
@@ -3822,7 +3956,14 @@ async fn revalidate_read_only_removal<R: RemoteOps>(
     } else {
         false
     };
-    update_cleanup_instruction(ctx, path, work, pending, source_safe && destination_safe).await
+    update_cleanup_instruction(ctx, path, work, pending, source_safe && destination_safe)
+        .await
+        .or_else(|error| match error {
+            // As above: a mirror row ahead of this shared record takes no
+            // projection and the path stays pending, never current.
+            OrdinaryError::Stale => Ok(work.clone()),
+            error => Err(error),
+        })
 }
 
 /// The cleanup target still holds bytes. An unchanged old name awaiting
@@ -5259,6 +5400,7 @@ mod tests {
         drop_next: AtomicBool,
         race_next: AtomicBool,
         no_supplemental: AtomicBool,
+        no_record_validators: AtomicBool,
         fail_list_followup: AtomicBool,
         cancel_list_followup: AtomicBool,
         delete_on_observe: Mutex<BTreeSet<String>>,
@@ -5338,6 +5480,13 @@ mod tests {
         /// read-only listing and control records keep working.
         fn deny_supplemental(&self) {
             self.no_supplemental.store(true, Ordering::SeqCst);
+        }
+
+        /// Record reads answer like the production native bounded record path
+        /// for read-only connections: the body arrives with no strong
+        /// validator at all, and none is ever fabricated.
+        fn deny_record_validators(&self) {
+            self.no_record_validators.store(true, Ordering::SeqCst);
         }
 
         /// The listing transport fails on every page after the first: the
@@ -6054,10 +6203,12 @@ mod tests {
                 .get(&key)
                 .map(|(bytes, etag)| SyncRecord {
                     bytes: bytes.clone(),
-                    validator: Some(
-                        OpaqueEtag::new(etag.clone())
-                            .map_err(|_| RemoteError::InvalidResponse)
-                            .unwrap(),
+                    validator: (!self.bucket.no_record_validators.load(Ordering::SeqCst)).then(
+                        || {
+                            OpaqueEtag::new(etag.clone())
+                                .map_err(|_| RemoteError::InvalidResponse)
+                                .unwrap()
+                        },
                     ),
                 }))
         }
@@ -14549,6 +14700,938 @@ mod tests {
             .bytes;
         assert_eq!(shared_before, shared_after);
         assert_eq!(remote.bucket.writes().len(), writes_before);
+        fixture_a.state.close().await.unwrap();
+        fixture_b.state.close().await.unwrap();
+    }
+
+    /// Finding 12 regression (Delete, complete-listing absence): the writer
+    /// committed the tombstone and stopped before agreement settlement, so the
+    /// shared record still carries its pending Delete. A read-only device
+    /// settles the removal in its own mirror — zero remote writes, zero drift
+    /// and zero pending work — and the settlement survives later rounds and
+    /// reloads although the shared record still carries the old pending.
+    #[tokio::test]
+    async fn read_only_settles_committed_delete_tombstone_without_remote_writes() {
+        let workspace = hfdrive_core::ids::WorkspaceId::new();
+        let root_item = ItemId::new();
+        let fixture_a = device_fixture(workspace, root_item).await;
+        let fixture_b = device_fixture(workspace, root_item).await;
+        let remote = EngineRemote::default();
+        let scheduler = Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let root = view(vec![root_state(root_item)]);
+        let ctx_a = context(&fixture_a, &remote, &scheduler, &cancel, true);
+        let committed = adopt(&fixture_a, &ctx_a, &remote, &root, "gone.txt", b"bye!").await;
+
+        // The Hub-side removal reconciles to its tombstone; the writer stops
+        // immediately after the tombstone commit, before any settlement.
+        remote.bucket.direct_delete("gone.txt");
+        let tomb = collect_ordinary(&ctx_a, &committed).await.unwrap();
+        assert!(tomb.ops.iter().any(|op| op.record.deleted));
+        let committed = apply_ops(&committed, &tomb.ops, &tomb.versions).unwrap();
+        let old_path = path("gone.txt");
+        let shared_before = remote
+            .read_sync_record(&old_path, &cancel)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes;
+        assert!(
+            hfdrive_core::path_agreement::from_bytes(&shared_before)
+                .unwrap()
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.kind == TransitionKind::Delete),
+            "the writer stopped before agreement settlement"
+        );
+
+        // The complete listing walks every key without listing the exact key:
+        // its absence is proved, and the committed tombstone of that exact
+        // item is the deletion proof.
+        let read_only = context(&fixture_b, &remote, &scheduler, &cancel, false);
+        let writes_before = remote.bucket.writes().len();
+        let overlay = collect_ordinary(&read_only, &committed).await.unwrap();
+        assert!(overlay.complete_inventory);
+        assert_eq!(overlay.drift, 0, "the settled removal never drifts");
+        assert!(
+            overlay.ops.is_empty(),
+            "read-only rounds never plan remote mutations"
+        );
+        assert_eq!(
+            remote.bucket.writes().len(),
+            writes_before,
+            "zero remote writes"
+        );
+        assert_eq!(
+            remote
+                .read_sync_record(&old_path, &cancel)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes,
+            shared_before,
+            "the shared record is never rewritten"
+        );
+
+        // The local agreement settled and its pending work is gone.
+        let local = agreement(&fixture_b, &old_path).await.unwrap();
+        assert!(
+            local.pending.is_none(),
+            "the pending removal settles locally"
+        );
+        assert!(matches!(local.agreed, AgreedState::Deleted(_)));
+        assert_eq!(
+            fixture_b
+                .account
+                .work_counts(fixture_b.connection)
+                .await
+                .unwrap()
+                .pending_files,
+            0,
+            "no pending work remains"
+        );
+
+        // Stable convergence: the next round and the next load keep the
+        // settlement although the shared record still carries the old pending.
+        let again = collect_ordinary(&read_only, &committed).await.unwrap();
+        assert_eq!(again.drift, 0, "convergence is stable on the next round");
+        let loaded = ordinary_agreement::load(
+            read_only.state,
+            read_only.remote,
+            read_only.connection,
+            &read_only.binding,
+            &old_path,
+            read_only.cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(loaded.record.pending.is_none());
+        assert!(matches!(loaded.record.agreed, AgreedState::Deleted(_)));
+        assert_eq!(
+            fixture_b
+                .account
+                .work_counts(fixture_b.connection)
+                .await
+                .unwrap()
+                .pending_files,
+            0
+        );
+        assert_eq!(remote.bucket.writes().len(), writes_before);
+
+        // A writable peer settling the very same removal installs exactly the
+        // record the local settlement already holds: the mirror refreshes its
+        // validator without any error and stays settled and counted.
+        let settle = collect_ordinary(&ctx_a, &committed).await.unwrap();
+        assert!(settle.ops.is_empty());
+        let loaded = ordinary_agreement::load(
+            read_only.state,
+            read_only.remote,
+            read_only.connection,
+            &read_only.binding,
+            &old_path,
+            read_only.cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(loaded.record.pending.is_none());
+        assert!(matches!(loaded.record.agreed, AgreedState::Deleted(_)));
+        assert_eq!(
+            fixture_b
+                .account
+                .work_counts(fixture_b.connection)
+                .await
+                .unwrap()
+                .pending_files,
+            0
+        );
+        let again = collect_ordinary(&read_only, &committed).await.unwrap();
+        assert_eq!(again.drift, 0);
+        fixture_a.state.close().await.unwrap();
+        fixture_b.state.close().await.unwrap();
+    }
+
+    /// Finding 12 regression (RenameCleanup, incomplete-listing/direct-
+    /// observation absence): a gap in the incomplete listing never settles the
+    /// removal, but once one direct native observation of the exact old name
+    /// finds it gone — with the exact identity live at its committed move
+    /// destination — the read-only device settles the cleanup in its own
+    /// mirror with zero remote writes, stably across rounds and reloads.
+    #[tokio::test]
+    async fn read_only_settles_rename_cleanup_after_direct_observation_only() {
+        let workspace = hfdrive_core::ids::WorkspaceId::new();
+        let root_item = ItemId::new();
+        let fixture_a = device_fixture(workspace, root_item).await;
+        let fixture_b = device_fixture(workspace, root_item).await;
+        let remote = EngineRemote::default();
+        let scheduler = Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let root = view(vec![root_state(root_item)]);
+        let ctx_a = context(&fixture_a, &remote, &scheduler, &cancel, true);
+        let committed = adopt(&fixture_a, &ctx_a, &remote, &root, "docs/old.txt", b"old!").await;
+        let docs_id = state_at(&committed, root_item, "docs").item_id;
+        let item = state_at(&committed, root_item, "docs/old.txt");
+        let version = item.content_version_id.unwrap();
+        let object = seed_payload(&remote.bucket, b"old!");
+        seed_version(&remote.bucket, workspace, version, &object, "docs/old.txt");
+
+        // The rename publishes the safe new name and records the old name's
+        // cleanup; the writer stops immediately after the move commit.
+        let op = OperationId::new();
+        let plan = plan_for(
+            workspace,
+            vec![RemoteOp {
+                record: ItemRecord {
+                    item_id: item.item_id,
+                    parent_id: Some(docs_id),
+                    name: "new.txt".to_owned(),
+                    kind: ItemKind::File,
+                    item_revision: op,
+                    content_version_id: Some(version),
+                    deleted: false,
+                    content_operation: item.content_operation,
+                    location_operation: op,
+                    deletion_operation: None,
+                },
+                change: ChangeKind::Location,
+                old_revision: None,
+            }],
+            vec![planned_version(version, object, "new.txt")],
+        );
+        publish_ordinary(
+            &ctx_a,
+            &committed,
+            &plan.remote_ops,
+            &plan.versions,
+            &OrdinaryOverlay::default(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let committed = apply_ops(&committed, &plan.remote_ops, &plan.versions).unwrap();
+        // The move committed. The destination's publication settles against
+        // that committed catalog, while the old name's cleanup cannot settle
+        // while its bytes still hold the source: the shared record keeps the
+        // pending RenameCleanup exactly as a writer stopped before settlement
+        // leaves it.
+        let settle = collect_ordinary(&ctx_a, &committed).await.unwrap();
+        assert!(
+            settle.ops.is_empty(),
+            "the move commit plans nothing further"
+        );
+        let old_path = path("docs/old.txt");
+        let shared_before = remote
+            .read_sync_record(&old_path, &cancel)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes;
+        assert!(
+            hfdrive_core::path_agreement::from_bytes(&shared_before)
+                .unwrap()
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.kind == TransitionKind::RenameCleanup),
+            "the writer stopped before agreement settlement"
+        );
+
+        // The read-only device observes the old name while it is still
+        // listed: its mirror learns the pending removal.
+        let read_only = context(&fixture_b, &remote, &scheduler, &cancel, false);
+        let writes_before = remote.bucket.writes().len();
+        let learning = collect_ordinary(&read_only, &committed).await.unwrap();
+        assert!(learning.drift >= 1, "the pending removal is not current");
+        assert!(
+            agreement(&fixture_b, &old_path)
+                .await
+                .unwrap()
+                .pending
+                .is_some()
+        );
+
+        // The old name is hidden from the listing and the walk fails after its
+        // first page: the gap proves nothing and never settles the removal.
+        // The seeded directory entries only pad the walk past page one.
+        remote.bucket.hide("docs/old.txt");
+        remote.bucket.seed_directory("filler-a/");
+        remote.bucket.seed_directory("filler-b/");
+        remote.bucket.fail_listing_after_first_page();
+        let overlay = collect_ordinary(&read_only, &committed).await.unwrap();
+        assert!(!overlay.complete_inventory);
+        assert!(overlay.drift >= 1, "a listing gap never settles a removal");
+        assert!(
+            agreement(&fixture_b, &old_path)
+                .await
+                .unwrap()
+                .pending
+                .is_some(),
+            "the removal stays pending behind the gap"
+        );
+        assert_eq!(
+            fixture_b
+                .account
+                .work_counts(fixture_b.connection)
+                .await
+                .unwrap()
+                .pending_files,
+            1
+        );
+
+        // The user removes the old name. The listing stays incomplete, so
+        // only one direct native observation proves the exact key absent; the
+        // exact identity is live at its committed move destination.
+        remote.bucket.direct_delete("docs/old.txt");
+        let overlay = collect_ordinary(&read_only, &committed).await.unwrap();
+        assert!(!overlay.complete_inventory);
+        assert_eq!(overlay.drift, 0, "the directly proved removal settles");
+        assert!(overlay.ops.is_empty());
+        assert_eq!(
+            remote.bucket.writes().len(),
+            writes_before,
+            "zero remote writes"
+        );
+        assert_eq!(
+            remote
+                .read_sync_record(&old_path, &cancel)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes,
+            shared_before,
+            "the shared record is never rewritten"
+        );
+
+        // The local cleanup agreement settled and its pending work is gone.
+        let local = agreement(&fixture_b, &old_path).await.unwrap();
+        assert!(local.pending.is_none(), "the cleanup settles locally");
+        assert!(matches!(local.agreed, AgreedState::Deleted(_)));
+        assert_eq!(
+            fixture_b
+                .account
+                .work_counts(fixture_b.connection)
+                .await
+                .unwrap()
+                .pending_files,
+            0,
+            "no pending work remains"
+        );
+
+        // Stable convergence on a subsequent round and reload.
+        let again = collect_ordinary(&read_only, &committed).await.unwrap();
+        assert_eq!(again.drift, 0, "convergence is stable on the next round");
+        let loaded = ordinary_agreement::load(
+            read_only.state,
+            read_only.remote,
+            read_only.connection,
+            &read_only.binding,
+            &old_path,
+            read_only.cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(loaded.record.pending.is_none());
+        assert!(matches!(loaded.record.agreed, AgreedState::Deleted(_)));
+        assert_eq!(remote.bucket.writes().len(), writes_before);
+
+        // Settlement must not make this old name invisible to later shared
+        // work. The peer installs a same-revision content transition after
+        // the local settlement; the next read-only round must reload it and
+        // fail closed rather than skipping the settled row and claiming
+        // readiness. The peer's record remains untouched.
+        let decided = ordinary_agreement::load(
+            ctx_a.state,
+            ctx_a.remote,
+            ctx_a.connection,
+            &ctx_a.binding,
+            &old_path,
+            ctx_a.cancel,
+        )
+        .await
+        .unwrap();
+        ordinary_agreement::record_pending(
+            ctx_a.state,
+            ctx_a.remote,
+            ctx_a.connection,
+            &ctx_a.binding,
+            &old_path,
+            decided.as_ref(),
+            item.item_id,
+            TransitionKind::Adopt,
+            DesiredState::Content {
+                size: 4,
+                sha256: Sha256Digest::of(b"old!"),
+            },
+            TransitionEvidence {
+                candidate: None,
+                destination: None,
+            },
+            None,
+            None,
+            None,
+            ctx_a.cancel,
+        )
+        .await
+        .unwrap();
+        let writes_after_peer = remote.bucket.writes().len();
+        let error = collect_ordinary(&read_only, &committed).await.unwrap_err();
+        assert!(matches!(error, OrdinaryError::Format), "{error:?}");
+        assert_eq!(remote.bucket.writes().len(), writes_after_peer);
+        fixture_a.state.close().await.unwrap();
+        fixture_b.state.close().await.unwrap();
+    }
+
+    /// The removal proof never suppresses a content transition: a pending
+    /// Adopt (like Publish and Restore) at the path stays pending and
+    /// unsettled although the exact key is observed absent and the committed
+    /// catalog carries that exact item's tombstone.
+    #[tokio::test]
+    async fn read_only_removal_proof_never_settles_content_pendings() {
+        let workspace = hfdrive_core::ids::WorkspaceId::new();
+        let root_item = ItemId::new();
+        let fixture_a = device_fixture(workspace, root_item).await;
+        let fixture_b = device_fixture(workspace, root_item).await;
+        let remote = EngineRemote::default();
+        let scheduler = Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let root = view(vec![root_state(root_item)]);
+        let ctx_a = context(&fixture_a, &remote, &scheduler, &cancel, true);
+        let committed = adopt(&fixture_a, &ctx_a, &remote, &root, "x.txt", b"data").await;
+        let item = state_at(&committed, root_item, "x.txt");
+
+        // A content transition is recorded before its effects; the writer
+        // stops with its adoption in flight.
+        let decided = ordinary_agreement::load(
+            ctx_a.state,
+            ctx_a.remote,
+            ctx_a.connection,
+            &ctx_a.binding,
+            &path("x.txt"),
+            ctx_a.cancel,
+        )
+        .await
+        .unwrap();
+        ordinary_agreement::record_pending(
+            ctx_a.state,
+            ctx_a.remote,
+            ctx_a.connection,
+            &ctx_a.binding,
+            &path("x.txt"),
+            decided.as_ref(),
+            item.item_id,
+            TransitionKind::Adopt,
+            DesiredState::Content {
+                size: 4,
+                sha256: Sha256Digest::of(b"data"),
+            },
+            TransitionEvidence {
+                candidate: None,
+                destination: None,
+            },
+            None,
+            None,
+            None,
+            ctx_a.cancel,
+        )
+        .await
+        .unwrap();
+
+        // The Hub-side removal commits that exact item's tombstone.
+        let operation = OperationId::new();
+        let tombstone = RemoteOp {
+            record: ItemRecord {
+                deleted: true,
+                item_revision: operation,
+                deletion_operation: Some(operation),
+                ..item.to_record()
+            },
+            change: ChangeKind::Deletion,
+            old_revision: Some(item.item_revision),
+        };
+        let committed = apply_ops(&committed, std::slice::from_ref(&tombstone), &[]).unwrap();
+        remote.bucket.direct_delete("x.txt");
+
+        let read_only = context(&fixture_b, &remote, &scheduler, &cancel, false);
+        let writes_before = remote.bucket.writes().len();
+        let shared_before = remote
+            .read_sync_record(&path("x.txt"), &cancel)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes;
+        let overlay = collect_ordinary(&read_only, &committed).await.unwrap();
+        assert!(
+            overlay.drift >= 1,
+            "a content transition is never claimed current"
+        );
+        assert!(
+            agreement(&fixture_b, &path("x.txt"))
+                .await
+                .unwrap()
+                .pending
+                .is_some(),
+            "the removal proof never suppresses a content transition"
+        );
+        assert_eq!(remote.bucket.writes().len(), writes_before);
+        assert_eq!(
+            remote
+                .read_sync_record(&path("x.txt"), &cancel)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes,
+            shared_before,
+            "the shared record is never rewritten"
+        );
+        fixture_a.state.close().await.unwrap();
+        fixture_b.state.close().await.unwrap();
+    }
+
+    /// A local settlement can never hide new shared work: a peer record that
+    /// lands at the same revision carrying a pending transition is failed
+    /// closed — its transition is never suppressed behind a settled mirror
+    /// row that cannot count it — and the mirror follows the shared record
+    /// forward again as soon as it advances past the local row.
+    #[tokio::test]
+    async fn read_only_local_settlement_fails_closed_on_same_revision_peer_pending() {
+        let workspace = hfdrive_core::ids::WorkspaceId::new();
+        let root_item = ItemId::new();
+        let fixture_a = device_fixture(workspace, root_item).await;
+        let fixture_b = device_fixture(workspace, root_item).await;
+        let remote = EngineRemote::default();
+        let scheduler = Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let root = view(vec![root_state(root_item)]);
+        let ctx_a = context(&fixture_a, &remote, &scheduler, &cancel, true);
+        let committed = adopt(&fixture_a, &ctx_a, &remote, &root, "gone.txt", b"bye!").await;
+        let item = state_at(&committed, root_item, "gone.txt");
+        remote.bucket.direct_delete("gone.txt");
+        let tomb = collect_ordinary(&ctx_a, &committed).await.unwrap();
+        let committed = apply_ops(&committed, &tomb.ops, &tomb.versions).unwrap();
+        let old_path = path("gone.txt");
+        let read_only = context(&fixture_b, &remote, &scheduler, &cancel, false);
+        let settled = collect_ordinary(&read_only, &committed).await.unwrap();
+        assert_eq!(settled.drift, 0, "the local settlement starts converged");
+
+        // A peer installs a content transition at the exact revision the
+        // reader's local settlement occupies.
+        let decided = ordinary_agreement::load(
+            ctx_a.state,
+            ctx_a.remote,
+            ctx_a.connection,
+            &ctx_a.binding,
+            &old_path,
+            ctx_a.cancel,
+        )
+        .await
+        .unwrap();
+        ordinary_agreement::record_pending(
+            ctx_a.state,
+            ctx_a.remote,
+            ctx_a.connection,
+            &ctx_a.binding,
+            &old_path,
+            decided.as_ref(),
+            item.item_id,
+            TransitionKind::Adopt,
+            DesiredState::Content {
+                size: 4,
+                sha256: Sha256Digest::of(b"bye!"),
+            },
+            TransitionEvidence {
+                candidate: None,
+                destination: None,
+            },
+            None,
+            None,
+            None,
+            ctx_a.cancel,
+        )
+        .await
+        .unwrap();
+        let shared_after_peer = remote
+            .read_sync_record(&old_path, &cancel)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes;
+        let writes_before = remote.bucket.writes().len();
+
+        // The settled mirror row can neither follow the new work nor count
+        // it: the disagreement fails closed instead of projecting readiness.
+        let error = ordinary_agreement::load(
+            read_only.state,
+            read_only.remote,
+            read_only.connection,
+            &read_only.binding,
+            &old_path,
+            read_only.cancel,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, OrdinaryError::Format), "{error:?}");
+        let error = collect_ordinary(&read_only, &committed).await.unwrap_err();
+        assert!(matches!(error, OrdinaryError::Format), "{error:?}");
+        assert_eq!(
+            remote.bucket.writes().len(),
+            writes_before,
+            "zero remote writes"
+        );
+        assert_eq!(
+            remote
+                .read_sync_record(&old_path, &cancel)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes,
+            shared_after_peer,
+            "the peer's record is never erased"
+        );
+
+        // Recovery: the shared record advances past the local row and the
+        // mirror follows its evidence again — the peer's pending transition
+        // becomes visible and counted.
+        let decided = ordinary_agreement::load(
+            ctx_a.state,
+            ctx_a.remote,
+            ctx_a.connection,
+            &ctx_a.binding,
+            &old_path,
+            ctx_a.cancel,
+        )
+        .await
+        .unwrap();
+        ordinary_agreement::record_pending(
+            ctx_a.state,
+            ctx_a.remote,
+            ctx_a.connection,
+            &ctx_a.binding,
+            &old_path,
+            decided.as_ref(),
+            item.item_id,
+            TransitionKind::Publish,
+            DesiredState::Content {
+                size: 5,
+                sha256: Sha256Digest::of(b"re-do"),
+            },
+            TransitionEvidence {
+                candidate: None,
+                destination: None,
+            },
+            None,
+            None,
+            None,
+            ctx_a.cancel,
+        )
+        .await
+        .unwrap();
+        let loaded = ordinary_agreement::load(
+            read_only.state,
+            read_only.remote,
+            read_only.connection,
+            &read_only.binding,
+            &old_path,
+            read_only.cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            loaded.record.pending.is_some(),
+            "the peer's pending transition is followed, never suppressed"
+        );
+        assert!(
+            agreement(&fixture_b, &old_path)
+                .await
+                .unwrap()
+                .pending
+                .is_some()
+        );
+        assert_eq!(
+            fixture_b
+                .account
+                .work_counts(fixture_b.connection)
+                .await
+                .unwrap()
+                .pending_files,
+            1,
+            "the pending work is counted again"
+        );
+        assert!(
+            collect_ordinary(&read_only, &committed)
+                .await
+                .unwrap()
+                .drift
+                >= 1,
+            "a followed content transition is never claimed current"
+        );
+        fixture_a.state.close().await.unwrap();
+        fixture_b.state.close().await.unwrap();
+    }
+
+    /// An unbound row-ahead mirror never lends its row's staging to a
+    /// different shared record: the returned work carries no staging, so
+    /// nothing authorizes or resumes from stale evidence, and the shared
+    /// record's pending transition is never suppressed.
+    #[tokio::test]
+    async fn read_only_unbound_row_ahead_never_resumes_with_stale_staging() {
+        let workspace = hfdrive_core::ids::WorkspaceId::new();
+        let root_item = ItemId::new();
+        let fixture_a = device_fixture(workspace, root_item).await;
+        let fixture_b = device_fixture(workspace, root_item).await;
+        let remote = EngineRemote::default();
+        let scheduler = Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let root = view(vec![root_state(root_item)]);
+        let ctx_a = context(&fixture_a, &remote, &scheduler, &cancel, true);
+        let committed = adopt(&fixture_a, &ctx_a, &remote, &root, "gone.txt", b"bye!").await;
+        let item = state_at(&committed, root_item, "gone.txt");
+        let version = item.content_version_id.unwrap();
+        remote.bucket.direct_delete("gone.txt");
+        let tomb = collect_ordinary(&ctx_a, &committed).await.unwrap();
+        let committed = apply_ops(&committed, &tomb.ops, &tomb.versions).unwrap();
+        let old_path = path("gone.txt");
+        let read_only = context(&fixture_b, &remote, &scheduler, &cancel, false);
+        let settled = collect_ordinary(&read_only, &committed).await.unwrap();
+        assert_eq!(settled.drift, 0);
+
+        // Durable staging bound to a foreign operation sits on the settled
+        // row — the exact evidence that must never be lent to another record.
+        let stale = ordinary_agreement::staging(OperationId::new(), UploadId::new(), version);
+        let settled_work = ordinary_agreement::load(
+            read_only.state,
+            read_only.remote,
+            read_only.connection,
+            &read_only.binding,
+            &old_path,
+            read_only.cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        ordinary_agreement::record_staging(
+            read_only.state,
+            read_only.connection,
+            &old_path,
+            &settled_work,
+            &stale,
+        )
+        .await
+        .unwrap();
+
+        // The shared record object is rewritten — the same bytes under a
+        // fresh strong validator — voiding the settlement's binding.
+        let current = remote
+            .read_sync_record(&old_path, &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        remote
+            .write_sync_record(
+                &old_path,
+                OrdinaryGuard::Replace(
+                    current
+                        .validator
+                        .expect("the record object always carries its strong validator"),
+                ),
+                current.bytes,
+                &cancel,
+            )
+            .await
+            .unwrap();
+
+        // The shared record is the truth again — its pending transition is
+        // followed and never suppressed — but the row's stale staging is
+        // never attached to it and can neither authorize nor resume anything.
+        let loaded = ordinary_agreement::load(
+            read_only.state,
+            read_only.remote,
+            read_only.connection,
+            &read_only.binding,
+            &old_path,
+            read_only.cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            loaded.record.pending.is_some(),
+            "the shared pending transition is never suppressed"
+        );
+        assert!(
+            loaded.staging.is_none(),
+            "stale staging never authorizes or resumes another record"
+        );
+        let row = fixture_b
+            .account
+            .path_agreement(fixture_b.connection, old_path.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            ordinary_agreement::decode_work(&row)
+                .unwrap()
+                .staging
+                .is_some(),
+            "the durable evidence itself stays in the row"
+        );
+        // With no staging to resume from and an unproven settle, the path is
+        // never claimed current.
+        let overlay = collect_ordinary(&read_only, &committed).await.unwrap();
+        assert!(overlay.drift >= 1);
+        assert!(overlay.ops.is_empty());
+        fixture_a.state.close().await.unwrap();
+        fixture_b.state.close().await.unwrap();
+    }
+
+    /// The production read-only native record path carries no strong
+    /// validator at all, so the local settlement must survive validator-less
+    /// re-reads on its equally narrow proof — the exact record reconstruction
+    /// — and still converge with zero remote writes.
+    #[tokio::test]
+    async fn read_only_local_settlement_survives_validator_less_record_reads() {
+        let workspace = hfdrive_core::ids::WorkspaceId::new();
+        let root_item = ItemId::new();
+        let fixture_a = device_fixture(workspace, root_item).await;
+        let fixture_b = device_fixture(workspace, root_item).await;
+        let remote = EngineRemote::default();
+        let scheduler = Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let root = view(vec![root_state(root_item)]);
+        let ctx_a = context(&fixture_a, &remote, &scheduler, &cancel, true);
+        let committed = adopt(&fixture_a, &ctx_a, &remote, &root, "gone.txt", b"bye!").await;
+        remote.bucket.direct_delete("gone.txt");
+        let tomb = collect_ordinary(&ctx_a, &committed).await.unwrap();
+        let committed = apply_ops(&committed, &tomb.ops, &tomb.versions).unwrap();
+        let old_path = path("gone.txt");
+        let shared_before = remote
+            .read_sync_record(&old_path, &cancel)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes;
+
+        // Record reads answer like the production native bounded record path
+        // for read-only connections: the body arrives with no validator.
+        remote.bucket.deny_record_validators();
+        let read_only = context(&fixture_b, &remote, &scheduler, &cancel, false);
+        let writes_before = remote.bucket.writes().len();
+        let overlay = collect_ordinary(&read_only, &committed).await.unwrap();
+        assert_eq!(overlay.drift, 0, "the removal settles without a validator");
+        let loaded = ordinary_agreement::load(
+            read_only.state,
+            read_only.remote,
+            read_only.connection,
+            &read_only.binding,
+            &old_path,
+            read_only.cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            loaded.etag.is_none(),
+            "native record reads carry no validator"
+        );
+        assert!(loaded.record.pending.is_none());
+        assert!(matches!(loaded.record.agreed, AgreedState::Deleted(_)));
+        let again = collect_ordinary(&read_only, &committed).await.unwrap();
+        assert_eq!(
+            again.drift, 0,
+            "the settlement survives validator-less reloads"
+        );
+        assert_eq!(
+            fixture_b
+                .account
+                .work_counts(fixture_b.connection)
+                .await
+                .unwrap()
+                .pending_files,
+            0
+        );
+        assert_eq!(
+            remote.bucket.writes().len(),
+            writes_before,
+            "zero remote writes"
+        );
+        assert_eq!(
+            remote
+                .read_sync_record(&old_path, &cancel)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes,
+            shared_before,
+            "the shared record is never rewritten"
+        );
+        fixture_a.state.close().await.unwrap();
+        fixture_b.state.close().await.unwrap();
+    }
+
+    /// Mixed validator presence — a transport that starts or stops reporting
+    /// one — never re-binds a settlement: the unbound mirror falls back to the
+    /// shared evidence, its pending transition is followed and never claimed
+    /// current, and the durable settlement itself is never erased.
+    #[tokio::test]
+    async fn read_only_mixed_validator_presence_falls_back_to_shared_evidence() {
+        let workspace = hfdrive_core::ids::WorkspaceId::new();
+        let root_item = ItemId::new();
+        let fixture_a = device_fixture(workspace, root_item).await;
+        let fixture_b = device_fixture(workspace, root_item).await;
+        let remote = EngineRemote::default();
+        let scheduler = Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let root = view(vec![root_state(root_item)]);
+        let ctx_a = context(&fixture_a, &remote, &scheduler, &cancel, true);
+        let committed = adopt(&fixture_a, &ctx_a, &remote, &root, "gone.txt", b"bye!").await;
+        remote.bucket.direct_delete("gone.txt");
+        let tomb = collect_ordinary(&ctx_a, &committed).await.unwrap();
+        let committed = apply_ops(&committed, &tomb.ops, &tomb.versions).unwrap();
+        let old_path = path("gone.txt");
+        let read_only = context(&fixture_b, &remote, &scheduler, &cancel, false);
+        let settled = collect_ordinary(&read_only, &committed).await.unwrap();
+        assert_eq!(settled.drift, 0, "the settlement binds a validated record");
+
+        // The transport stops reporting validators: the stored strong
+        // validator can no longer be confirmed unchanged.
+        remote.bucket.deny_record_validators();
+        let writes_before = remote.bucket.writes().len();
+        let loaded = ordinary_agreement::load(
+            read_only.state,
+            read_only.remote,
+            read_only.connection,
+            &read_only.binding,
+            &old_path,
+            read_only.cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(loaded.etag.is_none());
+        assert!(
+            loaded.record.pending.is_some(),
+            "an unbound mirror follows the shared evidence, its pending never suppressed"
+        );
+        assert!(
+            loaded.staging.is_none(),
+            "an unbound mirror lends no evidence to another record"
+        );
+        // The durable settlement itself is never erased by the fallback.
+        let local = agreement(&fixture_b, &old_path).await.unwrap();
+        assert!(local.pending.is_none() && matches!(local.agreed, AgreedState::Deleted(_)));
+        let overlay = collect_ordinary(&read_only, &committed).await.unwrap();
+        assert!(
+            overlay.drift >= 1,
+            "mixed validator presence never claims the path current"
+        );
+        assert!(overlay.ops.is_empty());
+        assert_eq!(
+            remote.bucket.writes().len(),
+            writes_before,
+            "zero remote writes"
+        );
         fixture_a.state.close().await.unwrap();
         fixture_b.state.close().await.unwrap();
     }
