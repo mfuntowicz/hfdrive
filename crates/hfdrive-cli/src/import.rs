@@ -28,7 +28,9 @@ pub enum ImportRequestError {
     Identifiers,
     #[error("an import request selects between 1 and 100 source roots")]
     SourceCount,
-    #[error("source path must be absolute Windows syntax, shorter than 32767 UTF-16 units, and contain no control characters")]
+    #[error(
+        "source path must be absolute Windows syntax, shorter than 32767 UTF-16 units, and contain no control characters"
+    )]
     SourcePath,
     #[error("import target identity is incomplete")]
     Target,
@@ -42,7 +44,10 @@ pub enum ImportRequestError {
 
 fn request_path(request: Uuid) -> Result<PathBuf, ImportRequestError> {
     let root = default_state_root().map_err(ImportRequestError::State)?;
-    Ok(root.join("shell").join("requests").join(format!("{request}.json")))
+    Ok(root
+        .join("shell")
+        .join("requests")
+        .join(format!("{request}.json")))
 }
 
 fn nonempty(value: &str) -> bool {
@@ -54,7 +59,8 @@ pub fn load_request(request: Uuid) -> Result<ImportRequest, ImportRequestError> 
 }
 
 fn validate_source(source: &str) -> Result<(), ImportRequestError> {
-    if source.is_empty() || source.chars().any(char::is_control)
+    if source.is_empty()
+        || source.chars().any(char::is_control)
         || source.encode_utf16().count() >= MAX_PATH_CHARS
     {
         return Err(ImportRequestError::SourcePath);
@@ -73,10 +79,8 @@ fn validate_source(source: &str) -> Result<(), ImportRequestError> {
         path = extended;
     }
     let bytes = path.as_bytes();
-    let drive_absolute = bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && bytes[2] == b'\\';
+    let drive_absolute =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
     if !drive_absolute && !bytes.starts_with(br"\\") {
         return Err(ImportRequestError::SourcePath);
     }
@@ -98,7 +102,10 @@ fn load_request_path(path: &Path) -> Result<ImportRequest, ImportRequestError> {
     if shell.format != 1 {
         return Err(ImportRequestError::Format);
     }
-    if shell.operation_id.is_nil() || shell.import_id.is_nil() || shell.operation_id == shell.import_id {
+    if shell.operation_id.is_nil()
+        || shell.import_id.is_nil()
+        || shell.operation_id == shell.import_id
+    {
         return Err(ImportRequestError::Identifiers);
     }
     if shell.sources.is_empty() || shell.sources.len() > MAX_SOURCES {
@@ -108,8 +115,10 @@ fn load_request_path(path: &Path) -> Result<ImportRequest, ImportRequestError> {
         validate_source(source)?;
     }
     let target = &shell.target;
-    if !nonempty(&target.owner_id) || !nonempty(&target.owner_namespace)
-        || !nonempty(&target.bucket_id) || !nonempty(&target.bucket_name)
+    if !nonempty(&target.owner_id)
+        || !nonempty(&target.owner_namespace)
+        || !nonempty(&target.bucket_id)
+        || !nonempty(&target.bucket_name)
     {
         return Err(ImportRequestError::Target);
     }
@@ -139,7 +148,11 @@ mod tests {
     const IMPORT: &str = "550e8400-e29b-41d4-a716-446655440000";
 
     fn document(operation: &str, import: &str, sources: &[&str]) -> String {
-        let encoded = sources.iter().map(|source| format!("\"{}\"", source.replace('\\', "\\\\"))).collect::<Vec<_>>().join(",");
+        let encoded = sources
+            .iter()
+            .map(|source| format!("\"{}\"", source.replace('\\', "\\\\")))
+            .collect::<Vec<_>>()
+            .join(",");
         format!(
             "{{\"format\":1,\"operation_id\":\"{operation}\",\"import_id\":\"{import}\",\"target\":{{\"owner_kind\":\"personal\",\"owner_id\":\"owner\",\"owner_namespace\":\"alice\",\"bucket_id\":\"bucket\",\"bucket_name\":\"data\",\"visibility\":\"private\"}},\"sources\":[{encoded}]}}"
         )
@@ -149,7 +162,11 @@ mod tests {
     fn valid_request_maps_to_typed_import() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("request.json");
-        std::fs::write(&path, document(OPERATION, IMPORT, &["C:\\\\fixture\\\\hello.txt"])).unwrap();
+        std::fs::write(
+            &path,
+            document(OPERATION, IMPORT, &["C:\\\\fixture\\\\hello.txt"]),
+        )
+        .unwrap();
         let request = load_request_path(&path).unwrap();
         assert_eq!(request.operation_id.to_string(), OPERATION);
         assert_eq!(request.import_id.to_string(), IMPORT);
@@ -161,14 +178,34 @@ mod tests {
     fn invalid_ids_sources_and_target_are_rejected() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("request.json");
-        std::fs::write(&path, document(IMPORT, IMPORT, &["C:\\\\fixture\\\\hello.txt"])).unwrap();
-        assert!(matches!(load_request_path(&path), Err(ImportRequestError::Identifiers)));
+        std::fs::write(
+            &path,
+            document(IMPORT, IMPORT, &["C:\\\\fixture\\\\hello.txt"]),
+        )
+        .unwrap();
+        assert!(matches!(
+            load_request_path(&path),
+            Err(ImportRequestError::Identifiers)
+        ));
         std::fs::write(&path, document(OPERATION, IMPORT, &["relative.txt"])).unwrap();
-        assert!(matches!(load_request_path(&path), Err(ImportRequestError::SourcePath)));
+        assert!(matches!(
+            load_request_path(&path),
+            Err(ImportRequestError::SourcePath)
+        ));
         std::fs::write(&path, document(OPERATION, IMPORT, &[])).unwrap();
-        assert!(matches!(load_request_path(&path), Err(ImportRequestError::SourceCount)));
-        std::fs::write(&path, document(OPERATION, OPERATION, &["C:\\\\fixture\\\\hello.txt"])).unwrap();
-        assert!(matches!(load_request_path(&path), Err(ImportRequestError::Identifiers)));
+        assert!(matches!(
+            load_request_path(&path),
+            Err(ImportRequestError::SourceCount)
+        ));
+        std::fs::write(
+            &path,
+            document(OPERATION, OPERATION, &["C:\\\\fixture\\\\hello.txt"]),
+        )
+        .unwrap();
+        assert!(matches!(
+            load_request_path(&path),
+            Err(ImportRequestError::Identifiers)
+        ));
     }
 
     #[test]
@@ -186,10 +223,21 @@ mod tests {
     fn wrong_format_and_missing_file_are_rejected() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("request.json");
-        std::fs::write(&path, document(OPERATION, IMPORT, &["C:\\\\fixture\\\\hello.txt"]).replace("\"format\":1", "\"format\":2")).unwrap();
-        assert!(matches!(load_request_path(&path), Err(ImportRequestError::Format)));
+        std::fs::write(
+            &path,
+            document(OPERATION, IMPORT, &["C:\\\\fixture\\\\hello.txt"])
+                .replace("\"format\":1", "\"format\":2"),
+        )
+        .unwrap();
+        assert!(matches!(
+            load_request_path(&path),
+            Err(ImportRequestError::Format)
+        ));
         // A wrong format is rejected before any provider call.
         let missing = directory.path().join("missing.json");
-        assert!(matches!(load_request_path(&missing), Err(ImportRequestError::FileSize)));
+        assert!(matches!(
+            load_request_path(&missing),
+            Err(ImportRequestError::FileSize)
+        ));
     }
 }

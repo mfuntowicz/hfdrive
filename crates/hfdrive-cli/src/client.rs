@@ -1,4 +1,7 @@
-use hfdrive_protocol::{Body, Envelope, ProtocolCodecError, ProtocolError, Request, ResponseResult, read_envelope, write_envelope};
+use hfdrive_protocol::{
+    Body, Envelope, ProtocolCodecError, ProtocolError, Request, ResponseResult, read_envelope,
+    write_envelope,
+};
 use std::fmt;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
@@ -27,8 +30,14 @@ impl std::error::Error for ClientError {}
 
 /// Call only after OS-level server identity verification. This client has one
 /// outstanding command; an interrupted frame requires closing the connection.
-pub async fn call<S>(stream: &mut S, request: Request, cancel: &CancellationToken) -> Result<ResponseResult, ClientError>
-where S: AsyncRead + AsyncWrite + Unpin {
+pub async fn call<S>(
+    stream: &mut S,
+    request: Request,
+    cancel: &CancellationToken,
+) -> Result<ResponseResult, ClientError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let id = Uuid::new_v4();
     let method = request.method();
     let envelope = Envelope::request(id, request);
