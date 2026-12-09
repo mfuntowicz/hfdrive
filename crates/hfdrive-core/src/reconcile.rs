@@ -131,7 +131,7 @@ impl ItemState {
             }
             ItemKind::File => {
                 if self.content_version_id.is_none()
-                    || self.content_sha256.is_some() == false
+                    || !self.content_sha256.is_some()
                     || self.content_size.is_none()
                 {
                     return Err(ReconcileError::InvalidView("file without content binding"));
@@ -891,7 +891,7 @@ impl ReconcilePlan {
             current.push(op.clone());
         }
         if !current.is_empty() {
-            batches.push(make_batch(batches.len(), &mut current, &mut current_ops));
+            batches.push(make_batch(batches.len(), &mut current, &current_ops));
         }
         Ok(batches)
     }
@@ -953,16 +953,7 @@ pub fn reconcile(
     ids: &mut dyn IdSource,
 ) -> Result<ReconcilePlan, ReconcileError> {
     let local_map = apply_intents(input.base, input.remote, input.local)?;
-    let mut builder = Builder::new(
-        input.workspace_id,
-        input.mode,
-        input.base,
-        input.remote,
-        input.ntfs,
-        input.local,
-        ids,
-        local_map,
-    );
+    let mut builder = Builder::new(input, ids, local_map);
     builder.merge_all()?;
     builder.resolve_parents()?;
     builder.resolve_names()?;
@@ -1027,11 +1018,10 @@ fn apply_intents(
                     ));
                 }
                 state.validate_shape()?;
-                if let Some(digest) = state.content_sha256 {
-                    if !known_digests.contains(&digest) {
+                if let Some(digest) = state.content_sha256
+                    && !known_digests.contains(&digest) {
                         return Err(ReconcileError::MaterializationEchoMismatch);
                     }
-                }
                 map.insert(state.item_id, state.clone());
             }
             LocalChange::Create {
@@ -1210,13 +1200,12 @@ fn apply_intents(
                     collect_subtree(&map, intent.item_id, &mut subtree);
                 }
                 for id in subtree {
-                    if let Some(state) = map.get_mut(&id) {
-                        if !state.deleted {
+                    if let Some(state) = map.get_mut(&id)
+                        && !state.deleted {
                             state.deleted = true;
                             state.deletion_operation = Some(intent.operation_id);
                             state.item_revision = intent.operation_id;
                         }
-                    }
                 }
             }
             LocalChange::Create { .. } | LocalChange::Materialized { .. } => {}
@@ -1315,19 +1304,14 @@ struct Builder<'s> {
 
 impl<'s> Builder<'s> {
     fn new(
-        workspace_id: WorkspaceId,
-        mode: ReconcileMode,
-        base: &'s CatalogView,
-        remote: &'s CatalogView,
-        ntfs: &'s dyn NtfsNameCompare,
-        intent_list: &'s [LocalIntent],
+        input: &ReconcileInput<'s>,
         ids: &'s mut dyn IdSource,
         local_map: BTreeMap<ItemId, ItemState>,
     ) -> Self {
         let mut intent_versions: BTreeMap<VersionId, PlannedVersion> = BTreeMap::new();
         let mut materialized_ids: BTreeSet<ItemId> = BTreeSet::new();
         let mut local_edit_touched: BTreeSet<ItemId> = BTreeSet::new();
-        for intent in intent_list {
+        for intent in input.local {
             match (&intent.change, intent.origin) {
                 (LocalChange::Materialized { .. }, LocalOrigin::RemoteMaterialization) => {
                     materialized_ids.insert(intent.item_id);
@@ -1358,13 +1342,13 @@ impl<'s> Builder<'s> {
             }
         }
         Self {
-            workspace_id,
-            mode,
-            base,
-            remote,
-            ntfs,
+            workspace_id: input.workspace_id,
+            mode: input.mode,
+            base: input.base,
+            remote: input.remote,
+            ntfs: input.ntfs,
             ids,
-            intent_list,
+            intent_list: input.local,
             local_map,
             materialized_ids,
             local_edit_touched,
@@ -1413,18 +1397,16 @@ impl<'s> Builder<'s> {
             }
             _ => {}
         }
-        if let (Some(a), Some(c)) = (&b, &l) {
-            if a.kind != c.kind {
+        if let (Some(a), Some(c)) = (&b, &l)
+            && a.kind != c.kind {
                 return Err(ReconcileError::InconsistentIntent(
                     "item kind changed locally",
                 ));
             }
-        }
-        if let (Some(a), Some(c)) = (&b, &r) {
-            if a.kind != c.kind {
+        if let (Some(a), Some(c)) = (&b, &r)
+            && a.kind != c.kind {
                 return Err(ReconcileError::InvalidView("item kind changed remotely"));
             }
-        }
         // A state produced by remote materialization never publishes and
         // never produces local actions: adopt the committed record (if any)
         // and leave any local residue to the provider's recovery engine.
@@ -1825,8 +1807,7 @@ impl<'s> Builder<'s> {
                     .conflicts
                     .iter_mut()
                     .find(|c| c.identity.conflict_id == ident.conflict_id)
-                {
-                    if !build
+                    && !build
                         .sides
                         .iter()
                         .any(|side| side.operation_id == survivor_side.operation_id)
@@ -1834,7 +1815,6 @@ impl<'s> Builder<'s> {
                         build.sides.push(survivor_side);
                         build.sides = sorted_sides(std::mem::take(&mut build.sides));
                     }
-                }
             }
             for cycle in cycles {
                 let mut members = cycle;
@@ -2024,7 +2004,7 @@ impl<'s> Builder<'s> {
         }
         for (loser, winner, ident) in &renames {
             let (parent, base_name) = {
-                let d = &self.drafts[&loser];
+                let d = &self.drafts[loser];
                 (d.state.parent_id, d.state.name.clone())
             };
             let mut chosen: Option<String> = None;
@@ -2041,13 +2021,13 @@ impl<'s> Builder<'s> {
             }
             let name = chosen.ok_or(ReconcileError::NotConverged)?;
             let ops = [
-                self.drafts[&winner].state.location_operation,
-                self.drafts[&loser].state.location_operation,
+                self.drafts[winner].state.location_operation,
+                self.drafts[loser].state.location_operation,
             ];
             let location_op = self.causal_location_operation(*loser, ops[1], &ops)?;
             let sides = sorted_sides(vec![
-                side_of(&self.drafts[&winner].state),
-                side_of(&self.drafts[&loser].state),
+                side_of(&self.drafts[winner].state),
+                side_of(&self.drafts[loser].state),
             ]);
             let draft = self.drafts.get_mut(loser).expect("loser has a draft");
             draft.state.name = name;
@@ -2055,7 +2035,7 @@ impl<'s> Builder<'s> {
             draft.state.item_revision = location_op;
             draft.derived = true;
             draft.conflict_id = Some(ident.conflict_id);
-            if !self.drafts[&loser].generated {
+            if !self.drafts[loser].generated {
                 self.conflicts.push(ConflictBuild {
                     identity: *ident,
                     kind: ConflictKind::NameCollision,
@@ -2064,7 +2044,7 @@ impl<'s> Builder<'s> {
                     sides,
                     outcome: ConflictOutcome::KeepBoth,
                     preserved_item_id: Some(*loser),
-                    preserved_version_id: self.drafts[&loser].state.content_version_id,
+                    preserved_version_id: self.drafts[loser].state.content_version_id,
                 });
             }
         }
@@ -2832,10 +2812,10 @@ fn place_one(
         }
     }
     let target = (!state.deleted).then(|| (state.parent_id, names::collision_key(&state.name)));
-    if let Some(target) = &target {
-        if let Some(&other) = occ.get(target) {
-            if other != id {
-                if place_one(
+    if let Some(target) = &target
+        && let Some(&other) = occ.get(target)
+            && other != id
+                && (place_one(
                     builder,
                     other,
                     needs,
@@ -2846,15 +2826,12 @@ fn place_one(
                     in_progress,
                 )
                 .is_err()
-                    || occ.get(target).is_some_and(|occupant| *occupant != id)
+                    || occ.get(target).is_some_and(|occupant| *occupant != id))
                 {
                     // Propagate the outer name claimant, preserving the
                     // deterministic transient-swap demotion policy.
                     return Err(Some(id));
                 }
-            }
-        }
-    }
     // A destination can exist while its current ancestor is still the item
     // being moved. Finalize the ancestor relocation that breaks that cycle
     // before attaching this record, including coalesced move-and-delete ops.
@@ -2894,11 +2871,10 @@ fn place_one(
         if occ.get(&old_key) == Some(&id) {
             occ.remove(&old_key);
         }
-        if let Some(parent) = old.parent_id {
-            if let Some(siblings) = children.get_mut(&parent) {
+        if let Some(parent) = old.parent_id
+            && let Some(siblings) = children.get_mut(&parent) {
                 siblings.remove(&id);
             }
-        }
     }
     if let Some(target) = target {
         occ.insert(target, id);

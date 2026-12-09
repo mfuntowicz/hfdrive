@@ -27,6 +27,7 @@
 use hfdrive_core::format::{ItemKind, is_canonical_timestamp};
 use hfdrive_core::ids::{
     ActionId, CommitId, ItemId, OperationId, SnapshotId, TransferId, UploadId, VersionId,
+    WorkspaceId,
 };
 use hfdrive_core::reconcile::{LocalChange, LocalIntent, LocalOrigin, NewContent};
 use hfdrive_core::storage::{ObjectRef, StableSnapshot};
@@ -34,6 +35,7 @@ use hfdrive_hf::{CasCommitCheckpoint, IngestionCheckpoint};
 use hfdrive_state::{
     OutboxEntry, OutboxState, OutboxTransition, RetryClass, SnapshotRecord, SnapshotStatus,
 };
+use hfdrive_windows::cfapi::identity::PlaceholderIdentity;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -180,6 +182,22 @@ impl SyncIntent {
             | SyncIntent::Restore { .. }
             | SyncIntent::Resolve { .. } => None,
         }
+    }
+
+    /// The placeholder identity this intent's pending content will publish:
+    /// the immutable version identity **already stored** in the durable
+    /// intent. A retried or restarted first publication converts its local
+    /// file under exactly this identity and never mints a duplicate.
+    /// `None` for intents that publish no new content (move, delete, restore,
+    /// resolve) and for a stored body that cannot name a version.
+    pub fn pending_identity(&self, workspace: WorkspaceId) -> Option<PlaceholderIdentity> {
+        let content = self.pending_content()?;
+        let version = VersionId::from_uuid(content.version_id).ok()?;
+        Some(PlaceholderIdentity::file(
+            workspace,
+            self.item_id(),
+            version,
+        ))
     }
 
     /// Renders the intent as the pure reconciliation input. `object` is the
@@ -458,11 +476,10 @@ pub enum PhaseStep {
 ///   evidence by design);
 /// * metadata-only intents skip content states entirely.
 pub fn next_step(entry: &OutboxEntry, now_ms: u64) -> PhaseStep {
-    if let Some(at) = entry.next_attempt_at_ms {
-        if entry.retry_class != RetryClass::None && at > now_ms {
+    if let Some(at) = entry.next_attempt_at_ms
+        && entry.retry_class != RetryClass::None && at > now_ms {
             return PhaseStep::Wait;
         }
-    }
     match entry.state {
         OutboxState::Observed => {
             let intent = parse_intent(entry).ok();
@@ -563,7 +580,9 @@ pub fn allows_remote_dispatch(entry: &OutboxEntry, writable: bool, now_ms: u64) 
 /// entry's operation identifier; `None` fields are boundaries not yet
 /// reached. These are genuine SDK checkpoints (task id, target key, digest),
 /// not invented resume state; the capture evidence binds the upload to the
-/// exact local file identity/generation that was read.
+/// exact local file identity/generation that was read. The progress
+/// checkpoint is the upload path's own observed send count, carried beside
+/// those boundaries so a resumed upload keeps the movement it really made.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PayloadCheckpoints {
@@ -573,6 +592,19 @@ pub struct PayloadCheckpoints {
     pub ingested: Option<IngestionCheckpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cas_committed: Option<CasCommitCheckpoint>,
+    /// The upload path's observed **processing estimate**: the running count
+    /// of payload bytes its transport accounted (logical bytes processed,
+    /// where content-addressed dedup hits are credited without being
+    /// transmitted), written at the path's bounded persistence cadence.
+    /// Display evidence of live forward movement — never transmitted bytes,
+    /// never server acceptance, never durable completion
+    /// ([`Self::durable_completed_bytes`]), and never derived from a
+    /// checkpoint's size, the planned capture size, `logical_bytes` or
+    /// `wire_bytes` (a plan is not progress, a boundary is not movement and
+    /// wire traffic is not logical content). `None` means the transport
+    /// observed nothing yet — that absence is never turned into a zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_bytes: Option<u64>,
 }
 
 /// Exactly what the coherent capture read: stable file identity, size,
@@ -605,11 +637,44 @@ impl CaptureEvidence {
             usn: self.usn,
         }
     }
+
+    /// Rebind the evidence's USN to the one a capture-side placeholder
+    /// transition (`set_not_in_sync`/`convert_pending`) stamped. Every
+    /// post-commit publication guard compares the live file against exactly
+    /// this value ([`Self::to_file_state`]); keeping the pre-transition USN
+    /// would make each of them refuse an unchanged file as stale evidence.
+    pub fn rebind_usn(&mut self, usn: i64) {
+        self.usn = Some(usn);
+    }
 }
 
 impl PayloadCheckpoints {
     pub fn is_bound(&self) -> bool {
         self.cas_committed.is_some()
+    }
+
+    /// Durable completed logical bytes of this payload upload: only content
+    /// whose CAS upload completed is at rest, and the crossed CAS boundary
+    /// proves its verified size durable (that size is checkpoint evidence —
+    /// the size the boundary accepted and verified — never the planned
+    /// capture size). The ingestion boundary proves bytes were read, chunked
+    /// and verified — processing, never durability — and the send/processing
+    /// estimate is never durable progress: a payload whose CAS commit is
+    /// blocked or rejected completes at 0.
+    pub fn durable_completed_bytes(&self) -> u64 {
+        self.cas_committed
+            .as_ref()
+            .map(|checkpoint| checkpoint.size)
+            .unwrap_or(0)
+    }
+
+    /// The upload path's observed processing estimate (see
+    /// [`Self::completed_bytes`]), carried through unchanged: real observed
+    /// movement for display, never durable completion, never derived from a
+    /// checkpoint's size or a bound object's size, and `None` — not a zero —
+    /// when the transport observed nothing.
+    pub fn send_progress_bytes(&self) -> Option<u64> {
+        self.completed_bytes
     }
 }
 
@@ -909,6 +974,58 @@ mod tests {
     }
 
     #[test]
+    fn payload_progress_separates_send_estimates_from_durable_completion() {
+        let planned = 129 * 1024 * 1024;
+        let boundary = |size| IngestionCheckpoint {
+            target_key: "objects/x".to_owned(),
+            xet_file_id: hfdrive_core::storage::XetFileId::new(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            )
+            .unwrap(),
+            size,
+            sha256: hfdrive_core::storage::Sha256Digest::of(b"planned"),
+            sdk_task_id: 7,
+        };
+        let mut journal = PayloadCheckpoints {
+            capture: Some(CaptureEvidence {
+                volume_serial_number: 7,
+                file_id: [1; 16],
+                size: planned,
+                last_write_time_100ns: 1,
+                usn: None,
+            }),
+            ..Default::default()
+        };
+        // A planned capture size is not progress of any kind.
+        assert_eq!(journal.durable_completed_bytes(), 0);
+        assert_eq!(journal.send_progress_bytes(), None);
+        // The observed processing estimate is display progress only: it can
+        // even reach the payload size while nothing is durable.
+        journal.completed_bytes = Some(planned);
+        assert_eq!(journal.send_progress_bytes(), Some(planned));
+        assert_eq!(journal.durable_completed_bytes(), 0);
+        // A crossed ingestion boundary proves the bytes were processed and
+        // verified — never that they durably uploaded — and no observation
+        // stays absent rather than turning into a zero.
+        journal.completed_bytes = None;
+        journal.ingested = Some(boundary(planned));
+        assert_eq!(journal.durable_completed_bytes(), 0);
+        assert_eq!(journal.send_progress_bytes(), None);
+        // The crossed CAS boundary is the durable one.
+        journal.cas_committed = Some(CasCommitCheckpoint {
+            target_key: "objects/x".to_owned(),
+            xet_file_id: hfdrive_core::storage::XetFileId::new(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            )
+            .unwrap(),
+            size: planned,
+            sha256: hfdrive_core::storage::Sha256Digest::of(b"planned"),
+            sdk_task_id: 7,
+        });
+        assert_eq!(journal.durable_completed_bytes(), planned);
+    }
+
+    #[test]
     fn legacy_intent_discriminators_remain_recoverable() {
         let item = Uuid::new_v4();
         let parent = Uuid::new_v4();
@@ -941,5 +1058,81 @@ mod tests {
         let delete = SyncIntent::Delete { item_id: item };
         entry.intent_json = serde_json::json!({"kind": "delete", "item_id": item});
         assert_eq!(parse_intent(&entry).unwrap(), delete);
+    }
+
+    /// The pending placeholder identity is the version identity **stored in
+    /// the durable intent**, never a fresh one: every retry or restart of the
+    /// same entry must derive the identical identity (no duplicate minting),
+    /// and intents that publish no new content derive none at all.
+    #[test]
+    fn pending_identity_reuses_the_stored_version_identity() {
+        let workspace = WorkspaceId::new();
+        let item = Uuid::new_v4();
+        let intent = SyncIntent::Content {
+            item_id: item,
+            content: pending(),
+        };
+        let expected = PlaceholderIdentity::file(
+            workspace,
+            ItemId::from_uuid(item).unwrap(),
+            VersionId::from_uuid(intent.pending_content().unwrap().version_id).unwrap(),
+        );
+        // Persisted and re-read (the retry/restart path), the identity is
+        // derived again from the same stored bytes — exactly the same value.
+        let record = entry(OutboxState::Observed, intent, 1);
+        for _ in 0..2 {
+            let reread = parse_intent(&record).unwrap();
+            assert_eq!(reread.pending_identity(workspace), Some(expected));
+        }
+
+        for intent in [
+            SyncIntent::Move {
+                item_id: Uuid::new_v4(),
+                parent_id: Uuid::new_v4(),
+                name: "moved.txt".to_owned(),
+            },
+            SyncIntent::Delete {
+                item_id: Uuid::new_v4(),
+            },
+            SyncIntent::Restore {
+                item_id: Uuid::new_v4(),
+                restored_version_id: Uuid::new_v4(),
+                version_id: Uuid::new_v4(),
+                object: ObjectRef {
+                    key: hfdrive_core::storage::PayloadKey::new(UploadId::new()),
+                    sha256: hfdrive_core::storage::Sha256Digest::of(b"old"),
+                    size: 3,
+                    xet_file_id: hfdrive_core::storage::XetFileId::new(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                            .to_owned(),
+                    )
+                    .unwrap(),
+                },
+                modified_at: "2026-01-01T00:00:00Z".to_owned(),
+            },
+        ] {
+            assert_eq!(
+                intent.pending_identity(workspace),
+                None,
+                "an intent without pending content never mints a pending identity"
+            );
+        }
+    }
+
+    /// A capture-side placeholder transition stamps a new USN; the evidence
+    /// every post-commit guard reads must be rebound to it, never left on the
+    /// pre-transition value.
+    #[test]
+    fn stamped_usn_rebinds_the_publication_guard_evidence() {
+        let mut evidence = CaptureEvidence {
+            volume_serial_number: 7,
+            file_id: [1; 16],
+            size: 12,
+            last_write_time_100ns: 5,
+            usn: Some(40),
+        };
+        evidence.rebind_usn(41);
+        assert_eq!(evidence.usn, Some(41));
+        assert_eq!(evidence.to_file_state().usn, Some(41));
     }
 }

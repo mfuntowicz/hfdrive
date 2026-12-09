@@ -81,8 +81,8 @@ impl redb::Value for RedbHash {
     {
         let mut hash = MerkleHash::default();
         let u64s: &mut [u64; 4] = &mut hash;
-        for (i, chunk) in data.chunks_exact(8).enumerate() {
-            u64s[i] = u64::from_le_bytes(chunk.try_into().unwrap());
+        for (i, chunk) in data.as_chunks::<8>().0.iter().enumerate() {
+            u64s[i] = u64::from_le_bytes(*chunk);
         }
         RedbHash(hash)
     }
@@ -140,8 +140,8 @@ impl redb::Value for FileShardRef {
     {
         let mut hash = MerkleHash::default();
         let u64s: &mut [u64; 4] = &mut hash;
-        for (i, chunk) in data[..32].chunks_exact(8).enumerate() {
-            u64s[i] = u64::from_le_bytes(chunk.try_into().unwrap());
+        for (i, chunk) in data[..32].as_chunks::<8>().0.iter().enumerate() {
+            u64s[i] = u64::from_le_bytes(*chunk);
         }
         let offset = u64::from_le_bytes(data[32..40].try_into().unwrap());
         let length = u64::from_le_bytes(data[40..48].try_into().unwrap());

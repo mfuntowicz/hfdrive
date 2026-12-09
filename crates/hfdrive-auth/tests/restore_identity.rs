@@ -53,8 +53,8 @@ async fn await_authorization(manager: &AuthManager, session_id: Uuid) -> (String
     loop {
         {
             let snapshot = receiver.borrow().clone();
-            if let Some(session) = &snapshot.active_login {
-                if session.session_id == session_id {
+            if let Some(session) = &snapshot.active_login
+                && session.session_id == session_id {
                     if let Some(url) = &session.authorization_url {
                         let pairs = query_pairs(url);
                         return (
@@ -65,7 +65,6 @@ async fn await_authorization(manager: &AuthManager, session_id: Uuid) -> (String
                     }
                     assert!(!session.state.is_terminal());
                 }
-            }
         }
         receiver.changed().await.expect("watch alive");
     }

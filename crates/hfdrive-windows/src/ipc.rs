@@ -298,11 +298,10 @@ impl IpcPolicy {
                     return Err(IpcError::PackageMismatch);
                 }
                 // "its image belongs to the installed package"
-                if let Some(install) = &self.expected_package_path {
-                    if !path_under(&peer.image_path, install) {
+                if let Some(install) = &self.expected_package_path
+                    && !path_under(&peer.image_path, install) {
                         return Err(IpcError::ImageMismatch);
                     }
-                }
             }
             (Some(_), None) => {
                 // We are packaged; an unpackaged peer is only acceptable as
@@ -427,9 +426,7 @@ impl IpcServer {
         connection: &NamedPipeServer,
     ) -> Result<PeerIdentity, IpcError> {
         use std::os::windows::io::AsRawHandle;
-        let raw = windows::Win32::Foundation::HANDLE(
-            connection.as_raw_handle() as *mut core::ffi::c_void
-        );
+        let raw = windows::Win32::Foundation::HANDLE(connection.as_raw_handle());
         // 1. PID from the pipe itself (kernel-authoritative).
         let pid = pipe::client_pid(raw).map_err(pipe_err)?;
         // 2. Process token identity (user, session, integrity, logon SID via
@@ -623,7 +620,7 @@ fn authenticate_client_side(
     policy: &IpcPolicy,
 ) -> Result<PeerIdentity, IpcError> {
     use std::os::windows::io::AsRawHandle;
-    let raw = windows::Win32::Foundation::HANDLE(client.as_raw_handle() as *mut core::ffi::c_void);
+    let raw = windows::Win32::Foundation::HANDLE(client.as_raw_handle());
     let pid = pipe::server_pid(raw).map_err(pipe_err)?;
     let process = PeerProcess::open(pid).map_err(|e| peer_err(pid, e))?;
     let token_identity = process.identity().map_err(|e| peer_err(pid, e))?;

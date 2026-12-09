@@ -610,6 +610,14 @@ public sealed record ListActivityRequest
 
     /// <summary>Maximum records to return (max 200).</summary>
     public required int Limit { get; init; }
+
+    /// <summary>
+    /// Opt-in for the live send estimate on returned upload records. Sent only
+    /// to a provider that advertised the <c>activity_send_progress</c> feature;
+    /// omitted when unset so a pre-feature provider's strict decoder never sees
+    /// an unknown member.
+    /// </summary>
+    public bool? IncludeSendProgress { get; init; }
 }
 
 /// <summary>list_activity result.</summary>

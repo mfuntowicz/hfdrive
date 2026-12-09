@@ -9,6 +9,7 @@ use crate::error::StateError;
 use crate::model::*;
 use crate::store::{
     CompletionOutcome, Db, ObservationFlags, OperationResolution, OutboxTransition,
+    ProbedSetupPreview, TransferUpdate,
 };
 use crate::worker::{Queue, Worker};
 use hfdrive_core::ids::{
@@ -35,15 +36,16 @@ pub async fn acquire_runtime_release_permit() -> tokio::sync::RwLockReadGuard<'s
 /// database worker thread.
 pub struct StateStore {
     worker: Worker,
+    paths: crate::StatePaths,
 }
 
 impl StateStore {
     /// Opens the state store rooted at `paths`. Refuses foreign/newer/corrupt
     /// databases instead of recreating them.
     pub async fn open(paths: crate::StatePaths) -> Result<Self, StateError> {
-        let (worker, init) = Worker::spawn(paths)?;
+        let (worker, init) = Worker::spawn(paths.clone())?;
         init.await.map_err(|_| StateError::WorkerStopped)??;
-        Ok(Self { worker })
+        Ok(Self { worker, paths })
     }
 
     fn queue(&self) -> Queue {
@@ -106,6 +108,7 @@ impl StateStore {
         Ok(AccountStore {
             account,
             queue: self.queue(),
+            paths: self.paths.clone(),
         })
     }
 
@@ -509,6 +512,9 @@ impl StateStore {
 
     /// Finalizes the exact review and the immutable credential reference that
     /// its post-consent probe actually measured.
+    // Keep the established public state API; the worker-side fence is grouped
+    // so its implementation does not repeat this positional parameter list.
+    #[allow(clippy::too_many_arguments)]
     pub async fn finalize_setup_preview_probed<F>(
         &self,
         setup_id: SetupId,
@@ -526,11 +532,13 @@ impl StateStore {
             .call_runtime_release(move |db| {
                 db.finalize_setup_preview_probed(
                     setup_id,
-                    preview_id,
-                    root_path,
-                    mode,
-                    evidence_generation,
-                    probed_credential,
+                    ProbedSetupPreview {
+                        preview_id,
+                        root_path,
+                        mode,
+                        evidence_generation,
+                        credential: probed_credential,
+                    },
                     admitted,
                 )
             })
@@ -576,6 +584,9 @@ impl StateStore {
 
     /// Reconciles a connected replay only while its exact probed credential
     /// reference remains current at the worker-side effect.
+    // Keep the established public state API; the worker-side fence is grouped
+    // so its implementation does not repeat this positional parameter list.
+    #[allow(clippy::too_many_arguments)]
     pub async fn reconcile_setup_commits_preview_probed<F>(
         &self,
         setup_id: SetupId,
@@ -593,11 +604,13 @@ impl StateStore {
             .call_runtime_release(move |db| {
                 db.reconcile_setup_commits_preview_probed(
                     setup_id,
-                    preview_id,
-                    root_path,
-                    mode,
-                    evidence_generation,
-                    probed_credential,
+                    ProbedSetupPreview {
+                        preview_id,
+                        root_path,
+                        mode,
+                        evidence_generation,
+                        credential: probed_credential,
+                    },
                     admitted,
                 )
             })
@@ -731,11 +744,16 @@ impl StateStore {
 pub struct AccountStore {
     account: AccountKey,
     queue: Queue,
+    paths: crate::StatePaths,
 }
 
 impl AccountStore {
     pub fn account_key(&self) -> AccountKey {
         self.account
+    }
+
+    pub fn paths(&self) -> &crate::StatePaths {
+        &self.paths
     }
 
     // ---- connections and baselines ------------------------------
@@ -1138,6 +1156,42 @@ impl AccountStore {
             .await
     }
 
+    /// Test seam: the next transfer-journal write fails. Armed at the moment
+    /// a session parks, so a failed-checkpoint handoff test exercises the
+    /// exact write instead of racing a polling window.
+    pub async fn fail_next_transfer_journal(&self) -> Result<(), StateError> {
+        let queue = self.queue.clone();
+        queue.call(move |db| db.fail_next_transfer_journal()).await
+    }
+
+    /// Test seam: the transfer-journal write that carries a crossed ingestion
+    /// checkpoint fails; capture evidence and live progress persists land
+    /// normally. Armed before a flow starts, so a failed-checkpoint handoff
+    /// test targets the exact write without racing the flow's own persists.
+    pub async fn fail_next_ingested_checkpoint_journal(&self) -> Result<(), StateError> {
+        let queue = self.queue.clone();
+        queue
+            .call(move |db| db.fail_next_ingested_checkpoint_journal())
+            .await
+    }
+
+    /// Clear a freshly admitted attempt's stale errors as a unit — the
+    /// owning operation's outbox failure and its transfer rows' journal
+    /// failures. Dispatch admits a retry without any transition or progress
+    /// write (a bind-only retry writes neither), so this is where the
+    /// previous attempt's `Failed` retires. Callers skip genuinely parked
+    /// work: a queued/auth/user-parked row keeps its classification.
+    pub async fn clear_admitted_attempt_errors(
+        &self,
+        connection_id: ConnectionId,
+        operation_id: OperationId,
+    ) -> Result<(), StateError> {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| db.clear_admitted_attempt_errors(account, connection_id, operation_id))
+            .await
+    }
+
     pub async fn update_transfer(
         &self,
         connection_id: ConnectionId,
@@ -1154,10 +1208,12 @@ impl AccountStore {
                     account,
                     connection_id,
                     transfer_id,
-                    state,
-                    logical_bytes,
-                    wire_bytes,
-                    sdk_resume_json.as_ref(),
+                    TransferUpdate {
+                        state,
+                        logical_bytes,
+                        wire_bytes,
+                        sdk_resume_json: sdk_resume_json.as_ref(),
+                    },
                 )
             })
             .await
@@ -1891,6 +1947,57 @@ impl AccountStore {
             .await
     }
 
+    /// A guarded, CAS'd settings write whose revision comparison happens in
+    /// the SQL write itself; `Committed` carries the write's own revision.
+    pub async fn write_settings_cas<F>(
+        &self,
+        scope_id: String,
+        value: serde_json::Value,
+        expected_revision: Option<u64>,
+        admitted: F,
+    ) -> Result<SettingsWrite, StateError>
+    where
+        F: FnOnce() -> bool + Send + 'static,
+    {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| {
+                db.write_settings_cas(account, &scope_id, &value, expected_revision, admitted)
+            })
+            .await
+    }
+
+    /// One-SQL membership/disposition snapshot: the durable row and the
+    /// explicit-disconnect marker (set **or** pending compensation) in a
+    /// single statement.
+    pub async fn member_disposition_snapshot(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<MemberDispositionSnapshot, StateError> {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| db.member_disposition_snapshot(account, connection_id))
+            .await
+    }
+
+    /// Commits the resume pause intent only while the connection row exists
+    /// and its disconnect marker is clear — checked in the same worker
+    /// transaction as the write, so no interleaving Disconnect or unlink can
+    /// leave a wrong durable intent or an orphan setting.
+    pub async fn commit_resume_intent_if_member<F>(
+        &self,
+        connection_id: ConnectionId,
+        admitted: F,
+    ) -> Result<PauseCommit, StateError>
+    where
+        F: FnOnce() -> bool + Send + 'static,
+    {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| db.commit_resume_intent_if_member(account, connection_id, admitted))
+            .await
+    }
+
     pub async fn set_settings(
         &self,
         scope_id: String,
@@ -1966,6 +2073,30 @@ impl AccountStore {
         let (account, queue) = (self.account, self.queue.clone());
         queue
             .call(move |db| db.list_transfer_rows(account, connection_id, after, limit))
+            .await
+    }
+
+    /// The activity projection's projectable transfer window (see the store
+    /// layer): [`Self::list_transfer_rows`] minus the upload rows whose
+    /// operation still has an unfinished outbox entry — those project with
+    /// their entry, never as companion rows — with the exclusion applied
+    /// **before** the `limit + 1` probe. Orphan rows and rows whose operation
+    /// already finished are real leftover work and stay. `until` is the
+    /// caller's inclusive upper bound (the merged page boundary its other
+    /// sources prove), capping the scan at the page instead of the whole
+    /// excluded companion suffix.
+    pub async fn list_projectable_transfer_rows(
+        &self,
+        connection_id: ConnectionId,
+        after: Option<WorkPageCursor>,
+        until: Option<WorkPageCursor>,
+        limit: u32,
+    ) -> Result<Vec<TransferWorkRow>, StateError> {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| {
+                db.list_projectable_transfer_rows(account, connection_id, after, until, limit)
+            })
             .await
     }
 

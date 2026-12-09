@@ -4,7 +4,6 @@
 
 mod common;
 
-use std::future::Future;
 use std::sync::Arc;
 
 use common::*;
@@ -70,25 +69,23 @@ impl Source {
 }
 
 impl AncestrySource for Source {
-    fn read_commit(
+    async fn read_commit(
         &self,
         _lease: &NativeLease,
         commit: CommitId,
         _cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<BoundedRecord, PublicationError>> + Send {
-        async move {
-            let key = format!("commits/{commit}.json");
-            let (body, _etag) = self
-                .remote
-                .lock()
-                .unwrap()
-                .get(&key)
-                .ok_or(PublicationError::Absent)?;
-            Ok(BoundedRecord::from_parts(
-                OpaqueEtag::new("\"ancestry\"".to_owned()).unwrap(),
-                body.into(),
-            ))
-        }
+    ) -> Result<BoundedRecord, PublicationError> {
+        let key = format!("commits/{commit}.json");
+        let (body, _etag) = self
+            .remote
+            .lock()
+            .unwrap()
+            .get(&key)
+            .ok_or(PublicationError::Absent)?;
+        Ok(BoundedRecord::from_parts(
+            OpaqueEtag::new("\"ancestry\"".to_owned()).unwrap(),
+            body.into(),
+        ))
     }
 }
 

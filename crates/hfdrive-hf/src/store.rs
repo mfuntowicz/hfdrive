@@ -110,6 +110,13 @@ pub struct TreePage {
     pub next: Option<PageCursor>,
 }
 
+pub(crate) struct TreePageQuery<'a> {
+    pub(crate) prefix: Option<&'a str>,
+    pub(crate) recursive: bool,
+    pub(crate) limit: u32,
+    pub(crate) cursor: Option<PageCursor>,
+}
+
 /// Metadata for one bucket object (native HEAD). `xet_file_id` is `None` for
 /// objects without a Xet identifier; such payloads fail the native capability
 /// gate and must never be treated as generic HTTP payload.
@@ -769,10 +776,12 @@ impl<T: TokenSource> NativeBucketStore<T> {
             &self.inner.api,
             lease,
             self.bucket(),
-            prefix,
-            recursive,
-            limit,
-            cursor,
+            TreePageQuery {
+                prefix,
+                recursive,
+                limit,
+                cursor,
+            },
             cancel,
         )
         .await
@@ -1483,13 +1492,10 @@ pub(crate) async fn tree_page<T: TokenSource>(
     api: &NativeApi<T>,
     lease: &NativeLease,
     bucket: &hfdrive_core::storage::BucketBinding,
-    prefix: Option<&str>,
-    recursive: bool,
-    limit: u32,
-    cursor: Option<PageCursor>,
+    query: TreePageQuery<'_>,
     cancel: &CancellationToken,
 ) -> Result<TreePage, NativeError> {
-    if !(1..=5000).contains(&limit) {
+    if !(1..=5000).contains(&query.limit) {
         return Err(NativeError::InvalidRequest {
             detail: "tree page limit must be 1..=5000".to_owned(),
         });
@@ -1497,7 +1503,7 @@ pub(crate) async fn tree_page<T: TokenSource>(
     let ns = bucket.owner_namespace.as_str();
     let name = bucket.bucket_name.as_str();
     let api_prefix = http::bucket_api_prefix(ns, name);
-    let url = match cursor {
+    let url = match query.cursor {
         Some(PageCursor(raw)) => {
             let url = reqwest::Url::parse(&raw).map_err(|_| NativeError::InvalidResponse)?;
             wire::validate_next(&url, api.endpoint(), &api_prefix)?;
@@ -1505,7 +1511,7 @@ pub(crate) async fn tree_page<T: TokenSource>(
         }
         None => {
             let mut tail = vec!["tree".to_owned()];
-            if let Some(prefix) = prefix.filter(|p| !p.is_empty()) {
+            if let Some(prefix) = query.prefix.filter(|p| !p.is_empty()) {
                 for part in prefix.split('/').filter(|s| !s.is_empty()) {
                     tail.push(part.to_owned());
                 }
@@ -1513,8 +1519,11 @@ pub(crate) async fn tree_page<T: TokenSource>(
             let refs: Vec<&str> = tail.iter().map(String::as_str).collect();
             let mut url = http::bucket_api_url(api.endpoint(), ns, name, &refs)?;
             url.query_pairs_mut()
-                .append_pair("recursive", if recursive { "true" } else { "false" })
-                .append_pair("limit", &limit.to_string());
+                .append_pair(
+                    "recursive",
+                    if query.recursive { "true" } else { "false" },
+                )
+                .append_pair("limit", &query.limit.to_string());
             url
         }
     };
@@ -1554,6 +1563,58 @@ fn ingestion_sha256_matches(
         && reported.bytes().all(|byte| byte == b'0')
 }
 
+/// Bounded cadence for in-flight ingestion progress polls: the SDK's own
+/// running byte counter is sampled at most this often, so a large upload
+/// reports real movement without turning progress observation into a busy
+/// loop or a per-chunk callback storm.
+const INGEST_PROGRESS_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Abort ownership of one live SDK upload. The owner cancels the commit —
+/// including its independently spawned block (xorb) uploads, which live
+/// outside the file-task subtree — when it is dropped, and drains it
+/// explicitly at a failure: [`Self::abort_and_drain`] **waits** for the block
+/// uploads to stop before returning, so an upload path that failed never
+/// releases its upload permit while SDK upload work still runs. Ownership
+/// passes on only at an explicit handoff ([`Self::disarm`]), never silently.
+struct AbortCommitOnDrop {
+    commit: XetUploadCommit,
+    armed: bool,
+}
+
+impl AbortCommitOnDrop {
+    fn new(commit: &XetUploadCommit) -> Self {
+        Self {
+            commit: commit.clone(),
+            armed: true,
+        }
+    }
+
+    /// The live SDK commit: sampling, boundary work and quiescence checks.
+    fn commit(&self) -> &XetUploadCommit {
+        &self.commit
+    }
+
+    /// The stage completed and its commit moves on to the next boundary's
+    /// owner: the guard must not abort it.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// Cancel the live SDK work and **wait** for its block uploads to stop.
+    async fn abort_and_drain(&mut self) {
+        self.armed = false;
+        let _ = self.commit.abort_and_drain().await;
+    }
+}
+
+impl Drop for AbortCommitOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.commit.abort();
+        }
+    }
+}
+
 /// Staged upload: ingestion boundary not yet crossed.
 pub struct StagedUpload<T: TokenSource> {
     store: NativeBucketStore<T>,
@@ -1571,11 +1632,37 @@ impl<T: TokenSource> StagedUpload<T> {
 
     /// Ingest the bytes into Xet. Digest and size are verified against the
     /// capture record; a mismatch is [`NativeError::SourceChanged`] and the
-    /// upload must be recaptured, never bound. Returns the durable
-    /// [`IngestionCheckpoint`] to persist before continuing.
+    /// upload must be recaptured, never bound. Returns the [`IngestionCheckpoint`]
+    /// to persist before continuing: durable checkpoint state whose verified
+    /// size proves processing, not that the bytes durably uploaded (that is
+    /// [`StagedIngested::commit_cas`]).
     pub async fn ingest(
         self,
         cancel: &CancellationToken,
+    ) -> Result<(StagedIngested<T>, IngestionCheckpoint), NativeError> {
+        self.ingest_with_progress(cancel, &|_| {}).await
+    }
+
+    /// [`Self::ingest`] with real in-flight progress: `report` receives the
+    /// SDK's own running logical-byte count while ingestion runs
+    /// (`GroupProgressReport::total_bytes_completed`). That count is a live
+    /// **processing estimate** — logical bytes accounted, where the SDK
+    /// credits content-addressed dedup hits as processed without transmitting
+    /// them — so it shows real forward movement but is never transmitted
+    /// bytes, server acceptance or durable completion: the upload's durable
+    /// boundary is [`StagedIngested::commit_cas`], and until it returns zero
+    /// bytes of this payload are durable. Never relabel this estimate as
+    /// completed or durable bytes. The cadence is bounded by
+    /// [`INGEST_PROGRESS_POLL`]; a caller that persists this count is
+    /// expected to bound its own durable-write rate the same way.
+    ///
+    /// Dropping this future (or [`StagedIngested::commit_cas_with_progress`])
+    /// aborts the live [`XetUploadCommit`]: an interrupted stage never leaks
+    /// SDK upload work.
+    pub async fn ingest_with_progress(
+        self,
+        cancel: &CancellationToken,
+        report: &(dyn Fn(u64) + Send + Sync),
     ) -> Result<(StagedIngested<T>, IngestionCheckpoint), NativeError> {
         self.store.inner.api.check_lease(&self.lease)?;
         if cancel.is_cancelled() {
@@ -1589,7 +1676,41 @@ impl<T: TokenSource> StagedUpload<T> {
             .xet()?
             .write_commit(&write_url, state.bearer.clone())
             .await?;
+        // HF Drive patch: the fresh SDK session exists now — its count
+        // starts at `0`, and this report resets the meter and records the
+        // fresh attempt's explicit zero for any durable tracker. It is
+        // emitted only after successful SDK commit creation: a zero handed
+        // out earlier can stand for a session that never started.
+        report(0);
+        // Abort ownership stays with this call until the staged handoff
+        // below takes it over: every failure cancels the live SDK work —
+        // including its independently spawned block uploads — and waits for
+        // it to stop before returning, so the caller's upload permit is
+        // never released while SDK upload work still runs.
+        let mut owner = AbortCommitOnDrop::new(&commit);
+        let outcome = self.ingest_stage(&commit, cancel, report).await;
+        match outcome {
+            Ok((ingested, checkpoint)) => {
+                owner.disarm();
+                Ok((ingested, checkpoint))
+            }
+            Err(error) => {
+                owner.abort_and_drain().await;
+                Err(error)
+            }
+        }
+    }
 
+    /// The ingestion stage itself: source verification, the SDK boundary and
+    /// its verified metadata. The final observed sample is reported before
+    /// any error propagates, so a failed stage's movement is never lost to
+    /// the error path; the caller owns draining the live work.
+    async fn ingest_stage(
+        self,
+        commit: &XetUploadCommit,
+        cancel: &CancellationToken,
+        report: &(dyn Fn(u64) + Send + Sync),
+    ) -> Result<(StagedIngested<T>, IngestionCheckpoint), NativeError> {
         let handle = match self.source {
             UploadSource::Snapshot(snapshot) => {
                 let size = std::fs::metadata(&snapshot.path)
@@ -1599,10 +1720,7 @@ impl<T: TokenSource> StagedUpload<T> {
                     return Err(NativeError::SourceChanged);
                 }
                 let handle = tokio::select! {
-                    _ = cancel.cancelled() => {
-                        let _ = commit.abort();
-                        return Err(NativeError::Cancelled);
-                    }
+                    _ = cancel.cancelled() => return Err(NativeError::Cancelled),
                     result = commit.upload_from_path(snapshot.path, crate::xet::SHA256_RECOMPUTE) =>
                         result.map_err(map_xet_error)?,
                 };
@@ -1610,10 +1728,7 @@ impl<T: TokenSource> StagedUpload<T> {
             }
             UploadSource::Record(bytes) => {
                 let handle = tokio::select! {
-                    _ = cancel.cancelled() => {
-                        let _ = commit.abort();
-                        return Err(NativeError::Cancelled);
-                    }
+                    _ = cancel.cancelled() => return Err(NativeError::Cancelled),
                     result = commit.upload_bytes(bytes, crate::xet::SHA256_RECOMPUTE, None) =>
                         result.map_err(map_xet_error)?,
                 };
@@ -1621,13 +1736,38 @@ impl<T: TokenSource> StagedUpload<T> {
             }
         };
 
-        let metadata = tokio::select! {
-            _ = cancel.cancelled() => {
-                let _ = commit.abort();
-                return Err(NativeError::Cancelled);
+        // The SDK reads and ingests the source in the background; poll its
+        // own logical-byte counter while this call waits for that boundary so
+        // real observed progress is visible mid-ingestion, not only after the
+        // call returns.
+        let finalize = handle.finalize_ingestion();
+        tokio::pin!(finalize);
+        let mut poll = tokio::time::interval(INGEST_PROGRESS_POLL);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut reported = 0u64;
+        let metadata = loop {
+            tokio::select! {
+                // HF Drive patch: a cancellation still crosses the loop's
+                // terminal sampling below (like the CAS loop) — the last real
+                // observed count lands before the error propagates.
+                _ = cancel.cancelled() => break Err(NativeError::Cancelled),
+                result = &mut finalize => break result.map_err(map_xet_error),
+                _ = poll.tick() => {
+                    let completed = commit.progress().total_bytes_completed;
+                    if completed > reported {
+                        reported = completed;
+                        report(completed);
+                    }
+                }
             }
-            result = handle.finalize_ingestion() => result.map_err(map_xet_error)?,
         };
+        // The final observed count lands before any error propagates: the
+        // stage's last sample is real movement whatever the outcome.
+        let completed = commit.progress().total_bytes_completed;
+        if completed > reported {
+            report(completed);
+        }
+        let metadata = metadata?;
 
         if metadata.xet_info.file_size != Some(self.expected_size) {
             return Err(NativeError::SourceChanged);
@@ -1653,7 +1793,9 @@ impl<T: TokenSource> StagedUpload<T> {
                 store: self.store,
                 lease: self.lease,
                 target_key: self.target_key,
-                commit,
+                // Ownership hands on to the staged stage: dropping it (an
+                // eviction, a failed checkpoint save) aborts its live work.
+                commit: AbortCommitOnDrop::new(commit),
                 task_id: handle.task_id().0,
                 xet_file_id,
                 expected_size: self.expected_size,
@@ -1664,12 +1806,13 @@ impl<T: TokenSource> StagedUpload<T> {
     }
 }
 
-/// Staged upload past ingestion: CAS commit boundary not yet crossed.
+/// Staged upload past ingestion: CAS commit boundary not yet crossed. Owns
+/// the abort of its live SDK work for as long as it exists.
 pub struct StagedIngested<T: TokenSource> {
     store: NativeBucketStore<T>,
     lease: NativeLease,
     target_key: RelativeKey,
-    commit: XetUploadCommit,
+    commit: AbortCommitOnDrop,
     task_id: u64,
     xet_file_id: XetFileId,
     expected_size: u64,
@@ -1688,53 +1831,157 @@ impl<T: TokenSource> StagedIngested<T> {
         }
     }
 
-    /// Release an ingestion-only SDK session before reconstructing a commit
-    /// from the durable checkpoint. Dropping its handle alone does not abort it.
-    pub fn abort(self) -> Result<(), NativeError> {
-        self.commit.abort().map_err(map_xet_error)
+    /// [`Self::abort_and_drain`] — the only release path — **wait**s for the
+    /// block uploads to stop: the caller keeps its upload permit until it
+    /// returns.
+    pub async fn abort_and_drain(self) -> Result<(), NativeError> {
+        let mut owner = self.commit;
+        owner.abort_and_drain().await;
+        Ok(())
+    }
+
+    /// Block uploads still running. `false` means the staged session is
+    /// quiescent — nothing of it is still writing — which is the only shape
+    /// worth retaining for reuse after a failed handoff.
+    pub fn block_uploads_inflight(&self) -> bool {
+        self.commit.commit().block_uploads_inflight()
+    }
+
+    /// A clone of the live SDK commit handle: a quiescence probe that
+    /// outlives the stage. [`xet::xet_session::XetUploadCommit::block_uploads_inflight`]
+    /// on it reports whether this upload's block/shard writes are still
+    /// running, so a caller can prove their termination after the stage is
+    /// gone (e.g. after a failed handoff settled it).
+    pub fn upload_commit(&self) -> XetUploadCommit {
+        self.commit.commit().clone()
     }
 
     /// Push the ingested metadata to the Xet CAS. Returns the durable
-    /// [`CasCommitCheckpoint`] to persist before binding.
+    /// [`CasCommitCheckpoint`] to persist before binding. This call is the
+    /// payload upload's durable completion boundary: `finalize_ingestion`
+    /// only finished chunking and deduplication, while `commit()` flushes
+    /// the remaining data and waits for the CAS uploads — so ingested bytes
+    /// are not durable until this returns, and a blocked or rejected commit
+    /// must never be reported as completed upload progress.
     pub async fn commit_cas(
         self,
         cancel: &CancellationToken,
     ) -> Result<(StagedCommitted<T>, CasCommitCheckpoint), NativeError> {
-        self.store.inner.api.check_lease(&self.lease)?;
-        if cancel.is_cancelled() {
-            return Err(NativeError::Cancelled);
-        }
-        let report = tokio::select! {
-            _ = cancel.cancelled() => {
-                let _ = self.commit.abort();
-                return Err(NativeError::Cancelled);
+        self.commit_cas_with_progress(cancel, &|_| {}).await
+    }
+
+    /// [`Self::commit_cas`] with the processing estimate carried through the
+    /// CAS interval: the SDK flushes its final buffered block(s) — possibly
+    /// the whole payload — inside `commit()` and credits them to
+    /// `GroupProgressReport::total_bytes_completed` there, so the meter keeps
+    /// sampling on the [`INGEST_PROGRESS_POLL`] cadence until the commit
+    /// returns. Dropping this future aborts the live commit; only a returned
+    /// commit is durable.
+    pub async fn commit_cas_with_progress(
+        self,
+        cancel: &CancellationToken,
+        report: &(dyn Fn(u64) + Send + Sync),
+    ) -> Result<(StagedCommitted<T>, CasCommitCheckpoint), NativeError> {
+        let StagedIngested {
+            store,
+            lease,
+            target_key,
+            commit: mut owner,
+            task_id,
+            xet_file_id,
+            expected_size,
+            expected_sha256,
+        } = self;
+        // HF Drive patch: every exit after the SDK commit exists runs
+        // through `abort_and_drain`, so a failed preflight leaves nothing
+        // still writing.
+        let preflight = store.inner.api.check_lease(&lease).and_then(|()| {
+            if cancel.is_cancelled() {
+                Err(NativeError::Cancelled)
+            } else {
+                Ok(())
             }
-            result = self.commit.commit() => result.map_err(map_xet_error)?,
+        });
+        if let Err(error) = preflight {
+            // HF Drive patch: blocks can advance while an earlier checkpoint
+            // persists. The newer observed count is real movement and lands
+            // before the drain — a nonzero sample only, never a manufactured
+            // fresh zero (that would reset the meter of a session that is
+            // ending, not starting).
+            let completed = owner.commit().progress().total_bytes_completed;
+            if completed > 0 {
+                report(completed);
+            }
+            owner.abort_and_drain().await;
+            return Err(error);
+        }
+        // The stage keeps its abort ownership until the returned boundary
+        // disarms it; every failure cancels the live commit — including its
+        // independently spawned block uploads — and waits for them to stop
+        // before returning (see `AbortCommitOnDrop`).
+        let mut poll = tokio::time::interval(INGEST_PROGRESS_POLL);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut reported = 0u64;
+        let report_result = {
+            let committing = owner.commit().commit();
+            tokio::pin!(committing);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break Err(NativeError::Cancelled),
+                    result = &mut committing => break result.map_err(map_xet_error),
+                    _ = poll.tick() => {
+                        let completed = owner.commit().progress().total_bytes_completed;
+                        if completed > reported {
+                            reported = completed;
+                            report(completed);
+                        }
+                    }
+                }
+            }
         };
-        let entry = report
-            .uploads
-            .get(&UniqueId(self.task_id))
-            .ok_or(NativeError::InvalidResponse)?;
-        let hash = XetFileId::new(entry.xet_info.hash.clone())
-            .map_err(|_| NativeError::InvalidResponse)?;
-        if hash != self.xet_file_id || entry.xet_info.file_size != Some(self.expected_size) {
+        // The final observed count lands before any error propagates: the
+        // interval's last sample is real movement whatever the outcome, and
+        // only a returned boundary is a durable checkpoint.
+        let completed = owner.commit().progress().total_bytes_completed;
+        if completed > reported {
+            report(completed);
+        }
+        let report_result = match report_result {
+            Ok(report_result) => report_result,
+            Err(error) => {
+                owner.abort_and_drain().await;
+                return Err(error);
+            }
+        };
+        // HF Drive patch: every exit after the SDK commit exists runs
+        // through `abort_and_drain`, so a rejected/invalid commit response
+        // never leaves block uploads writing after the caller's error.
+        let identity_ok = match report_result.uploads.get(&UniqueId(task_id)) {
+            Some(entry) => XetFileId::new(entry.xet_info.hash.clone()).is_ok_and(|hash| {
+                hash == xet_file_id && entry.xet_info.file_size == Some(expected_size)
+            }),
+            None => false,
+        };
+        if !identity_ok {
+            owner.abort_and_drain().await;
             return Err(NativeError::InvalidResponse);
         }
         let checkpoint = CasCommitCheckpoint {
-            target_key: self.target_key.to_string(),
-            xet_file_id: self.xet_file_id.clone(),
-            size: self.expected_size,
-            sha256: self.expected_sha256,
-            sdk_task_id: self.task_id,
+            target_key: target_key.to_string(),
+            xet_file_id: xet_file_id.clone(),
+            size: expected_size,
+            sha256: expected_sha256,
+            sdk_task_id: task_id,
         };
+        owner.disarm();
         Ok((
             StagedCommitted {
-                store: self.store,
-                lease: self.lease,
-                target_key: self.target_key,
-                xet_file_id: self.xet_file_id.clone(),
-                size: self.expected_size,
-                sha256: self.expected_sha256,
+                store,
+                lease,
+                target_key,
+                xet_file_id: xet_file_id.clone(),
+                size: expected_size,
+                sha256: expected_sha256,
             },
             checkpoint,
         ))

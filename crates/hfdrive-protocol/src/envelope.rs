@@ -200,8 +200,11 @@ pub enum ResponseResult {
 }
 
 /// Typed event payload.
+///
+/// Variant payload types are part of the public typed protocol API used by
+/// downstream providers and clients; boxing them would break that contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(missing_docs)]
+#[allow(missing_docs, clippy::large_enum_variant)]
 pub enum Event {
     StatusChanged(StatusChangedEvent),
     ActivityChanged(ActivityChangedEvent),
@@ -213,7 +216,12 @@ pub enum Event {
 pub type Response = Result<ResponseResult, ProtocolError>;
 
 /// Envelope body, discriminated by the envelope `kind`/`method`.
+///
+/// The public variants retain their established payload types for downstream
+/// pattern matching and construction; changing their indirection would break
+/// that typed API without changing the wire representation.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Body {
     /// Typed request payload.
     Request(Request),
@@ -1221,6 +1229,7 @@ mod tests {
             connection_id: Uuid::from_bytes([0x77; 16]),
             cursor: Some("activity:1".to_string()),
             limit: 50,
+            include_send_progress: None,
         });
         assert_eq!(read_only.method(), "list_activity");
         assert_eq!(read_only.operation_id(), None);

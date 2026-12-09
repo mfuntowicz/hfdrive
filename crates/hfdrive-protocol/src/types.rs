@@ -595,7 +595,11 @@ pub struct ActivityRecord {
     pub direction: ActivityDirection,
     /// Lifecycle phase.
     pub phase: ActivityPhase,
-    /// Logical bytes completed.
+    /// Logical bytes completed and durably at rest: real delivered bytes for
+    /// a download, and for an upload only durable upload bytes (a payload
+    /// bound at its key, or content whose CAS upload completed). Never a
+    /// plan and never a live estimate — an upload whose CAS commit is
+    /// blocked or rejected completes at 0 here.
     #[serde(with = "crate::dec_u64")]
     pub bytes_completed: u64,
     /// Logical bytes total, when known.
@@ -605,6 +609,21 @@ pub struct ActivityRecord {
         skip_serializing_if = "Option::is_none"
     )]
     pub bytes_total: Option<u64>,
+    /// Live send/processing estimate of an in-flight upload, when the upload
+    /// path recorded one: the payload bytes the transport observed moving.
+    /// Display-only forward progress — it can reach `bytes_total` while the
+    /// CAS upload is still blocked and is never proof of durable completion
+    /// (`bytes_completed` is). Only an opted-in `list_activity` page carries
+    /// this member ([`ListActivityRequest::include_send_progress`]);
+    /// unsolicited `activity_changed` payloads never do, so old strict
+    /// decoders keep reading this provider. Omitted when no payload round
+    /// observed any movement.
+    #[serde(
+        default,
+        with = "crate::dec_u64::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub send_progress_bytes: Option<u64>,
     /// Display-only RFC 3339 timestamp.
     pub started_at: String,
     /// Last error, if the activity failed.
@@ -1402,6 +1421,15 @@ pub struct ListActivityRequest {
     pub cursor: Option<String>,
     /// Maximum records to return (<= 200).
     pub limit: u32,
+    /// Opt-in for the live send/processing estimates on this page: only an
+    /// opted-in page carries [`ActivityRecord::send_progress_bytes`]. A
+    /// client sets this after — and only after — the provider's hello
+    /// advertised the `activity_send_progress` feature; absent or false (the
+    /// default, and every old client) returns records without that member,
+    /// so old strict decoders keep reading this provider. Unsolicited
+    /// `activity_changed` events never opt in and never carry the member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_send_progress: Option<bool>,
 }
 request_method!(ListActivityRequest, "list_activity");
 
@@ -1734,7 +1762,66 @@ pub struct StatusChangedEvent {
     pub removed_connection_ids: Vec<Uuid>,
 }
 
+/// The wire shape of an activity record inside an unsolicited
+/// `activity_changed` event: exactly the IPC 1.0 members, never
+/// [`ActivityRecord::send_progress_bytes`]. The event boundary is structural
+/// — old strict decoders keep reading this provider's events no matter what
+/// a producer projects — and a projected [`ActivityRecord`] converts in
+/// through [`ActivityEventRecord::from`], which drops the estimate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct ActivityEventRecord {
+    /// Activity identifier.
+    pub activity_id: Uuid,
+    /// Connection the activity belongs to.
+    pub connection_id: Uuid,
+    /// Item the activity concerns, when known.
+    pub item_id: Option<Uuid>,
+    /// Display-only item name; internal object keys are never exposed.
+    pub item_name: String,
+    /// Direction.
+    pub direction: ActivityDirection,
+    /// Lifecycle phase.
+    pub phase: ActivityPhase,
+    /// Logical bytes completed and durably at rest (see
+    /// [`ActivityRecord::bytes_completed`]).
+    #[serde(with = "crate::dec_u64")]
+    pub bytes_completed: u64,
+    /// Logical bytes total, when known.
+    #[serde(
+        default,
+        with = "crate::dec_u64::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub bytes_total: Option<u64>,
+    /// Display-only RFC 3339 timestamp.
+    pub started_at: String,
+    /// Last error, if the activity failed.
+    pub last_error: Option<ErrorObject>,
+}
+
+impl From<&ActivityRecord> for ActivityEventRecord {
+    fn from(record: &ActivityRecord) -> Self {
+        Self {
+            activity_id: record.activity_id,
+            connection_id: record.connection_id,
+            item_id: record.item_id,
+            item_name: record.item_name.clone(),
+            direction: record.direction,
+            phase: record.phase,
+            bytes_completed: record.bytes_completed,
+            bytes_total: record.bytes_total,
+            started_at: record.started_at.clone(),
+            last_error: record.last_error.clone(),
+        }
+    }
+}
+
 /// `activity_changed` event payload.
+///
+/// Unsolicited: its records are the legacy [`ActivityEventRecord`] shape and
+/// never carry a send estimate, so old strict decoders keep reading this
+/// provider's events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct ActivityChangedEvent {
@@ -1742,7 +1829,7 @@ pub struct ActivityChangedEvent {
     #[serde(with = "crate::dec_u64")]
     pub sequence: u64,
     /// Changed activity records (batched).
-    pub changes: Vec<ActivityRecord>,
+    pub changes: Vec<ActivityEventRecord>,
 }
 
 /// `conflicts_changed` event payload.
@@ -1756,4 +1843,65 @@ pub struct ConflictsChangedEvent {
     pub changes: Vec<ConflictRecord>,
     /// Conflicts resolved/removed since the previous event.
     pub removed_conflict_ids: Vec<Uuid>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConnectionState;
+
+    /// Old IPC decoders accept exactly this closed set of connection states.
+    /// Every projection must stay inside it — the inventory-unstarted
+    /// projection rides on `pending_upload` with its typed diagnostic — so
+    /// compatibility never depends on a new wire value. The inner match is
+    /// deliberately wildcard-free: adding a variant breaks this pin and
+    /// forces the compatibility decision to be made again.
+    #[test]
+    fn connection_state_wire_values_are_the_legacy_closed_set() {
+        fn wire(state: ConnectionState) -> &'static str {
+            match state {
+                ConnectionState::UpToDate => "up_to_date",
+                ConnectionState::PendingUpload => "pending_upload",
+                ConnectionState::Uploading => "uploading",
+                ConnectionState::PublishingChanges => "publishing_changes",
+                ConnectionState::Downloading => "downloading",
+                ConnectionState::Offline => "offline",
+                ConnectionState::NeedsSignIn => "needs_sign_in",
+                ConnectionState::StorageSetupRequired => "storage_setup_required",
+                ConnectionState::PermissionDenied => "permission_denied",
+                ConnectionState::Conflict => "conflict",
+                ConnectionState::DiskFull => "disk_full",
+                ConnectionState::WriteSyncPaused => "write_sync_paused",
+            }
+        }
+        let states = [
+            ConnectionState::UpToDate,
+            ConnectionState::PendingUpload,
+            ConnectionState::Uploading,
+            ConnectionState::PublishingChanges,
+            ConnectionState::Downloading,
+            ConnectionState::Offline,
+            ConnectionState::NeedsSignIn,
+            ConnectionState::StorageSetupRequired,
+            ConnectionState::PermissionDenied,
+            ConnectionState::Conflict,
+            ConnectionState::DiskFull,
+            ConnectionState::WriteSyncPaused,
+        ];
+        for state in states {
+            // New encoder -> old decoder: only legacy spellings are emitted.
+            assert_eq!(
+                serde_json::to_value(state).unwrap(),
+                serde_json::Value::from(wire(state)),
+                "{state:?}"
+            );
+            // Old encoder -> new decoder: every legacy spelling still parses.
+            let encoded = serde_json::to_string(&state).unwrap();
+            assert_eq!(
+                serde_json::from_str::<ConnectionState>(&encoded).unwrap(),
+                state
+            );
+        }
+        // The closed set is exactly the legacy one: no newer spelling parses.
+        assert!(serde_json::from_str::<ConnectionState>("\"pending_discovery\"").is_err());
+    }
 }

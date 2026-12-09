@@ -291,7 +291,7 @@ fn smoke_create_placeholders_reports_existing_paths_without_overwrite() {
         identity: PlaceholderIdentity::directory(workspace, item),
         mark_in_sync: false,
     };
-    let first = create_placeholders(&root, &[create.clone()]).expect("batch");
+    let first = create_placeholders(&root, std::slice::from_ref(&create)).expect("batch");
     assert_eq!(first.len(), 1);
     // Second create must report the existing path for reconciliation and
     // must not overwrite it.

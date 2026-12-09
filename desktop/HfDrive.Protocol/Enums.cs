@@ -308,6 +308,15 @@ public enum ProbeOutcome
 /// </summary>
 public static class StatusDisplayText
 {
+    /// <summary>
+    /// The canonical inventory-unstarted diagnostic message: the exact
+    /// contract text of the provider's typed <c>Busy</c> diagnostic for an
+    /// unstarted ordinary inventory. Consumers key the "pending discovery"
+    /// display on it.
+    /// </summary>
+    public const string InventoryUnstartedMessage =
+        "the ordinary inventory has not been observed yet: remote changes are unknown until the first listing completes and local files are preserved";
+
     /// <summary>Returns the exact display string for a connection state.</summary>
     public static string Get(ConnectionState state) => state switch
     {
@@ -325,4 +334,37 @@ public static class StatusDisplayText
         ConnectionState.WriteSyncPaused => "Write sync paused",
         _ => throw new ArgumentOutOfRangeException(nameof(state), state, "unknown connection state"),
     };
+
+    /// <summary>
+    /// Evidence-aware display for a live status: an unstarted inventory rides
+    /// on the legacy <see cref="ConnectionState.PendingUpload"/> state so old
+    /// decoders stay valid, and its typed <c>Busy</c> diagnostic carries the
+    /// real meaning. "Pending discovery" renders only when that diagnostic is
+    /// the message's primary clause and no genuine local work is queued:
+    /// secondary evidence or manual-action clauses keep the meaning beside
+    /// their own primary, and real pending/dirty work keeps the ordinary
+    /// queued-upload wording.
+    /// </summary>
+    public static string Get(ConnectionStatus status) =>
+        Get(status.State, status.LastError, status.PendingFiles + status.DirtyFiles);
+
+    /// <summary>Evidence-aware display from the state, diagnostic and queued-work count.</summary>
+    public static string Get(ConnectionState state, ProtocolError? lastError, int queuedFiles) =>
+        state == ConnectionState.PendingUpload
+            && queuedFiles == 0
+            && IsPrimaryInventoryUnstarted(lastError)
+            ? "Pending discovery"
+            : Get(state);
+
+    /// <summary>Whether the diagnostic's primary clause is the typed inventory-unstarted one.</summary>
+    public static bool IsPrimaryInventoryUnstarted(ProtocolError? lastError) =>
+        lastError is { } error
+        && error.Code == ProtocolErrorCode.Busy
+        && PrimaryClause(error.Message) == InventoryUnstartedMessage;
+
+    private static string PrimaryClause(string message)
+    {
+        int cut = message.IndexOf("; ", StringComparison.Ordinal);
+        return cut < 0 ? message : message[..cut];
+    }
 }

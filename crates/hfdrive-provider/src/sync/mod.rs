@@ -53,7 +53,8 @@ pub(crate) mod test_support;
 
 pub use cfapi_pump::{PumpChild, PumpHost, PumpOutcome, run_pump};
 pub use controller::{
-    ConnectionConfig, ConnectionHealth, ConnectionRuntime, RuntimeState, WatchFailure, WatchUpdate,
+    ConnectionConfig, ConnectionHealth, ConnectionRuntime, HealthError, RuntimeState, WatchFailure,
+    WatchUpdate,
 };
 pub use engine::{
     ConnectionServices, EngineConfig, EngineError, SyncEngine, UnlinkFile, UnlinkMode,

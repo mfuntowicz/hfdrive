@@ -958,6 +958,110 @@
           ],
           "description": "nullable; optional object properties are omitted from canonical output"
         },
+        "send_progress_bytes": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,19})$",
+              "description": "canonical decimal u64"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "nullable; live upload send/processing estimate, never durable completion — only on list_activity pages opted in via include_send_progress and never in activity_changed events; optional object properties are omitted from canonical output"
+        },
+        "started_at": {
+          "type": "string"
+        },
+        "last_error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/error_object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "nullable; optional object properties are omitted from canonical output"
+        }
+      },
+      "required": [
+        "activity_id",
+        "connection_id",
+        "item_name",
+        "direction",
+        "phase",
+        "bytes_completed",
+        "started_at"
+      ]
+    },
+    "activity_event_record": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "activity_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "connection_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "item_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "nullable; optional object properties are omitted from canonical output"
+        },
+        "item_name": {
+          "type": "string"
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "upload",
+            "download",
+            "metadata"
+          ]
+        },
+        "phase": {
+          "type": "string",
+          "enum": [
+            "observed",
+            "snapshot",
+            "uploading",
+            "publishing",
+            "downloading",
+            "completed",
+            "failed",
+            "conflict"
+          ]
+        },
+        "bytes_completed": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,19})$",
+          "description": "canonical decimal u64"
+        },
+        "bytes_total": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,19})$",
+              "description": "canonical decimal u64"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "nullable; optional object properties are omitted from canonical output"
+        },
         "started_at": {
           "type": "string"
         },
@@ -1359,7 +1463,7 @@
         "changes": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/activity_record"
+            "$ref": "#/$defs/activity_event_record"
           }
         }
       },
@@ -2407,8 +2511,16 @@
           "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
         },
         "staging_operation_id": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "nullable; optional object properties are omitted from canonical output"
         }
       },
       "required": [
@@ -2967,6 +3079,17 @@
           "minimum": 1,
           "maximum": 200,
           "description": "page size limit (max 200)"
+        },
+        "include_send_progress": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "nullable; opt-in for send_progress_bytes on this page — a client sends it only when the provider advertised the activity_send_progress feature, and absent/false/old clients get records without that member; optional object properties are omitted from canonical output"
         }
       },
       "required": [

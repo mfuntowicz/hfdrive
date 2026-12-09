@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::auth::NativeLease;
 use crate::http;
 use crate::store::{
-    self, NativeBucketStore, NativeTreeEntry, ObjectMetadata, PageCursor, TreePage,
+    self, NativeBucketStore, NativeTreeEntry, ObjectMetadata, PageCursor, TreePage, TreePageQuery,
 };
 use crate::wire::{self, BucketSummaryWire, HeadRecord};
 use crate::{NativeApi, NativeConfig, NativeError};
@@ -545,7 +545,7 @@ impl<T: TokenSource> NativeControl<T> {
             owner_namespace: bucket.owner_namespace.clone(),
         };
         // Identity pin: the live stable id must still match the selected one.
-        match self
+        if self
             .resolve_bucket(
                 lease,
                 &owner,
@@ -553,16 +553,12 @@ impl<T: TokenSource> NativeControl<T> {
                 Some(&bucket.bucket_id),
                 cancel,
             )
-            .await?
-        {
-            None => {
-                return Ok(PrefixInspection {
-                    prefix: prefix.clone(),
-                    state: PrefixState::Missing,
-                    entries: Vec::new(),
-                });
-            }
-            Some(_) => {}
+            .await?.is_none() {
+            return Ok(PrefixInspection {
+                prefix: prefix.clone(),
+                state: PrefixState::Missing,
+                entries: Vec::new(),
+            });
         }
 
         let mut cursor: Option<PageCursor> = None;
@@ -578,10 +574,12 @@ impl<T: TokenSource> NativeControl<T> {
                 &self.api,
                 lease,
                 bucket,
-                Some(prefix.as_str()),
-                true,
-                100,
-                cursor,
+                TreePageQuery {
+                    prefix: Some(prefix.as_str()),
+                    recursive: true,
+                    limit: 100,
+                    cursor,
+                },
                 cancel,
             )
             .await?;
@@ -640,6 +638,9 @@ impl<T: TokenSource> NativeControl<T> {
 
     /// One bounded listing page under any prefix (setup preview, probe
     /// inspection). Same-origin pagination rules as the storage plane.
+    // Preserve the established public control-plane signature; the internal
+    // fetch groups the listing options without changing downstream callers.
+    #[allow(clippy::too_many_arguments)]
     pub async fn list_tree_page(
         &self,
         lease: &NativeLease,
@@ -651,7 +652,16 @@ impl<T: TokenSource> NativeControl<T> {
         cancel: &CancellationToken,
     ) -> Result<TreePage, NativeError> {
         store::tree_page(
-            &self.api, lease, bucket, prefix, recursive, limit, cursor, cancel,
+            &self.api,
+            lease,
+            bucket,
+            TreePageQuery {
+                prefix,
+                recursive,
+                limit,
+                cursor,
+            },
+            cancel,
         )
         .await
     }

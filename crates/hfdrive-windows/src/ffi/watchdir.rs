@@ -278,11 +278,11 @@ fn decode_batch(buffer: &[u8]) -> (Vec<RawNotify>, bool) {
         let Some(name_end) = NOTIFY_NAME_OFFSET.checked_add(name_bytes) else {
             return (out, false);
         };
-        if name_bytes % 2 != 0 || name_end > header.len() {
+        if !name_bytes.is_multiple_of(2) || name_end > header.len() {
             return (out, false);
         }
         let name = header[NOTIFY_NAME_OFFSET..name_end]
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         out.push(RawNotify { action, name });
@@ -319,7 +319,7 @@ mod tests {
         let mut bytes = vec![0u8; 12 + units.len() * 2];
         bytes[4..8].copy_from_slice(&action.to_le_bytes());
         bytes[8..12].copy_from_slice(&((units.len() * 2) as u32).to_le_bytes());
-        for (slot, unit) in bytes[12..].chunks_exact_mut(2).zip(units) {
+        for (slot, unit) in bytes[12..].as_chunks_mut::<2>().0.iter_mut().zip(units) {
             slot.copy_from_slice(&unit.to_le_bytes());
         }
         bytes

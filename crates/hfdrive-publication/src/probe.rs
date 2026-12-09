@@ -537,25 +537,22 @@ struct MiniSource<'a, T: ProbeTransport> {
 }
 
 impl<T: ProbeTransport> AncestrySource for MiniSource<'_, T> {
-    fn read_commit(
+    async fn read_commit(
         &self,
         lease: &NativeLease,
         commit: CommitId,
         cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<BoundedRecord, PublicationError>> + Send {
-        async move {
-            let name = format!("commits/{commit}.json");
-            let key =
-                ProbeKey::new(self.run_id, &name).map_err(|_| PublicationError::KeyOutOfScope)?;
-            read_with_absence_retry(
-                self.transport,
-                lease,
-                &key,
-                format::MAX_COMMIT_BYTES,
-                cancel,
-            )
-            .await
-        }
+    ) -> Result<BoundedRecord, PublicationError> {
+        let name = format!("commits/{commit}.json");
+        let key = ProbeKey::new(self.run_id, &name).map_err(|_| PublicationError::KeyOutOfScope)?;
+        read_with_absence_retry(
+            self.transport,
+            lease,
+            &key,
+            format::MAX_COMMIT_BYTES,
+            cancel,
+        )
+        .await
     }
 }
 
@@ -1176,7 +1173,7 @@ where
             .await?;
         match self
             .transport
-            .create(&lease, &key, body.clone(), cancel)
+            .create(lease, &key, body.clone(), cancel)
             .await
         {
             Ok(PublishOutcome::Committed) => {
@@ -1198,7 +1195,7 @@ where
             Ok(PublishOutcome::Ambiguous) => {
                 let state = self
                     .ambiguous_create_state(
-                        &lease,
+                        lease,
                         request,
                         &key,
                         name,
@@ -1221,7 +1218,7 @@ where
             Err(err) => {
                 let state = if publication_effect_unknown(&err) {
                     self.ambiguous_create_state(
-                        &lease,
+                        lease,
                         request,
                         &key,
                         name,
@@ -1249,7 +1246,7 @@ where
         let first = self
             .transport
             .read(
-                &lease,
+                lease,
                 &key,
                 crate::transport::MAX_PROBE_RECORD_BYTES,
                 cancel,
@@ -1258,7 +1255,7 @@ where
         let second = self
             .transport
             .read(
-                &lease,
+                lease,
                 &key,
                 crate::transport::MAX_PROBE_RECORD_BYTES,
                 cancel,
@@ -1325,7 +1322,7 @@ where
             .await?;
         match self
             .transport
-            .create(&lease, &key, body.clone(), cancel)
+            .create(lease, &key, body.clone(), cancel)
             .await
         {
             Ok(PublishOutcome::Committed) => {
@@ -1353,7 +1350,7 @@ where
                 // resume cannot issue another create over unresolved cleanup.
                 let observed_state = self
                     .ambiguous_create_state(
-                        &lease,
+                        lease,
                         request,
                         &key,
                         name,
@@ -1381,7 +1378,7 @@ where
                 // even after the credentials were corrected.
                 let observed_state = if publication_effect_unknown(&err) {
                     self.ambiguous_create_state(
-                        &lease,
+                        lease,
                         request,
                         &key,
                         name,
@@ -1408,7 +1405,7 @@ where
         }
         match self
             .transport
-            .create(&lease, &key, body.clone(), cancel)
+            .create(lease, &key, body.clone(), cancel)
             .await
         {
             Ok(PublishOutcome::PreconditionFailed) => {
@@ -1440,7 +1437,7 @@ where
         let current = self
             .transport
             .read(
-                &lease,
+                lease,
                 &key,
                 crate::transport::MAX_PROBE_RECORD_BYTES,
                 cancel,
@@ -1450,8 +1447,8 @@ where
         let left = ProbeRecord::new(br#"{"probe":"writer-a"}"#.to_vec()).unwrap();
         let right = ProbeRecord::new(br#"{"probe":"writer-b"}"#.to_vec()).unwrap();
         let (first, second) = tokio::join!(
-            self.transport.replace(&lease, &key, &etag, left, cancel),
-            self.transport.replace(&lease, &key, &etag, right, cancel)
+            self.transport.replace(lease, &key, &etag, left, cancel),
+            self.transport.replace(lease, &key, &etag, right, cancel)
         );
         let wins = [&first, &second]
             .iter()
@@ -1483,7 +1480,7 @@ where
         // validator is refused locally before any dispatch.
         match self
             .transport
-            .replace(&lease, &key, &etag, body.clone(), cancel)
+            .replace(lease, &key, &etag, body.clone(), cancel)
             .await
         {
             Ok(PublishOutcome::PreconditionFailed) => {
@@ -1649,7 +1646,7 @@ where
         match self
             .transport
             .create(
-                &lease,
+                lease,
                 &head_key,
                 ProbeRecord::new(head0_bytes).unwrap(),
                 cancel,
@@ -1673,7 +1670,7 @@ where
             Ok(PublishOutcome::Ambiguous) => {
                 let state = self
                     .ambiguous_create_state(
-                        &lease,
+                        lease,
                         request,
                         &head_key,
                         head_name,
@@ -1698,7 +1695,7 @@ where
                 // dispatch requires owner-specific recovery evidence.
                 let state = if publication_effect_unknown(&err) {
                     self.ambiguous_create_state(
-                        &lease,
+                        lease,
                         request,
                         &head_key,
                         head_name,
@@ -1722,7 +1719,7 @@ where
         }
         let head_record = self
             .transport
-            .read(&lease, &head_key, format::MAX_HEAD_BYTES, cancel)
+            .read(lease, &head_key, format::MAX_HEAD_BYTES, cancel)
             .await?;
         let etag = head_record.etag().clone();
 
@@ -1730,7 +1727,7 @@ where
         let _ignored = self
             .transport
             .replace(
-                &lease,
+                lease,
                 &head_key,
                 &etag,
                 ProbeRecord::new(to_head_bytes(&head1)?).unwrap(),
@@ -1741,7 +1738,7 @@ where
         // Recovery: resolve the candidate purely from committed ancestry.
         let current = match self
             .transport
-            .read(&lease, &head_key, format::MAX_HEAD_BYTES, cancel)
+            .read(lease, &head_key, format::MAX_HEAD_BYTES, cancel)
             .await
         {
             Ok(record) => match decode_head(record.body()) {
@@ -1838,14 +1835,13 @@ async fn write_probe_capture(
             .await
             .map_err(|_| ProbeError::Staging)?;
     }
-    if let Ok(metadata) = tokio::fs::metadata(path).await {
-        if metadata.len() == probe_payload_len() {
+    if let Ok(metadata) = tokio::fs::metadata(path).await
+        && metadata.len() == probe_payload_len() {
             let digest = hash_file(path, cancel).await?;
             if digest == probe_payload_sha256() {
                 return Ok((probe_payload_len(), digest));
             }
         }
-    }
     let mut file = tokio::fs::File::create(path)
         .await
         .map_err(|_| ProbeError::Staging)?;

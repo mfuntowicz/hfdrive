@@ -358,7 +358,7 @@ pub(crate) enum HeadState {
 #[derive(Clone, Debug)]
 pub(crate) enum BindingState {
     Absent,
-    Record(WorkspaceBindingRecord),
+    Record(Box<WorkspaceBindingRecord>),
     Invalid(String),
 }
 
@@ -404,7 +404,7 @@ pub(crate) async fn read_binding_state<T: hfdrive_auth::TokenSource>(
     match bytes {
         None => Ok(BindingState::Absent),
         Some(bytes) => match WorkspaceBindingRecord::decode(&bytes) {
-            Ok(record) => Ok(BindingState::Record(record)),
+            Ok(record) => Ok(BindingState::Record(Box::new(record))),
             Err(failure) => Ok(BindingState::Invalid(failure.to_string())),
         },
     }
@@ -1003,8 +1003,8 @@ pub(crate) fn classify_namespace(
             binding: None,
         }),
         (HeadState::Record(head), BindingState::Record(record)) => {
-            if record.workspace_id != head.workspace_id.as_uuid().clone()
-                || record.root_item_id != head.root_item_id.as_uuid().clone()
+            if record.workspace_id != *head.workspace_id.as_uuid()
+                || record.root_item_id != *head.root_item_id.as_uuid()
             {
                 return Err(NamespaceRejection {
                     reason: "the binding record and the committed HEAD name different workspaces"
@@ -1015,7 +1015,7 @@ pub(crate) fn classify_namespace(
             }
             Ok(WorkspaceState::Established {
                 head: head.clone(),
-                binding: Some(record.clone()),
+                binding: Some(record.as_ref().clone()),
             })
         }
         (HeadState::Record(_), BindingState::Invalid(detail)) => Err(NamespaceRejection {
@@ -1026,7 +1026,7 @@ pub(crate) fn classify_namespace(
         (HeadState::Missing, BindingState::Record(record)) => {
             let advanced = advanced_bootstrap_entries(entries, record);
             if advanced.is_empty() {
-                Ok(WorkspaceState::ResumableBootstrap(record.clone()))
+                Ok(WorkspaceState::ResumableBootstrap(record.as_ref().clone()))
             } else {
                 Err(NamespaceRejection {
                     reason: "HEAD is missing from a workspace with retained post-bootstrap history; the initial catalog is never restored over it".to_owned(),
@@ -1189,12 +1189,8 @@ mod tests {
     #[test]
     fn listed_control_records_with_direct_absence_require_fresh_review() {
         let inventory = vec![entry(HEAD_KEY), entry(BINDING_KEY)];
-        let rejection = classify_namespace(
-            &inventory,
-            &HeadState::Missing,
-            &BindingState::Absent,
-        )
-        .expect_err("listed HEAD/binding cannot disappear into an Enable decision");
+        let rejection = classify_namespace(&inventory, &HeadState::Missing, &BindingState::Absent)
+            .expect_err("listed HEAD/binding cannot disappear into an Enable decision");
         assert!(rejection.refresh_required);
         assert_eq!(
             rejection.paths,
@@ -1401,15 +1397,23 @@ mod tests {
             directory(".hfdrive/catalog"),
             directory(".hfdrive/commits"),
         ];
-        let state = classify_namespace(&entries, &HeadState::Record(head()), &BindingState::Absent)
-            .unwrap();
+        let state = classify_namespace(
+            &entries,
+            &HeadState::Record(head()),
+            &BindingState::Absent,
+        )
+        .unwrap();
         assert!(matches!(state, WorkspaceState::Established { .. }));
     }
 
     #[test]
     fn valid_head_connects_and_the_binding_may_be_completed_after_review() {
-        let state =
-            classify_namespace(&[], &HeadState::Record(head()), &BindingState::Absent).unwrap();
+        let state = classify_namespace(
+            &[],
+            &HeadState::Record(head()),
+            &BindingState::Absent,
+        )
+        .unwrap();
         assert!(!state.enable());
         assert!(state.binding_record().is_none());
         assert_eq!(
@@ -1423,7 +1427,7 @@ mod tests {
         let state = classify_namespace(
             &[entry(".hfdrive/sync/binding.json"), entry(".hfdrive/HEAD")],
             &HeadState::Record(head()),
-            &BindingState::Record(record()),
+            &BindingState::Record(Box::new(record())),
         )
         .unwrap();
         assert!(!state.enable());
@@ -1447,7 +1451,7 @@ mod tests {
         let state = classify_namespace(
             &entries,
             &HeadState::Missing,
-            &BindingState::Record(record()),
+            &BindingState::Record(Box::new(record())),
         )
         .unwrap();
         assert!(state.enable());
@@ -1474,7 +1478,7 @@ mod tests {
             let rejection = classify_namespace(
                 &[entry(retained)],
                 &HeadState::Missing,
-                &BindingState::Record(record()),
+                &BindingState::Record(Box::new(record())),
             )
             .unwrap_err();
             assert!(rejection.reason.contains("post-bootstrap history"));
@@ -1490,7 +1494,7 @@ mod tests {
             classify_namespace(
                 &[entry(&expected_key)],
                 &HeadState::Missing,
-                &BindingState::Record(record()),
+                &BindingState::Record(Box::new(record())),
             )
             .unwrap()
             .enable(),
@@ -1504,7 +1508,7 @@ mod tests {
         let rejection = classify_namespace(
             &[entry(foreign)],
             &HeadState::Missing,
-            &BindingState::Record(record()),
+            &BindingState::Record(Box::new(record())),
         )
         .unwrap_err();
         assert!(rejection.reason.contains("post-bootstrap history"));
@@ -1518,7 +1522,7 @@ mod tests {
         let rejection = classify_namespace(
             &[],
             &HeadState::Record(head()),
-            &BindingState::Record(other),
+            &BindingState::Record(Box::new(other)),
         )
         .unwrap_err();
         assert!(rejection.reason.contains("different workspaces"));

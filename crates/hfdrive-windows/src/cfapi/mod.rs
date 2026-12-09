@@ -28,7 +28,9 @@ pub mod transfers;
 
 mod connection;
 
-pub use connection::{CfConnection, ConnectConfig};
+#[cfg(debug_assertions)]
+pub use connection::fail_disconnects_for_test;
+pub use connection::{CfConnection, ConnectConfig, SyncProviderStatus};
 pub use events::{
     AckToken, CancelRanges, CancelTarget, CompletionEvent, DeleteCompletion, DeleteNotification,
     FetchFailure, FetchRequest, PlaceholdersRequest, ProviderEvent, RenameCompletion,
@@ -37,9 +39,9 @@ pub use events::{
 pub use identity::{IDENTITY_LEN, IdentityError, PlaceholderIdentity};
 pub use ops::{
     FreeSpaceEvidence, GuardMismatch, GuardOutcome, MetadataSpec, PinOutcome, PinRequest,
-    PlaceholderCreate, PlaceholderOutcome, PlaceholderRequestOutcome, UpdateSpec,
+    PlaceholderCreate, PlaceholderOutcome, PlaceholderRequestOutcome, UpdateSpec, convert_pending,
     convert_published, create_placeholders, dehydrate, hydrate_range, read_placeholder_identity,
-    revert_to_normal, set_in_sync, set_pin_state, update_placeholder,
+    revert_to_normal, set_in_sync, set_not_in_sync, set_pin_state, update_placeholder,
 };
 pub use registration::{
     HFDRIVE_PROVIDER_GUID, HardlinkPolicy, HydrationModifiers, HydrationPolicy, PopulationPolicy,

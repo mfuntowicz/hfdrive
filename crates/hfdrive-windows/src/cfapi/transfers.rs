@@ -130,9 +130,9 @@ pub fn validate_chunk(chunk: &TransferChunk, file_size: u64) -> CfResult<()> {
     if chunk.len == 0 {
         return Ok(());
     }
-    let aligned_start = chunk.offset % TRANSFER_ALIGNMENT == 0;
+    let aligned_start = chunk.offset.is_multiple_of(TRANSFER_ALIGNMENT);
     let ends_at_eof = chunk.offset + chunk.len == file_size;
-    let aligned_len = chunk.len % TRANSFER_ALIGNMENT == 0;
+    let aligned_len = chunk.len.is_multiple_of(TRANSFER_ALIGNMENT);
     if aligned_start && (aligned_len || ends_at_eof) {
         Ok(())
     } else {

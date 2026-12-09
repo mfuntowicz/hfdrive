@@ -88,6 +88,33 @@ pub(crate) fn open_query(path: &Path, open_reparse_point: bool) -> Result<OwnedH
     }
 }
 
+/// Open an existing file or directory to bind it against replacement: query
+/// access only, but delete sharing is **denied**, so no other process can
+/// rename or remove the object while the binding is held. A registration
+/// holds this through its WinRT effect so the path it resolves always names
+/// the bound object.
+pub(crate) fn open_bound(path: &Path) -> Result<OwnedHandle, u32> {
+    let w = wide(path);
+    // SAFETY: `w` is NUL-terminated; the returned handle has one RAII owner.
+    unsafe {
+        let raw = CreateFileW(
+            windows::core::PCWSTR(w.as_ptr()),
+            GENERIC_READ.0 | windows::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(
+                FILE_FLAG_BACKUP_SEMANTICS.0
+                    | FILE_FLAG_SEQUENTIAL_SCAN.0
+                    | FILE_FLAG_OPEN_REPARSE_POINT.0,
+            ),
+            None,
+        )
+        .map_err(|e| error_code(&e))?;
+        OwnedHandle::from_raw(raw).ok_or_else(last_error_code)
+    }
+}
+
 /// Open one final file/directory object for a guarded rename. Delete sharing
 /// is denied while the object is inspected and moved, so the checked object
 /// cannot be removed or replaced by a path race between check and rename.
@@ -400,7 +427,7 @@ pub(crate) fn final_path(handle: &impl Win32Handle) -> Result<String, u32> {
         return Err(last_error_code());
     }
     buf.truncate(len as usize);
-    Ok(String::from_utf16(&buf).map_err(|_| ERROR_INVALID_PARAMETER)?)
+    String::from_utf16(&buf).map_err(|_| ERROR_INVALID_PARAMETER)
 }
 
 /// Volume GUID path (`\\?\Volume{...}\`) for the volume containing `path`.

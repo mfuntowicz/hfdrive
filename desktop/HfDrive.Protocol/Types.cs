@@ -214,11 +214,27 @@ public sealed record ActivityRecord
     /// <summary>Lifecycle phase.</summary>
     public required ActivityPhase Phase { get; init; }
 
-    /// <summary>Logical bytes completed (decimal string on the wire).</summary>
+    /// <summary>
+    /// Logical bytes completed and durably at rest (decimal string on the
+    /// wire): real delivered bytes for a download, and for an upload only
+    /// durable upload bytes (a payload bound at its key, or content whose CAS
+    /// upload completed). Never a plan and never a live estimate — an upload
+    /// whose CAS commit is blocked or rejected completes at 0 here.
+    /// </summary>
     public required ulong BytesCompleted { get; init; }
 
     /// <summary>Logical bytes total, when known (decimal string on the wire).</summary>
     public ulong? BytesTotal { get; init; }
+
+    /// <summary>
+    /// Live send/processing estimate of an in-flight upload, when the upload
+    /// path recorded one (decimal string on the wire): the payload bytes the
+    /// transport observed moving. Display-only forward progress — it can
+    /// reach <see cref="BytesTotal"/> while the CAS upload is still blocked
+    /// and is never proof of durable completion (<see cref="BytesCompleted"/>
+    /// is). Omitted when no payload round observed any movement.
+    /// </summary>
+    public ulong? SendProgressBytes { get; init; }
 
     /// <summary>Display-only RFC 3339 timestamp.</summary>
     public required string StartedAt { get; init; }

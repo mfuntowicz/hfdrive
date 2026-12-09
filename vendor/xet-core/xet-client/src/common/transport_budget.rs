@@ -164,12 +164,25 @@ pub async fn collect_gated_with_hook(
 }
 
 /// A static request body whose encoded bytes are gated at the upload boundary
-/// as the transport sends them.
-pub fn gated_static_body(data: impl Into<Bytes>, direction: Direction) -> Body {
+/// as the transport sends them (native: the stream is gated as it goes).
+#[cfg(not(target_family = "wasm"))]
+pub async fn gated_static_body(data: impl Into<Bytes>, direction: Direction) -> Body {
+    let _ = &data;
     Body::wrap_stream(gate_stream(
         futures::stream::iter([Ok::<_, std::io::Error>(data.into())]),
         direction,
     ))
+}
+
+/// On wasm `reqwest::Body` has no `wrap_stream`: the budget is awaited for
+/// the whole (control-sized) payload **before** it is handed to the
+/// transport — the gate still applies at the upload boundary, it just
+/// precedes the send instead of pacing it. Bulk stream gating is native.
+#[cfg(target_family = "wasm")]
+pub async fn gated_static_body(data: impl Into<Bytes>, direction: Direction) -> Body {
+    let data = data.into();
+    gate(direction, data.len() as u64).await;
+    Body::from(data)
 }
 
 #[cfg(test)]

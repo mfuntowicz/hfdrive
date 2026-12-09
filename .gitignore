@@ -1,6 +1,11 @@
 /target/
 /artifacts/
 **/bin/
+# ...except the vendored xet crates' `internal-tools` bin targets, whose
+# sources live under `src/**/bin/`: a clean checkout must keep them.
+!vendor/xet-core/xet-data/src/processing/bin/
+!vendor/xet-core/hf-xet/src/bin/
+!vendor/xet-core/xet-client/src/chunk_cache/bin/
 **/obj/
 .vs/
 *.user

@@ -510,7 +510,7 @@ async fn removal_requires_a_known_connection() {
 
     // Unknown removals leave the registry untouched.
     assert_eq!(account.list_connections().await.unwrap().len(), 1);
-    assert!(store.reconcile_connections().await.unwrap().len() >= 1);
+    assert!(!store.reconcile_connections().await.unwrap().is_empty());
     store.close().await.unwrap();
 }
 

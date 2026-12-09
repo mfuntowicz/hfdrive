@@ -83,12 +83,10 @@ fn registration_policy_is_frozen_to_the_supported_combination() {
 
 #[test]
 fn candidate_registration_does_not_require_enumerating_deleted_roots() {
-    use hfdrive_windows::cfapi::{
-        RegistrationInfo, RegistrationOutcome, register_sync_root, unregister_sync_root,
-    };
+    use hfdrive_windows::cfapi::{RegistrationInfo, register_sync_root, unregister_sync_root};
     use hfdrive_windows::filesystem::{FsError, RootContext, validate_sync_root};
 
-    let directory = tempfile::tempdir().unwrap();
+    let mut directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("candidate");
     let other = directory.path().join("other");
     std::fs::create_dir(&root).unwrap();
@@ -109,10 +107,37 @@ fn candidate_registration_does_not_require_enumerating_deleted_roots() {
     let info = RegistrationInfo {
         connection,
         display_name: "HF Drive registration test".to_owned(),
-        icon_resource: "@HFDrive,-101".to_owned(),
+        // The upgrade-stable system reference every registration uses.
+        icon_resource: hfdrive_windows::cfapi::registration::ICON_RESOURCE.to_owned(),
         version: "0.1.0".to_owned(),
     };
-    register_sync_root(&validated, sid, &info).unwrap();
+    // The fixture may hold a live sync root from here on: automatic deletion
+    // is disabled before the first registration effect so any panic leaves
+    // the tree behind instead of deleting a live root's directory. The
+    // guarded teardown re-enables deletion only once native retirement is
+    // proven at the known connection path (or retains the tree).
+    directory.disable_cleanup(true);
+    let first = register_sync_root(&validated, sid, &info);
+    if first.is_err() {
+        // Even a pre-mutation preparation failure must not leave the tree
+        // behind without attempting retirement: the fenced teardown runs
+        // first and, when it is proven, the tree is deleted; otherwise both
+        // the registration and the retirement errors are reported with the
+        // retained path.
+        let retirement = unregister_sync_root(sid, connection, &validated.final_path);
+        if matches!(retirement, Ok(true)) {
+            // The retirement is proven — the tree may go.
+            directory.disable_cleanup(false);
+            directory.close().unwrap();
+        } else {
+            let retained = directory.keep();
+            panic!(
+                "the disposable registration failed ({first:?}); retirement {retirement:?}; the tree is retained at {}",
+                retained.display()
+            );
+        }
+        panic!("the disposable registration failed ({first:?}); the retirement proved and the tree is gone");
+    }
     let registered = hfdrive_windows::cfapi::sync_root_registered_at_path(&validated.final_path);
     let presence = hfdrive_windows::cfapi::registration::sync_root_registered(sid, connection);
     context.existing_sync_root_id = Some(sync_root_id(sid, connection).unwrap());
@@ -120,20 +145,59 @@ fn candidate_registration_does_not_require_enumerating_deleted_roots() {
     let wrong_root = validate_sync_root(&other, &context);
     context.existing_sync_root_id = Some(sync_root_id(sid, ConnectionId::new()).unwrap());
     let wrong_id = validate_sync_root(&root, &context);
+    // Black-box: the unforced registration must leave the restored state in
+    // place. The outcome is deliberately not predicted from an earlier probe
+    // — the decision takes its own evidence inside its fence — so the
+    // assertions below are the state after the call.
     let adopted = register_sync_root(&validated, sid, &info);
+    let presence_after_adopt =
+        hfdrive_windows::cfapi::registration::sync_root_registered(sid, connection);
+    let native_after_adopt =
+        hfdrive_windows::cfapi::sync_root_registered_at_path(&validated.final_path);
     let rebind = register_sync_root(&other_root, sid, &info);
-    unregister_sync_root(sid, connection).unwrap();
+    let unregistered = unregister_sync_root(sid, connection, &validated.final_path);
     let presence_after_teardown =
         hfdrive_windows::cfapi::registration::sync_root_registered(sid, connection);
     // Teardown is idempotent: unregistering an absent registration succeeds.
-    unregister_sync_root(sid, connection).unwrap();
+    let unregister_again = unregister_sync_root(sid, connection, &validated.final_path);
+    // A teardown that failed before native retirement must retain the tree —
+    // deleting a still-registered root's tree is exactly the crash surface
+    // the synchronous teardown exists to prevent. The settlement proof is
+    // the fenced retirement proof each unregistration returns itself — a
+    // later unfenced query could observe a replacement registered in between
+    // — so only two positive proofs settle the teardown. The ID-scoped
+    // presence proof reports absence while a native root is live (a missing
+    // record hides it), so it is an assertion, never the settlement proof.
+    let settled = matches!(unregistered, Ok(true))
+        && matches!(unregister_again, Ok(true))
+        && presence_after_teardown
+            .as_ref()
+            .is_ok_and(|present| !*present);
+    if !settled {
+        let retained = directory.keep();
+        panic!(
+            "failed to retire the registration test root \
+             ({unregistered:?}, {unregister_again:?}, {presence_after_teardown:?}): {}",
+            retained.display()
+        );
+    }
+    // Teardown is settled: the tree holds no live root and may go.
+    directory.disable_cleanup(false);
     assert_eq!(
         reconnect.unwrap().identity.file_id,
         validated.identity.file_id
     );
     assert!(matches!(wrong_root, Err(FsError::OverlapsSyncRoot { .. })));
     assert!(matches!(wrong_id, Err(FsError::OverlapsSyncRoot { .. })));
-    assert_eq!(adopted.unwrap(), RegistrationOutcome::AlreadyRegistered);
+    assert!(adopted.is_ok(), "the unforced registration succeeds");
+    assert!(
+        presence_after_adopt.unwrap(),
+        "the restored registration is present after the unforced call"
+    );
+    assert!(
+        native_after_adopt.unwrap(),
+        "the native root is still at the known connection path"
+    );
     assert!(matches!(rebind, Err(CfError::Precondition(_))));
     assert!(
         registered.unwrap(),

@@ -22,7 +22,7 @@ pub fn validate_component(name: &str) -> Result<(), NameCheckError> {
 /// portable name), and embedded NUL truncates nothing — a NUL anywhere is
 /// rejected.
 pub fn decode_component(units: &[u16]) -> Result<String, NameCheckError> {
-    if units.iter().any(|&u| u == 0) {
+    if units.contains(&0) {
         return Err(NameCheckError::ControlCharacter);
     }
     match String::from_utf16(units) {

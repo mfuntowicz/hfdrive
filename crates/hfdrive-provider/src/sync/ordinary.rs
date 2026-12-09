@@ -21,8 +21,10 @@ pub(crate) enum OrdinaryPlanError {
     VersionConflict(VersionId),
     #[error("ordinary path is not representable: {0}")]
     InvalidPath(#[from] OrdinaryPathError),
+    #[cfg(test)]
     #[error("catalog item {0} has missing or non-root ancestry")]
     MissingAncestor(ItemId),
+    #[cfg(test)]
     #[error("catalog item {0} exceeds the namespace depth bound")]
     TooDeep(ItemId),
     #[error("catalog item {0} is not a valid directory record")]
@@ -44,6 +46,7 @@ pub(crate) fn ordinary_item_id(workspace: WorkspaceId, path: &OrdinaryPath) -> I
 /// Exact paths of every catalog item, including tombstones (which may be
 /// undeleted by a later ordinary observation). No upload ID or local alias is
 /// used as a bucket path.
+#[cfg(test)]
 pub(crate) fn catalog_paths(
     view: &CatalogView,
     root_item_id: ItemId,
@@ -582,11 +585,9 @@ mod tests {
         assert_eq!(parents[0].deletion_operation, None);
         assert_eq!(parents[0].item_revision, revision);
         assert_eq!(file.parent_id, Some(parent));
-        let records = vec![
-            record(root, None, "", None, old_revision),
+        let records = [record(root, None, "", None, old_revision),
             parents[0].clone(),
-            file,
-        ];
+            file];
         CatalogView::new(
             records
                 .iter()
@@ -625,7 +626,7 @@ mod tests {
         );
         let mut planned = plan(workspace, vec![delta.clone(), delta.clone()], Vec::new());
         assert_eq!(
-            coalesce_plan(&actual, &[delta.clone()], &[], &mut planned),
+            coalesce_plan(&actual, std::slice::from_ref(&delta), &[], &mut planned),
             Err(OrdinaryPlanError::DuplicateItem(item))
         );
 

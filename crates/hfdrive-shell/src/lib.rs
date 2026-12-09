@@ -9,6 +9,10 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use uuid::Uuid;
+use windows::Storage::Provider::{
+    IStorageProviderItemPropertySource, IStorageProviderItemPropertySource_Impl,
+    StorageProviderItemProperty,
+};
 use windows::Win32::Foundation::{
     CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_POINTER, ERROR_SUCCESS, HMODULE,
 };
@@ -29,12 +33,24 @@ use windows::Win32::UI::Shell::{
     IShellItemArray, KF_FLAG_DEFAULT, SHGetKnownFolderPath, SHStrDupW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW};
-use windows::core::{Error, GUID, Interface, PCWSTR, PWSTR, Ref, Result as WinResult, w};
+use windows::core::{Error, GUID, HSTRING, Interface, PCWSTR, PWSTR, Ref, Result as WinResult, w};
+use windows_collections::{IIterable, IIterable_Impl, IIterator, IIterator_Impl};
 
 static OBJECT_COUNT: AtomicIsize = AtomicIsize::new(0);
 static SERVER_LOCKS: AtomicIsize = AtomicIsize::new(0);
 const PARENT_TITLE: PCWSTR = w!("Hugging Face Drive");
 const PARENT_CLSID: GUID = GUID::from_u128(0x3071d4e75a8643568bcecbb4e4c76734);
+const CUSTOM_STATE_CLSID: GUID = GUID::from_u128(0xa3f2c1b45d6e4f709a1b2c3d4e5f6a7b);
+const SYNC_STATUS_PROPERTY_ID: i32 = 1;
+const STATUS_STALE_AFTER_MS: u64 = 30_000;
+const STATUS_FUTURE_SKEW_MS: u64 = 5_000;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 fn increment() {
     OBJECT_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -107,6 +123,108 @@ fn load_targets_from_local_cache() -> Vec<ImportTarget> {
     parse_targets(&bytes).unwrap_or_default()
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SyncStatusDocument {
+    format: u8,
+    root_path: String,
+    status: String,
+    #[serde(default)]
+    updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct StatusProjection {
+    value: &'static str,
+    icon: &'static str,
+}
+
+fn projection_for_status(status: &str) -> Option<StatusProjection> {
+    match status {
+        "idle" => Some(StatusProjection {
+            value: "Up to date",
+            icon: "synced.ico",
+        }),
+        "paused" => Some(StatusProjection {
+            value: "Paused",
+            icon: "syncing.ico",
+        }),
+        "populate_namespace" | "populate_metadata" | "populate_content" | "sync_incremental"
+        | "sync_full" => Some(StatusProjection {
+            value: "Syncing",
+            icon: "syncing.ico",
+        }),
+        "connectivity_lost" | "error" => Some(StatusProjection {
+            value: "Sync error",
+            icon: "sync-error.ico",
+        }),
+        _ => None,
+    }
+}
+
+fn normalize_path(path: &str) -> String {
+    let mut normalized = path.replace('/', "\\").to_lowercase();
+    if let Some(stripped) = normalized.strip_prefix("\\\\?\\") {
+        normalized = stripped.to_owned();
+    } else if let Some(stripped) = normalized.strip_prefix("\\\\.\\") {
+        normalized = stripped.to_owned();
+    }
+    while normalized.len() > 3 && normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    normalized
+}
+
+fn sync_status_for_path_in(base: &Path, item_path: &str) -> Option<StatusProjection> {
+    let item = normalize_path(item_path);
+    if item.is_empty() {
+        return None;
+    }
+    let directory = base.join("sync-status");
+    let now = now_ms();
+    let entries = std::fs::read_dir(directory).ok()?;
+    let mut best: Option<(usize, u64, StatusProjection)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if bytes.len() > 64 * 1024 {
+            continue;
+        }
+        let Ok(document) = serde_json::from_slice::<SyncStatusDocument>(&bytes) else {
+            continue;
+        };
+        if document.format != 1
+            || document.updated_at_ms == 0
+            || document.updated_at_ms > now.saturating_add(STATUS_FUTURE_SKEW_MS)
+            || now.saturating_sub(document.updated_at_ms) > STATUS_STALE_AFTER_MS
+        {
+            continue;
+        }
+        let root = normalize_path(&document.root_path);
+        if root.is_empty() || (item != root && !item.starts_with(&(root.clone() + "\\"))) {
+            continue;
+        }
+        let Some(projection) = projection_for_status(&document.status) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(length, timestamp, _)| {
+            root.len() > *length || (root.len() == *length && document.updated_at_ms >= *timestamp)
+        }) {
+            best = Some((root.len(), document.updated_at_ms, projection));
+        }
+    }
+    best.map(|(_, _, projection)| projection)
+}
+
+fn sync_status_for_path(item_path: &str) -> Option<StatusProjection> {
+    sync_status_for_path_in(&shell_directory().ok()?, item_path)
+}
+
 fn write_request_file_atomic(directory: &Path, uuid: Uuid, json: &str) -> Result<(), String> {
     if json.is_empty() || json.len() as u64 > MAX_JSON_BYTES {
         return Err("request payload exceeds 1 MiB".to_owned());
@@ -158,12 +276,12 @@ fn collect_paths(items: &IShellItemArray) -> WinResult<Vec<String>> {
     Ok(sources)
 }
 
-fn packaged_cli_path() -> Result<PathBuf, String> {
+fn module_directory() -> Result<PathBuf, String> {
     let mut module = HMODULE(std::ptr::null_mut());
     unsafe {
         GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            PCWSTR(packaged_cli_path as *const () as *const u16),
+            PCWSTR(module_directory as *const () as *const u16),
             &mut module,
         )
     }
@@ -177,8 +295,13 @@ fn packaged_cli_path() -> Result<PathBuf, String> {
     let module = String::from_utf16(&buffer).map_err(|_| "invalid module path".to_owned())?;
     let mut directory = PathBuf::from(module);
     if !directory.pop() {
-        return Err("could not locate the packaged CLI".to_owned());
+        return Err("could not locate the packaged shell module".to_owned());
     }
+    Ok(directory)
+}
+
+fn packaged_cli_path() -> Result<PathBuf, String> {
+    let mut directory = module_directory()?;
     for _ in 0..4 {
         let candidate = directory.join("cli").join("hfdrive.exe");
         if candidate.is_file() {
@@ -191,12 +314,23 @@ fn packaged_cli_path() -> Result<PathBuf, String> {
     Err("packaged cli/hfdrive.exe was not found".to_owned())
 }
 
+fn packaged_asset_path(name: &str) -> Result<PathBuf, String> {
+    let path = module_directory()?.join("assets").join(name);
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!("packaged shell asset is missing: {name}"))
+    }
+}
+
 fn launch_import_request(cli: &Path, operation_id: Uuid) -> Result<(), String> {
     let command = format!("\"{}\" import --request {}", cli.display(), operation_id);
     let mut command_wide = wide(&command);
     let application = wide(&cli.to_string_lossy());
-    let mut startup = STARTUPINFOW::default();
-    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
     let mut process = PROCESS_INFORMATION::default();
     let result = unsafe {
         CreateProcessW(
@@ -208,7 +342,7 @@ fn launch_import_request(cli: &Path, operation_id: Uuid) -> Result<(), String> {
             CREATE_NO_WINDOW,
             None,
             None,
-            &mut startup,
+            &startup,
             &mut process,
         )
     };
@@ -373,9 +507,8 @@ impl IExplorerCommand_Impl for ChildCommand_Impl {
 
     fn Invoke(&self, items: Ref<IShellItemArray>, _context: Ref<IBindCtx>) -> WinResult<()> {
         let items = items.ok()?;
-        let sources = collect_paths(items).map_err(|error| {
+        let sources = collect_paths(items).inspect_err(|_| {
             show_error("HF Drive could not read the selected items. No import was started.");
-            error
         })?;
         let operation_id = Uuid::new_v4();
         let import_id = Uuid::new_v4();
@@ -442,7 +575,7 @@ impl IEnumExplorerCommand_Impl for CommandEnumerator_Impl {
         if count == celt as usize {
             ERROR_SUCCESS.into()
         } else {
-            windows::Win32::Foundation::S_FALSE.into()
+            windows::Win32::Foundation::S_FALSE
         }
     }
 
@@ -466,6 +599,181 @@ impl IEnumExplorerCommand_Impl for CommandEnumerator_Impl {
         let clone = CommandEnumerator::new(self.targets.clone());
         clone.position.set(self.position.get());
         Ok(clone.into())
+    }
+}
+
+#[windows::core::implement(IIterable<StorageProviderItemProperty>)]
+struct StatusProperties {
+    properties: Vec<StorageProviderItemProperty>,
+}
+
+impl StatusProperties {
+    fn new(properties: Vec<StorageProviderItemProperty>) -> Self {
+        increment();
+        Self { properties }
+    }
+}
+
+impl Drop for StatusProperties {
+    fn drop(&mut self) {
+        decrement();
+    }
+}
+
+impl IIterable_Impl<StorageProviderItemProperty> for StatusProperties_Impl {
+    fn First(&self) -> WinResult<IIterator<StorageProviderItemProperty>> {
+        Ok(StatusPropertyIterator::new(self.properties.clone()).into())
+    }
+}
+
+#[windows::core::implement(IIterator<StorageProviderItemProperty>)]
+struct StatusPropertyIterator {
+    properties: Vec<StorageProviderItemProperty>,
+    position: Cell<usize>,
+}
+
+impl StatusPropertyIterator {
+    fn new(properties: Vec<StorageProviderItemProperty>) -> Self {
+        increment();
+        Self {
+            properties,
+            position: Cell::new(0),
+        }
+    }
+}
+
+impl Drop for StatusPropertyIterator {
+    fn drop(&mut self) {
+        decrement();
+    }
+}
+
+impl IIterator_Impl<StorageProviderItemProperty> for StatusPropertyIterator_Impl {
+    fn Current(&self) -> WinResult<StorageProviderItemProperty> {
+        self.properties
+            .get(self.position.get())
+            .cloned()
+            .ok_or_else(|| Error::from_hresult(windows::core::HRESULT(0x8000000B_u32 as _)))
+    }
+
+    fn HasCurrent(&self) -> WinResult<bool> {
+        Ok(self.position.get() < self.properties.len())
+    }
+
+    fn MoveNext(&self) -> WinResult<bool> {
+        let current = self.position.get();
+        if current < self.properties.len() {
+            self.position.set(current + 1);
+        }
+        Ok(self.position.get() < self.properties.len())
+    }
+
+    fn GetMany(&self, values: &mut [Option<StorageProviderItemProperty>]) -> WinResult<u32> {
+        let current = self.position.get();
+        let actual = self
+            .properties
+            .len()
+            .saturating_sub(current)
+            .min(values.len());
+        for (slot, property) in values
+            .iter_mut()
+            .zip(self.properties[current..current + actual].iter())
+        {
+            *slot = Some(property.clone());
+        }
+        self.position.set(current + actual);
+        Ok(actual as u32)
+    }
+}
+
+#[windows::core::implement(IStorageProviderItemPropertySource)]
+struct CustomStateProvider;
+
+impl CustomStateProvider {
+    fn new() -> Self {
+        increment();
+        Self
+    }
+}
+
+impl Drop for CustomStateProvider {
+    fn drop(&mut self) {
+        decrement();
+    }
+}
+
+impl IStorageProviderItemPropertySource_Impl for CustomStateProvider_Impl {
+    fn GetItemProperties(
+        &self,
+        item_path: &HSTRING,
+    ) -> WinResult<IIterable<StorageProviderItemProperty>> {
+        let mut properties = Vec::new();
+        if let Some(projection) = sync_status_for_path(&item_path.to_string_lossy()) {
+            let asset = packaged_asset_path(projection.icon)
+                .map_err(|_| Error::from_hresult(E_INVALIDARG))?;
+            let property = StorageProviderItemProperty::new()?;
+            property.SetId(SYNC_STATUS_PROPERTY_ID)?;
+            property.SetValue(&HSTRING::from(projection.value))?;
+            property.SetIconResource(&HSTRING::from(asset.to_string_lossy().as_ref()))?;
+            properties.push(property);
+        }
+        Ok(StatusProperties::new(properties).into())
+    }
+}
+
+#[windows::core::implement(IClassFactory)]
+struct CustomStateClassFactory;
+
+impl CustomStateClassFactory {
+    fn new() -> Self {
+        increment();
+        Self
+    }
+}
+
+impl Drop for CustomStateClassFactory {
+    fn drop(&mut self) {
+        decrement();
+    }
+}
+
+impl IClassFactory_Impl for CustomStateClassFactory_Impl {
+    fn CreateInstance(
+        &self,
+        outer: Ref<windows::core::IUnknown>,
+        riid: *const GUID,
+        object: *mut *mut core::ffi::c_void,
+    ) -> WinResult<()> {
+        if object.is_null() {
+            return Err(Error::from_hresult(E_POINTER));
+        }
+        unsafe { *object = std::ptr::null_mut() };
+        if !outer.is_null() {
+            return Err(Error::from_hresult(CLASS_E_NOAGGREGATION));
+        }
+        if riid.is_null()
+            || unsafe {
+                *riid != IStorageProviderItemPropertySource::IID
+                    && *riid != windows::core::IUnknown::IID
+            }
+        {
+            return Err(Error::from_hresult(
+                windows::Win32::Foundation::E_NOINTERFACE,
+            ));
+        }
+        let provider = CustomStateProvider::new();
+        let interface: IStorageProviderItemPropertySource = provider.into();
+        unsafe { *object = interface.into_raw() };
+        Ok(())
+    }
+
+    fn LockServer(&self, lock: windows_core::BOOL) -> WinResult<()> {
+        if lock.as_bool() {
+            SERVER_LOCKS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            SERVER_LOCKS.fetch_sub(1, Ordering::Relaxed);
+        }
+        Ok(())
     }
 }
 
@@ -506,6 +814,13 @@ impl IClassFactory_Impl for ClassFactory_Impl {
     }
 }
 
+/// Returns the class factory for the Explorer command extension.
+///
+/// # Safety
+///
+/// `class` and `iid` must be null or point to initialized GUIDs. `object`
+/// must be null or valid for writing one interface pointer. On success, the
+/// caller owns the returned COM reference and must release it.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllGetClassObject(
     class: *const GUID,
@@ -516,7 +831,7 @@ pub unsafe extern "system" fn DllGetClassObject(
         return E_POINTER;
     }
     unsafe { *object = std::ptr::null_mut() };
-    if class.is_null() || unsafe { *class != PARENT_CLSID } {
+    if class.is_null() {
         return windows::Win32::Foundation::CLASS_E_CLASSNOTAVAILABLE;
     }
     if iid.is_null() {
@@ -525,18 +840,33 @@ pub unsafe extern "system" fn DllGetClassObject(
     if unsafe { *iid != IClassFactory::IID && *iid != windows::core::IUnknown::IID } {
         return windows::Win32::Foundation::E_NOINTERFACE;
     }
+    if unsafe { *class == CUSTOM_STATE_CLSID } {
+        let factory = CustomStateClassFactory::new();
+        let interface: IClassFactory = factory.into();
+        unsafe { *object = interface.into_raw() };
+        return ERROR_SUCCESS.into();
+    }
+    if unsafe { *class != PARENT_CLSID } {
+        return windows::Win32::Foundation::CLASS_E_CLASSNOTAVAILABLE;
+    }
     let factory = ClassFactory::new();
     let interface: IClassFactory = factory.into();
     unsafe { *object = interface.into_raw() };
     ERROR_SUCCESS.into()
 }
 
+/// Reports whether the COM server can be unloaded.
+///
+/// # Safety
+///
+/// The caller must keep this DLL loaded for the duration of the call. The
+/// function only reads atomic object and server-lock counters.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllCanUnloadNow() -> windows::core::HRESULT {
     if OBJECT_COUNT.load(Ordering::Relaxed) == 0 && SERVER_LOCKS.load(Ordering::Relaxed) == 0 {
         ERROR_SUCCESS.into()
     } else {
-        windows::Win32::Foundation::S_FALSE.into()
+        windows::Win32::Foundation::S_FALSE
     }
 }
 
@@ -544,6 +874,14 @@ pub unsafe extern "system" fn DllCanUnloadNow() -> windows::core::HRESULT {
 mod tests {
     use super::*;
     use hfdrive_protocol::{OwnerKind, Visibility};
+
+    static COM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_com_tests() -> std::sync::MutexGuard<'static, ()> {
+        COM_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     fn target() -> ImportTarget {
         ImportTarget {
@@ -590,6 +928,7 @@ mod tests {
 
     #[test]
     fn enum_clone_and_failed_factory_requests_balance_live_objects() {
+        let _guard = lock_com_tests();
         let enumerator: IEnumExplorerCommand =
             CommandEnumerator::new(vec![target(), target()]).into();
         let raw_skip = |command: &IEnumExplorerCommand, count| unsafe {
@@ -599,10 +938,7 @@ mod tests {
         let clone = unsafe { enumerator.Clone() }.unwrap();
         assert_eq!(raw_skip(&enumerator, 1), ERROR_SUCCESS.into());
         assert_eq!(raw_skip(&clone, 1), ERROR_SUCCESS.into());
-        assert_eq!(
-            raw_skip(&clone, 1),
-            windows::Win32::Foundation::S_FALSE.into()
-        );
+        assert_eq!(raw_skip(&clone, 1), windows::Win32::Foundation::S_FALSE);
         unsafe { clone.Reset() }.unwrap();
         let mut commands = [None, None];
         let mut fetched = 0;
@@ -622,6 +958,127 @@ mod tests {
             windows::Win32::Foundation::E_NOINTERFACE
         );
         assert!(object.is_null());
+        assert_eq!(unsafe { DllCanUnloadNow() }, ERROR_SUCCESS.into());
+    }
+
+    #[test]
+    fn sync_status_projection_matches_root_and_ignores_disconnected() {
+        let directory = tempfile::tempdir().unwrap();
+        let status = directory.path().join("sync-status");
+        std::fs::create_dir_all(&status).unwrap();
+        let now = now_ms();
+        std::fs::write(
+            status.join("one.json"),
+            format!(
+                r#"{{"format":1,"root_path":"\\\\?\\C:\\Users\\test\\drive","status":"sync_incremental","updated_at_ms":{now}}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            sync_status_for_path_in(directory.path(), "C:\\Users\\test\\drive\\file.txt"),
+            Some(StatusProjection {
+                value: "Syncing",
+                icon: "syncing.ico",
+            })
+        );
+        std::fs::write(
+            status.join("one.json"),
+            format!(
+                r#"{{"format":1,"root_path":"C:\\Users\\test\\drive","status":"paused","updated_at_ms":{now}}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            sync_status_for_path_in(directory.path(), "C:\\Users\\test\\drive\\file.txt"),
+            Some(StatusProjection {
+                value: "Paused",
+                icon: "syncing.ico",
+            })
+        );
+        let stale = now - STATUS_STALE_AFTER_MS - 1;
+        std::fs::write(
+            status.join("one.json"),
+            serde_json::json!({
+                "format": 1,
+                "root_path": "C:\\Users\\test\\drive",
+                "status": "idle",
+                "updated_at_ms": stale,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            sync_status_for_path_in(directory.path(), "C:\\Users\\test\\drive\\file.txt"),
+            None,
+            "a crashed provider's stale status must not stay authoritative"
+        );
+        let future = now_ms() + STATUS_FUTURE_SKEW_MS + 1_000;
+        std::fs::write(
+            status.join("one.json"),
+            serde_json::json!({
+                "format": 1,
+                "root_path": "C:\\Users\\test\\drive",
+                "status": "idle",
+                "updated_at_ms": future,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            sync_status_for_path_in(directory.path(), "C:\\Users\\test\\drive\\file.txt"),
+            None,
+            "a future-dated document must not stay authoritative"
+        );
+        std::fs::write(
+            status.join("one.json"),
+            format!(
+                r#"{{"format":1,"root_path":"C:\\Users\\test\\drive","status":"disconnected","updated_at_ms":{now}}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            sync_status_for_path_in(directory.path(), "C:\\Users\\test\\drive\\file.txt"),
+            None
+        );
+    }
+
+    #[test]
+    fn custom_state_factory_creates_the_property_source() {
+        let _guard = lock_com_tests();
+        let mut object = std::ptr::dangling_mut::<core::ffi::c_void>();
+        assert_eq!(
+            unsafe { DllGetClassObject(&CUSTOM_STATE_CLSID, &IClassFactory::IID, &mut object) },
+            ERROR_SUCCESS.into()
+        );
+        let factory = unsafe { IClassFactory::from_raw(object) };
+        let mut provider_object = std::ptr::dangling_mut::<core::ffi::c_void>();
+        unsafe {
+            (Interface::vtable(&factory).CreateInstance)(
+                Interface::as_raw(&factory),
+                std::ptr::null_mut(),
+                &IStorageProviderItemPropertySource::IID,
+                &mut provider_object,
+            )
+        }
+        .unwrap();
+        let provider = unsafe { IStorageProviderItemPropertySource::from_raw(provider_object) };
+        let properties = provider
+            .GetItemProperties(&HSTRING::from("C:\\no-status\\file.txt"))
+            .unwrap();
+        let iterator = properties.First().unwrap();
+        assert!(!iterator.HasCurrent().unwrap());
+        drop(provider);
+        drop(factory);
+        assert_eq!(
+            unsafe { DllCanUnloadNow() },
+            windows::Win32::Foundation::S_FALSE
+        );
+        drop(iterator);
+        assert_eq!(
+            unsafe { DllCanUnloadNow() },
+            windows::Win32::Foundation::S_FALSE
+        );
+        drop(properties);
         assert_eq!(unsafe { DllCanUnloadNow() }, ERROR_SUCCESS.into());
     }
 }

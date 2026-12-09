@@ -12,7 +12,10 @@ use hfdrive_core::ids::{
 };
 use hfdrive_core::storage::Sha256Digest;
 use rusqlite::types::ValueRef;
-use std::{fmt::Write as _, path::PathBuf};
+use std::{
+    fmt::Write as _,
+    path::{Path, PathBuf},
+};
 
 pub(crate) const UUID_BYTES: usize = 16;
 pub(crate) const DIGEST_BYTES: usize = 32;
@@ -179,10 +182,10 @@ pub(crate) fn path_opt(
     text_opt(value, entity).map(|text| text.map(PathBuf::from))
 }
 
-pub(crate) fn path_text(value: &PathBuf) -> Result<&str, StateError> {
+pub(crate) fn path_text(value: &Path) -> Result<&str, StateError> {
     value
         .to_str()
-        .ok_or_else(|| StateError::NonUtf8Path(value.clone()))
+        .ok_or_else(|| StateError::NonUtf8Path(value.to_path_buf()))
 }
 
 pub(crate) fn integer(value: ValueRef<'_>, entity: &'static str) -> Result<i64, StateError> {

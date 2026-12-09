@@ -478,16 +478,17 @@ mod tests {
         let case: Vec<&OrdinaryConflict> = tree
             .conflicts
             .iter()
-            .filter(|conflict| {
-                matches!(conflict.kind, OrdinaryConflictKind::CaseCollision { .. })
-            })
+            .filter(|conflict| matches!(conflict.kind, OrdinaryConflictKind::CaseCollision { .. }))
             .collect();
         assert_eq!(case.len(), 1);
         assert_eq!(case[0].key, "photos");
         assert!(
             matches!(&case[0].kind, OrdinaryConflictKind::CaseCollision { with } if with == "Photos")
         );
-        assert!(tree.files.contains_key(&OrdinaryPath::new("unrelated.txt".to_owned()).unwrap()));
+        assert!(
+            tree.files
+                .contains_key(&OrdinaryPath::new("unrelated.txt".to_owned()).unwrap())
+        );
     }
 
     #[test]

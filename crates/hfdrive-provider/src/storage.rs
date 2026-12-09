@@ -7,18 +7,203 @@ use hfdrive_hf::{
 };
 use hfdrive_protocol as wire;
 
+/// Why a restored entry could not be connected.
+#[derive(Debug)]
+pub(crate) enum ConnectEntryFailure {
+    /// The connection's durable row is gone under the engine's lifecycle
+    /// lock: an unlink completed while this request waited. A confirmed
+    /// removal — never a failure and never a success.
+    Removed,
+    /// The user's explicit Disconnect won while this request waited: a
+    /// distinct disposition from a removal — never flattened into it and
+    /// never an ordinary failure.
+    Disconnected,
+    /// An ordinary protocol failure.
+    Failed(wire::ProtocolError),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RestoredConnectOptions {
+    pub(crate) replace: bool,
+    pub(crate) release_after_connect: bool,
+    pub(crate) marker_admission: Option<u64>,
+}
+
+struct ResumeAdmission {
+    targeted: bool,
+    marker_at_reservation: Option<u64>,
+}
+
+impl From<wire::ProtocolError> for ConnectEntryFailure {
+    fn from(error: wire::ProtocolError) -> Self {
+        ConnectEntryFailure::Failed(error)
+    }
+}
+
 /// A queued mutation's interactive-activation fence. It is checked by the
 /// state worker immediately before the durable mutation, not merely before
 /// enqueueing the job.
+/// Evidence captured together with the request's target at the IPC
+/// reservation — before every wait — and carried into the handler unchanged.
+/// A Disconnect landing after the reservation carries a newer marker revision
+/// and wins; a same-account re-login advances the activation revision and
+/// makes the request obsolete.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReservationEvidence {
+    /// The activation revision the request was admitted under.
+    pub(crate) activation_revision: u64,
+    /// The disconnect marker revision the request admits for its target.
+    pub(crate) marker_revision: Option<u64>,
+}
+
+impl ReservationEvidence {
+    /// Captures the request's target marker revision and the activation
+    /// revision **together at the IPC reservation** — before any wait — so a
+    /// Disconnect landing after the reservation carries a newer marker
+    /// revision and wins, and a same-account re-login advances the activation
+    /// revision and makes the request obsolete before it installs or releases
+    /// anything.
+    pub(crate) async fn capture(
+        provider: &Provider,
+        request: &wire::Request,
+        account: Option<&hfdrive_auth::AccountProfile>,
+    ) -> Result<Self, wire::ProtocolError> {
+        use wire::Request;
+        let activation_revision = provider.auth.activation_revision();
+        let target = match request {
+            Request::Pause(pause) => pause.connection_id,
+            Request::Resume(resume) => resume.connection_id,
+            Request::Connect(connect) => match account {
+                Some(profile) => {
+                    let preview_id = hfdrive_core::ids::SetupId::from_uuid(connect.preview_id)
+                        .map_err(|_| invalid("A nonzero preview identifier is required"))?;
+                    provider
+                        .find_preview(profile.account_key, preview_id)
+                        .await
+                        .ok()
+                        .map(|setup| Some(*setup.connection_id.as_uuid()))
+                }
+                None => None,
+            }
+            .flatten(),
+            _ => None,
+        };
+        let marker_revision = match (account, target) {
+            (Some(profile), Some(id)) => {
+                let connection_id = hfdrive_core::ids::ConnectionId::from_uuid(id)
+                    .map_err(|_| invalid("A nonzero connection identifier is required"))?;
+                provider
+                    .state
+                    .open_account(profile.account_key)
+                    .await
+                    .map_err(crate::operations::state_error)?
+                    .settings(format!("connection/{connection_id}/disconnected"))
+                    .await
+                    .map_err(crate::operations::state_error)?
+                    .filter(|row| row.value_json != serde_json::Value::Bool(false))
+                    .map(|row| row.revision)
+            }
+            _ => None,
+        };
+        Ok(Self {
+            activation_revision,
+            marker_revision,
+        })
+    }
+
+    /// A guard that pins this reservation's activation revision alongside the
+    /// caller's own admission: a same-account re-login during any wait
+    /// advances the revision and the request becomes obsolete instead of
+    /// installing or releasing under a freshly captured one.
+    pub(crate) fn pin_activation(
+        &self,
+        base: &crate::sync::registry::AdmissionGuard,
+        auth: hfdrive_auth::AuthManager,
+    ) -> crate::sync::registry::AdmissionGuard {
+        let base = base.clone();
+        let expected = self.activation_revision;
+        crate::sync::registry::AdmissionGuard::new(move || {
+            base.is_admitted() && auth.activation_revision() == expected
+        })
+    }
+}
+
+/// The account-commit admission captured for one mutation: its activation
+/// revision is pinned at the IPC reservation, so a same-account re-login
+/// during any wait makes the request obsolete instead of installing or
+/// releasing a runtime under a newly captured revision.
 #[derive(Clone)]
 pub(crate) struct AccountCommitAdmission {
     auth: hfdrive_auth::AuthManager,
     revision: u64,
 }
 
+/// The effective session identity source shared by account admission and the
+/// registration guards: the test-installed override when present (account
+/// switch regressions), otherwise the auth manager's active profile.
+/// Production never installs the override (the cell is `None` outside the
+/// crate's own tests), so the guard observes exactly the session
+/// `require_active_account` observes — admission is never weakened.
+#[derive(Clone)]
+pub(crate) struct SessionSource {
+    auth: hfdrive_auth::AuthManager,
+    override_profile:
+        Option<std::sync::Arc<std::sync::Mutex<Option<hfdrive_auth::AccountProfile>>>>,
+}
+
+impl SessionSource {
+    pub(crate) fn new(
+        auth: hfdrive_auth::AuthManager,
+        override_profile: Option<
+            std::sync::Arc<std::sync::Mutex<Option<hfdrive_auth::AccountProfile>>>,
+        >,
+    ) -> Self {
+        Self {
+            auth,
+            override_profile,
+        }
+    }
+
+    fn effective(&self) -> Option<hfdrive_auth::AccountProfile> {
+        if let Some(profile) = self
+            .override_profile
+            .as_ref()
+            .and_then(|cell| cell.lock().unwrap_or_else(|p| p.into_inner()).clone())
+        {
+            return Some(profile);
+        }
+        self.auth.active_profile()
+    }
+}
+
 impl AccountCommitAdmission {
     pub(crate) fn is_current(&self) -> bool {
         self.auth.activation_revision() == self.revision
+    }
+
+    /// The admission guard carried by one connection installation or repair
+    /// through the Windows registration fence and the settings write: both
+    /// recheck that this request's account is still the active one at the
+    /// captured activation revision, so a login that advanced the revision
+    /// while the request waited can neither register a root nor write
+    /// settings. The session identity comes from the same source account
+    /// admission uses.
+    pub(crate) fn registration_guard(
+        &self,
+        account_key: hfdrive_core::ids::AccountKey,
+        session: SessionSource,
+    ) -> crate::sync::registry::AdmissionGuard {
+        let auth = self.auth.clone();
+        let revision = self.revision;
+        crate::sync::registry::AdmissionGuard::new(move || {
+            // Order matters: the session lookup takes locks and can wait, so
+            // the activation revision is read LAST — an account change during
+            // the lookup is still observed here.
+            session
+                .effective()
+                .is_some_and(|profile| profile.account_key == account_key)
+                && auth.activation_revision() == revision
+        })
     }
 }
 
@@ -238,9 +423,14 @@ impl Provider {
         >,
         entry: &crate::sync::registry::RestoredConnection,
         profile: &hfdrive_auth::AccountProfile,
-        replace: bool,
-        release_after_connect: bool,
-    ) -> Result<(), wire::ProtocolError> {
+        options: RestoredConnectOptions,
+        original: &crate::sync::registry::AdmissionGuard,
+    ) -> Result<(), ConnectEntryFailure> {
+        let RestoredConnectOptions {
+            replace,
+            release_after_connect,
+            marker_admission,
+        } = options;
         let remote = self.remote_for(&entry.record, profile)?;
         let account = self
             .state
@@ -271,11 +461,23 @@ impl Provider {
         // through the engine's map/drain waits to the registration effect.
         self.require_active_account(profile.account_key)?;
         let (_activation, admission) = self.admit_account_commit(profile.account_key).await?;
+        // The request's own admission is revalidated right after the permit
+        // acquisition: a login that advanced the activation revision while
+        // this request waited makes it obsolete before anything installs.
+        if !original.is_admitted() {
+            return Err(account_activation_changed().into());
+        }
         let account_key = profile.account_key;
+        let fresh = admission.registration_guard(account_key, self.session_source());
+        let original_registration = original.clone();
+        let guard = crate::sync::registry::AdmissionGuard::new(move || {
+            original_registration.is_admitted() && fresh.is_admitted()
+        });
+        let original_admit = original.clone();
         let admit = move || {
             self.require_active_account(account_key)
                 .map_err(|_| crate::sync::EngineError::AccountChanged)?;
-            if admission.is_current() {
+            if admission.is_current() && original_admit.is_admitted() {
                 Ok(())
             } else {
                 Err(crate::sync::EngineError::AccountChanged)
@@ -283,17 +485,41 @@ impl Provider {
         };
         let connected = if replace {
             engine
-                .reconnect(config, services, &entry.validated, account.clone(), admit)
+                .reconnect(
+                    config,
+                    services,
+                    &entry.validated,
+                    account.clone(),
+                    admit,
+                    guard,
+                )
                 .await
         } else {
             engine
-                .connect(config, services, &entry.validated, account.clone(), admit)
+                .connect_with_marker(
+                    config,
+                    services,
+                    &entry.validated,
+                    account.clone(),
+                    admit,
+                    guard,
+                    marker_admission,
+                )
                 .await
         };
         drop(_activation);
         connected.map_err(|failure| {
             tracing::warn!(error = %failure, "restored connection admission failed");
-            engine_failure(failure)
+            match failure {
+                // A confirmed removal is its own outcome: never a failure the
+                // whole-account restore would record and never a success.
+                crate::sync::EngineError::ConnectionRemoved => ConnectEntryFailure::Removed,
+                // A deliberate user disconnect is likewise skipped by the
+                // background restore, never reconnected — and kept distinct
+                // from a removal so the two dispositions never merge.
+                crate::sync::EngineError::Disconnected => ConnectEntryFailure::Disconnected,
+                failure => ConnectEntryFailure::Failed(engine_failure(failure)),
+            }
         })?;
         // Installation itself may await while an interactive account switch
         // occurs. The runtime is still paused at this boundary; an obsolete
@@ -310,16 +536,72 @@ impl Provider {
                 .map_err(crate::operations::state_error)?
                 .is_some_and(|row| row.value_json.as_bool() == Some(true));
             // The durable-intent read can await; only a still-reserved request
-            // may perform startup restore's first resume.
+            // may perform startup restore's first resume. The removal /
+            // disconnect classification runs even when no unpause is needed:
+            // an unlink that completed after the installation but before this
+            // lookup must never have its ID reported as restored.
             self.require_active_account(profile.account_key)?;
             if !paused {
-                self.resume_reserved_connection(
-                    engine,
-                    profile.account_key,
-                    entry.record.connection_id,
-                )
-                .await?;
+                match self
+                    .resume_reserved_connection(
+                        engine,
+                        profile.account_key,
+                        entry.record.connection_id,
+                        original,
+                    )
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(failure) => {
+                        // One engine-side classification decides this
+                        // boundary — the same evidence the no-unpause branch
+                        // uses — and each disposition keeps its own outcome,
+                        // never flattened into another.
+                        let disposition = engine
+                            .classify_member(&account, entry.record.connection_id)
+                            .await
+                            .map_err(|failure| {
+                                ConnectEntryFailure::Failed(engine_failure(failure))
+                            })?;
+                        if !disposition.member && original.is_admitted() {
+                            return Err(ConnectEntryFailure::Removed);
+                        }
+                        if disposition.disconnected {
+                            return Err(ConnectEntryFailure::Disconnected);
+                        }
+                        return Err(ConnectEntryFailure::Failed(failure));
+                    }
+                }
+            } else {
+                // Even with no unpause needed the boundary classifies
+                // membership, the disconnect disposition and the pump
+                // liveness from **one** engine-side sample, so both branches
+                // agree on the same evidence and a pump that stops while the
+                // durable row still exists is never misreported as a removal.
+                let disposition = engine
+                    .classify_member(&account, entry.record.connection_id)
+                    .await
+                    .map_err(|failure| ConnectEntryFailure::Failed(engine_failure(failure)))?;
+                if !disposition.member && original.is_admitted() {
+                    return Err(ConnectEntryFailure::Removed);
+                }
+                if disposition.disconnected {
+                    // A deliberate Disconnect keeps its own disposition,
+                    // never flattened into a removal.
+                    return Err(ConnectEntryFailure::Disconnected);
+                }
+                if !disposition.pumping {
+                    return Err(ConnectEntryFailure::Failed(error(
+                        wire::ProtocolErrorCode::Conflict,
+                        "the connection is configured but its runtime is not active",
+                    )));
+                }
             }
+        }
+        // Before success: the request's own admission is still the one this
+        // installation was authorized for.
+        if !original.is_admitted() {
+            return Err(account_activation_changed().into());
         }
         Ok(())
     }
@@ -361,6 +643,22 @@ impl Provider {
         Ok((permit, admission))
     }
 
+    /// The request's own admission guard, captured without a permit and
+    /// carried through every reconnect and registration the request performs:
+    /// a same-account login that advanced the activation revision during any
+    /// of those waits makes the request obsolete instead of installing or
+    /// starting under a newly captured revision.
+    pub(crate) fn admission_guard(
+        &self,
+        account_key: hfdrive_core::ids::AccountKey,
+    ) -> crate::sync::registry::AdmissionGuard {
+        let admission = AccountCommitAdmission {
+            auth: self.auth.clone(),
+            revision: self.auth.activation_revision(),
+        };
+        admission.registration_guard(account_key, self.session_source())
+    }
+
     /// Commits pause intent only if this request's activation admission is
     /// still current inside the state worker. The permit serializes the worker
     /// reply with interactive activation; `None` is a rejected mutation, never
@@ -370,9 +668,15 @@ impl Provider {
         account: &hfdrive_state::AccountStore,
         connection: hfdrive_core::ids::ConnectionId,
         paused: bool,
+        original: &crate::sync::registry::AdmissionGuard,
     ) -> Result<(), wire::ProtocolError> {
         let account_key = account.account_key();
         let (_activation, admission) = self.admit_account_commit(account_key).await?;
+        // The worker predicate carries the request's own admission: a
+        // same-account login between the tentative resume and this write can
+        // never make the last bulk member commit and report success instead
+        // of rolling back.
+        let write_guard = original.clone();
         #[cfg(test)]
         let test_gate = ACTIVATION_COMMIT_TEST_GATE
             .try_with(|gate| gate.clone())
@@ -384,12 +688,11 @@ impl Provider {
                 None,
                 move || {
                     #[cfg(test)]
-                    if let Some(gate) = test_gate {
-                        if !gate.wait_and_is_current() {
+                    if let Some(gate) = test_gate
+                        && !gate.wait_and_is_current() {
                             return false;
                         }
-                    }
-                    admission.is_current()
+                    admission.is_current() && write_guard.is_admitted()
                 },
             )
             .await
@@ -414,9 +717,16 @@ impl Provider {
         >,
         account_key: hfdrive_core::ids::AccountKey,
         connection: hfdrive_core::ids::ConnectionId,
+        original: &crate::sync::registry::AdmissionGuard,
     ) -> Result<(), wire::ProtocolError> {
-        self.resume_reserved_connection_at_visibility(engine, account_key, connection, None)
-            .await
+        self.resume_reserved_connection_at_visibility(
+            engine,
+            account_key,
+            connection,
+            None,
+            original,
+        )
+        .await
     }
 
     /// The final release fence runs after the engine's runtime-map and pump
@@ -434,6 +744,7 @@ impl Provider {
         account_key: hfdrive_core::ids::AccountKey,
         connection: hfdrive_core::ids::ConnectionId,
         accepted_visibility_revision: Option<u64>,
+        original: &crate::sync::registry::AdmissionGuard,
     ) -> Result<(), wire::ProtocolError> {
         let account = self
             .state
@@ -443,7 +754,11 @@ impl Provider {
         // Interactive activation is serialized from before the registry wait
         // through the synchronous unpause. Its revision is checked again after
         // the database reply, so even an activation that is only waiting for
-        // this permit invalidates the release.
+        // this permit invalidates the release — and the request's own
+        // admission, captured before its waits, is checked with it
+        // immediately before the unpause: a same-account login after
+        // installation can never authorize a release the request's earlier
+        // guards already rejected.
         let (_activation, admission) = self.admit_account_commit(account_key).await?;
         engine
             .resume_guarded_async(connection, || async move {
@@ -454,7 +769,20 @@ impl Provider {
                     .await?;
                 #[cfg(test)]
                 tests::hold_visibility_release_reply(connection).await;
-                let mut record = record.ok_or(crate::sync::EngineError::UnknownConnection)?;
+                // A missing durable row is the confirmed removal — an unlink
+                // finished while this release waited — and is its own
+                // outcome, checked against the request's own admission before
+                // it is ever mapped as one. A row that is present names a
+                // stopped runtime, never a removal.
+                let mut record = match record {
+                    Some(record) => record,
+                    None => {
+                        if !original.is_admitted() {
+                            return Err(crate::sync::EngineError::AccountChanged);
+                        }
+                        return Err(crate::sync::EngineError::ConnectionRemoved);
+                    }
+                };
                 // A visibility writer acquires its permit before enqueueing and
                 // then moves that guard into the worker job. Consequently no
                 // writer can be queued ahead of this refresh while the read
@@ -465,11 +793,11 @@ impl Provider {
                     record = account
                         .get_connection(connection)
                         .await?
-                        .ok_or(crate::sync::EngineError::UnknownConnection)?;
+                        .ok_or(crate::sync::EngineError::ConnectionRemoved)?;
                 }
                 self.require_active_account(account_key)
                     .map_err(|_| crate::sync::EngineError::AccountChanged)?;
-                if !admission.is_current() {
+                if !admission.is_current() || !original.is_admitted() {
                     return Err(crate::sync::EngineError::AccountChanged);
                 }
                 if public_consent_outstanding(&record) {
@@ -541,20 +869,50 @@ impl Provider {
         let Some(profile) = self.active_profile() else {
             return Ok(Vec::new());
         };
+        // The request's own admission is captured at request entry — before
+        // the engine-account lease, the durable enumeration and every probe
+        // wait — and carried through every member below: a same-account login
+        // during those waits revokes the whole request instead of letting a
+        // later member register or start under a newer revision it never
+        // authorized.
+        let guard = self.admission_guard(profile.account_key);
         // Engine account ownership is held through the final admission below:
         // a competing account must never drain these runtimes mid-restore and
         // receive this account's reinstall in its own engine.
         let _engine_account = self
             .ensure_engine_account(engine, profile.account_key)
             .await?;
-        let connections = self
+        // A member the user explicitly disconnected is filtered before any
+        // validation: an inaccessible disconnected root must never abort the
+        // other drives, and the member is never reconnected by a background
+        // restore. The disposition is durable, so a provider restart keeps
+        // the decision.
+        let mut connections = Vec::new();
+        for record in self
             .state
             .reconcile_connections()
             .await
             .map_err(crate::operations::state_error)?
             .into_iter()
             .filter(|record| record.account_key == profile.account_key)
-            .collect::<Vec<_>>();
+        {
+            let disconnected = engine.is_disconnected(record.connection_id)
+                || self
+                    .state
+                    .open_account(profile.account_key)
+                    .await
+                    .map_err(crate::operations::state_error)?
+                    .settings(format!(
+                        "connection/{}/disconnected",
+                        record.connection_id
+                    ))
+                    .await
+                    .map_err(crate::operations::state_error)?
+                    .is_some_and(|row| row.value_json != serde_json::Value::Bool(false));
+            if !disconnected {
+                connections.push(record);
+            }
+        }
         let restored = crate::sync::registry::restore_all_account_connections(
             &self.state,
             &connections,
@@ -579,6 +937,18 @@ impl Provider {
         let mut first_error = None;
         for entry in restored {
             let connection_id = entry.record.connection_id;
+            // The request's admission is revalidated at every member: a
+            // revoked request stops the whole restore instead of continuing
+            // with a newer revision it never authorized.
+            if !guard.is_admitted() {
+                return Err(account_activation_changed());
+            }
+            // A member the user explicitly disconnected is never reconnected
+            // by a background restore — that would undo the disconnect.
+            if engine.is_disconnected(connection_id) {
+                tracing::warn!("skipping an explicitly disconnected connection");
+                continue;
+            }
             // A registry entry is not running unless its CFAPI runtime is
             // actually driving the root: a stale (missing, cancelled or
             // finished) entry is reconnected from its durable binding below.
@@ -588,8 +958,106 @@ impl Provider {
                 .map(|health| health.runtime.is_active())
                 .unwrap_or(false)
             {
-                ids.push(connection_id);
-                continue;
+                // An active runtime is not a proof of a healthy Windows
+                // registration: for a runtime driving a connected sync root
+                // the fenced registration — and its repair of a missing or
+                // stale WinRT shell record — runs for every restored
+                // connection, active or not, or a running connection keeps a
+                // broken Explorer record while being reported restored. A
+                // runtime that drives no connected sync root never acquires
+                // one here. The activation permit and the account/revision
+                // recheck are exactly the inactive path's: a switch observed
+                // anywhere before the effect makes the whole request obsolete
+                // before a single registration exists. The engine validates
+                // membership and liveness under its connection registry lock
+                // and holds it through the registration effect, so an unlink
+                // racing this restore can never leave a registered root with
+                // no connection row.
+                self.require_active_account(profile.account_key)?;
+                let (_activation, admission) =
+                    self.admit_account_commit(profile.account_key).await?;
+                let account_key = profile.account_key;
+                let admit = {
+                    let original = guard.clone();
+                    move || {
+                        self.require_active_account(account_key)
+                            .map_err(|_| crate::sync::EngineError::AccountChanged)?;
+                        // The repair's predicates check the request's own
+                        // admission alongside the permit-scoped fresh one:
+                        // every outcome — including a healthy no-op and a
+                        // removal — runs against the admission this request
+                        // was authorized for.
+                        if admission.is_current() && original.is_admitted() {
+                            Ok(())
+                        } else {
+                            Err(crate::sync::EngineError::AccountChanged)
+                        }
+                    }
+                };
+                let account = self
+                    .state
+                    .open_account(profile.account_key)
+                    .await
+                    .map_err(crate::operations::state_error)?;
+                let repaired = engine
+                    .repair_active_registration(
+                        &account,
+                        connection_id,
+                        &entry.validated,
+                        admit,
+                        guard.clone(),
+                    )
+                    .await;
+                drop(_activation);
+                match repaired {
+                    Ok(
+                        crate::sync::engine::RegistrationRepair::Reasserted
+                        | crate::sync::engine::RegistrationRepair::Untouched,
+                    ) => {
+                        // Every outcome is checked against the request's own
+                        // admission before it is reported.
+                        if !guard.is_admitted() {
+                            return Err(account_activation_changed());
+                        }
+                        ids.push(connection_id);
+                        continue;
+                    }
+                    // The connection is still configured but its pump is no
+                    // longer active (a failed unlink reinserts the entry with
+                    // its durable row): it is never reported removed — it
+                    // falls through to the membership-checked reconnect below,
+                    // carrying this request's original admission: a login that
+                    // advanced the activation revision while the repair waited
+                    // makes the request obsolete instead of reconnecting under
+                    // a newly captured one.
+                    Ok(crate::sync::engine::RegistrationRepair::Stopped) => {
+                        if !guard.is_admitted() {
+                            return Err(account_activation_changed());
+                        }
+                    }
+                    // The user explicitly disconnected this member while the
+                    // restore waited: that decision wins and is not undone.
+                    Ok(crate::sync::engine::RegistrationRepair::Disconnected) => continue,
+                    // The runtime vanished under the lifecycle lock (an
+                    // unlink removed it while this call waited): nothing was
+                    // registered and the connection is not reported restored.
+                    Ok(crate::sync::engine::RegistrationRepair::Removed) => {
+                        tracing::warn!("restored connection was removed mid-restore");
+                        continue;
+                    }
+                    // An account change obsoletes the whole request and is
+                    // never replaced by a registration failure.
+                    Err(crate::sync::EngineError::AccountChanged) => {
+                        return Err(account_activation_changed());
+                    }
+                    Err(failure) => {
+                        tracing::warn!(error = ?failure, "restored connection registration repair failed");
+                        if first_error.is_none() {
+                            first_error = Some(engine_failure(failure));
+                        }
+                        continue;
+                    }
+                }
             }
             // The reserved account is revalidated immediately before this
             // member's installation: a switch observed anywhere earlier makes
@@ -597,11 +1065,35 @@ impl Provider {
             // exists for it.
             self.require_active_account(profile.account_key)?;
             let result = self
-                .connect_restored_entry(engine, &entry, &profile, false, true)
+                .connect_restored_entry(
+                    engine,
+                    &entry,
+                    &profile,
+                    RestoredConnectOptions {
+                        replace: false,
+                        release_after_connect: true,
+                        marker_admission: None,
+                    },
+                    &guard,
+                )
                 .await;
             match result {
                 Ok(()) => ids.push(connection_id),
-                Err(error) => {
+                // An unlink that finished while this restore waited is a
+                // confirmed removal, not a failure: the member is skipped
+                // exactly like the active path does. Only that outcome is
+                // suppressed — every other failure, including an obsolete
+                // account, is recorded.
+                Err(ConnectEntryFailure::Removed) => {
+                    tracing::warn!("restored connection was removed mid-restore");
+                }
+                // A Disconnect that won while this restore waited is its own
+                // disposition, never flattened into a removal and never
+                // reconnected by the background restore.
+                Err(ConnectEntryFailure::Disconnected) => {
+                    tracing::warn!("restored connection was disconnected mid-restore");
+                }
+                Err(ConnectEntryFailure::Failed(error)) => {
                     if first_error.is_none() {
                         first_error = Some(error);
                     }
@@ -612,8 +1104,50 @@ impl Provider {
             tracing::warn!(error = %error, "persisted connection engine connect failed");
             Err(error)
         } else {
+            // The request's own admission is revalidated once more before the
+            // restored set is reported: a final member that ran under a
+            // revocation mid-wait can never be reported as success.
+            if !guard.is_admitted() {
+                return Err(account_activation_changed());
+            }
             Ok(ids)
         }
+    }
+
+    /// Reloads the credential-bearing record only after every admission wait
+    /// and proves the restored entry still names it before any reconnect: a
+    /// repair that completed while the request was held must be the only
+    /// transport the reconnected runtime can construct. Resume's
+    /// initially-inactive branch and its configured-but-stopped repair
+    /// outcome share this gate.
+    async fn refresh_restored_entry(
+        &self,
+        account: &hfdrive_state::AccountStore,
+        entry: &mut crate::sync::registry::RestoredConnection,
+    ) -> Result<(), wire::ProtocolError> {
+        let current = account
+            .get_connection(entry.record.connection_id)
+            .await
+            .map_err(crate::operations::state_error)?
+            .ok_or(crate::sync::EngineError::UnknownConnection)
+            .map_err(engine_failure)?;
+        let current_root = current
+            .config_json
+            .get("root_item_id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| value.parse::<ItemId>().ok());
+        if current.root_path != entry.record.root_path
+            || current.binding != entry.record.binding
+            || current.mode != entry.record.mode
+            || current_root != Some(entry.root_item_id)
+        {
+            return Err(error(
+                wire::ProtocolErrorCode::Conflict,
+                "The connection's durable identity changed while resume was waiting",
+            ));
+        }
+        entry.record = current;
+        Ok(())
     }
 
     /// Resumes one connection only after this specific target is proven
@@ -643,8 +1177,38 @@ impl Provider {
         account: &hfdrive_state::AccountStore,
         record: &hfdrive_state::ConnectionRecord,
         profile: &hfdrive_auth::AccountProfile,
-        _targeted: bool,
-    ) -> Result<bool, wire::ProtocolError> {
+        admission: ResumeAdmission,
+        request_guard: &crate::sync::registry::AdmissionGuard,
+    ) -> Result<Option<bool>, ConnectEntryFailure> {
+        let ResumeAdmission {
+            targeted: _targeted,
+            marker_at_reservation,
+        } = admission;
+        // The disconnect marker revision was captured with the request's
+        // **original target reservation** and is carried unchanged: no fresh
+        // revision is read after the admission waits. The engine clears the
+        // marker only while its revision still matches this capture (under
+        // the lifecycle lock, immediately before publication): a Disconnect
+        // that lands while the request works carries a newer revision and
+        // wins there, so an explicit reconnect can never erase it.
+        let admitted_marker = marker_at_reservation;
+        // A member the user deliberately disconnected — durably or just in
+        // memory — is skipped **before any root validation**: an offline
+        // disconnected drive must never abort the request for later drives.
+        // The skip is distinct from success — no durable write, no
+        // publication, no result ID — so a bulk resume of other drives can
+        // never report this one as resumed.
+        if !_targeted {
+            let disconnected = engine.is_disconnected(record.connection_id)
+                || account
+                    .settings(format!("connection/{}/disconnected", record.connection_id))
+                    .await
+                    .map_err(crate::operations::state_error)?
+                    .is_some_and(|row| row.value_json != serde_json::Value::Bool(false));
+            if disconnected {
+                return Ok(None);
+            }
+        }
         let restored = crate::sync::registry::restore_connections(
             account,
             std::slice::from_ref(record),
@@ -661,10 +1225,10 @@ impl Provider {
         // missing root without an error, so an empty result is the original
         // evidence that the local root is unavailable — never a resume.
         let Some(mut entry) = restored.into_iter().next() else {
-            return Err(error(
+            return Err(ConnectEntryFailure::Failed(error(
                 wire::ProtocolErrorCode::NotFound,
                 "The local folder or volume is unavailable; restore it to resume synchronization",
-            ));
+            )));
         };
         // Admission is protected through the resume commit: the account this
         // request was captured for must still be active before anything is
@@ -672,6 +1236,12 @@ impl Provider {
         // switch anywhere in this span makes the request obsolete — never a
         // resume under a newer account's session.
         self.require_active_account(profile.account_key)?;
+        // The request's own admission — captured once at request entry, before
+        // the enumeration and every wait — is carried through every member of
+        // a bulk resume: a same-account login during those waits revokes the
+        // request instead of letting a later member resume under a newer
+        // revision it never authorized.
+        let guard = request_guard.clone();
         // Validation evidence is complete and no engine effect has happened
         // yet; a target resume parks its request at this boundary (a bulk
         // resume parks between the member's tentative resume and its durable
@@ -696,35 +1266,115 @@ impl Provider {
             // credential-bearing record only now, after every admission wait:
             // a repair that completed while this request was held must be the
             // only transport this inactive runtime can construct.
-            let current = account
-                .get_connection(record.connection_id)
-                .await
-                .map_err(crate::operations::state_error)?
-                .ok_or(crate::sync::EngineError::UnknownConnection)
-                .map_err(engine_failure)?;
-            let current_root = current
-                .config_json
-                .get("root_item_id")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|value| value.parse::<ItemId>().ok());
-            if current.root_path != entry.record.root_path
-                || current.binding != entry.record.binding
-                || current.mode != entry.record.mode
-                || current_root != Some(entry.root_item_id)
-            {
-                return Err(error(
-                    wire::ProtocolErrorCode::Conflict,
-                    "The connection's durable identity changed while resume was waiting",
-                ));
-            }
-            entry.record = current;
-            // Reconnecting an inactive target is a member effect: the reserved
-            // account is revalidated immediately before it, so an account
-            // switch since the admission boundary can never install this
-            // runtime in a newer account's engine.
+            self.refresh_restored_entry(account, &mut entry).await?;
             self.require_active_account(profile.account_key)?;
-            self.connect_restored_entry(engine, &entry, profile, false, false)
-                .await?;
+            // The explicit reconnect admits the marker it captured at
+            // admission; the engine clears it under the lifecycle lock
+            // immediately before publication, and only at the exact revision
+            // admitted here — a newer Disconnect wins instead of being
+            // erased by this request.
+            self.connect_restored_entry(
+                engine,
+                &entry,
+                profile,
+                RestoredConnectOptions {
+                    replace: false,
+                    release_after_connect: false,
+                    marker_admission: if _targeted { admitted_marker } else { None },
+                },
+                &guard,
+            )
+            .await?;
+        } else {
+            // An active runtime is not proof of a healthy Windows
+            // registration: for a runtime driving a connected sync root the
+            // fenced re-assert runs before the unpause and its outcome
+            // decides here — a configured-but-stopped entry is reconnected
+            // from its durable binding through the membership-checked path,
+            // a vanished one is never resumed, and a stale admission aborts
+            // the resume untouched.
+            self.require_active_account(profile.account_key)?;
+            let (_activation, admission) = self.admit_account_commit(profile.account_key).await?;
+            let account_key = profile.account_key;
+            let admit = move || {
+                self.require_active_account(account_key)
+                    .map_err(|_| crate::sync::EngineError::AccountChanged)?;
+                if admission.is_current() {
+                    Ok(())
+                } else {
+                    Err(crate::sync::EngineError::AccountChanged)
+                }
+            };
+            let repaired = engine
+                .repair_active_registration(
+                    account,
+                    record.connection_id,
+                    &entry.validated,
+                    admit,
+                    guard.clone(),
+                )
+                .await;
+            drop(_activation);
+            match repaired {
+                Ok(
+                    crate::sync::engine::RegistrationRepair::Reasserted
+                    | crate::sync::engine::RegistrationRepair::Untouched,
+                ) => {}
+                Ok(crate::sync::engine::RegistrationRepair::Stopped) => {
+                    // The reconnect carries this request's original
+                    // admission: a same-account login that advanced the
+                    // activation revision while the repair waited makes the
+                    // request obsolete instead of reconnecting under a newly
+                    // captured one.
+                    if !guard.is_admitted() {
+                        return Err(account_activation_changed().into());
+                    }
+                    self.refresh_restored_entry(account, &mut entry).await?;
+                    self.require_active_account(profile.account_key)?;
+                    // The explicit reconnect admits the marker captured at
+                    // admission; the engine clears it under the lifecycle
+                    // lock immediately before publication at exactly that
+                    // revision — a newer Disconnect wins.
+                    self.connect_restored_entry(
+                        engine,
+                        &entry,
+                        profile,
+                        RestoredConnectOptions {
+                            replace: false,
+                            release_after_connect: false,
+                            marker_admission: if _targeted { admitted_marker } else { None },
+                        },
+                        &guard,
+                    )
+                    .await?;
+                }
+                // Each disposition keeps its own outcome: a removal and a
+                // Disconnect are never flattened together and never into an
+                // unknown connection.
+                Ok(crate::sync::engine::RegistrationRepair::Removed) => {
+                    return Err(ConnectEntryFailure::Removed);
+                }
+                // The user disconnected the target while this resume waited:
+                // the newer decision wins and the resume fails, never
+                // reconnecting it.
+                Ok(crate::sync::engine::RegistrationRepair::Disconnected) => {
+                    return Err(ConnectEntryFailure::Disconnected);
+                }
+                Err(crate::sync::EngineError::AccountChanged) => {
+                    return Err(account_activation_changed().into());
+                }
+                Err(failure) => {
+                    return Err(match failure {
+                        crate::sync::EngineError::ConnectionRemoved => {
+                            ConnectEntryFailure::Removed
+                        }
+                        crate::sync::EngineError::Disconnected => {
+                            ConnectEntryFailure::Disconnected
+                        }
+                        failure => ConnectEntryFailure::Failed(engine_failure(failure)),
+                    });
+                }
+            }
         }
         self.require_active_account(profile.account_key)?;
         // Only current engine health identifies this request's actual
@@ -740,10 +1390,10 @@ impl Provider {
             self.begin_status_resume_transition(record.connection_id, profile.account_key);
         }
         match self
-            .resume_reserved_connection(engine, profile.account_key, record.connection_id)
+            .resume_reserved_connection(engine, profile.account_key, record.connection_id, &guard)
             .await
         {
-            Ok(()) => Ok(transitioned_to_running),
+            Ok(()) => Ok(Some(transitioned_to_running)),
             Err(failure) => {
                 if transitioned_to_running {
                     self.rollback_status_resume_transition(
@@ -751,7 +1401,7 @@ impl Provider {
                         profile.account_key,
                     );
                 }
-                Err(failure)
+                Err(ConnectEntryFailure::Failed(failure))
             }
         }
     }
@@ -768,15 +1418,45 @@ impl Provider {
     /// admitted, resumed and committed while the reserved account is still
     /// the active one, and a failed commit rolls back only the transition
     /// this request actually produced.
+    /// Direct calls (status surfaces, tests) capture their evidence at the
+    /// handler entry; the IPC dispatch uses [`Self::set_connections_paused_for_reserved`]
+    /// with the evidence captured at the request's reservation.
+    #[cfg(test)]
     pub(crate) async fn set_connections_paused_for(
         &self,
         profile: &hfdrive_auth::AccountProfile,
         connection: Option<uuid::Uuid>,
         paused: bool,
     ) -> Result<Vec<uuid::Uuid>, wire::ProtocolError> {
+        let evidence = ReservationEvidence::capture(self, &wire::Request::Pause(wire::PauseRequest {
+            operation_id: uuid::Uuid::new_v4(),
+            connection_id: connection,
+        }), Some(profile))
+        .await?;
+        self.set_connections_paused_for_reserved(profile, connection, paused, evidence)
+            .await
+    }
+
+    pub(crate) async fn set_connections_paused_for_reserved(
+        &self,
+        profile: &hfdrive_auth::AccountProfile,
+        connection: Option<uuid::Uuid>,
+        paused: bool,
+        evidence: ReservationEvidence,
+    ) -> Result<Vec<uuid::Uuid>, wire::ProtocolError> {
         // The request is bound to the reserved account: a session switch
         // makes it obsolete before any member effect, including pause.
         self.require_active_account(profile.account_key)?;
+        // The request's own admission is captured once at request entry and
+        // **pinned to the activation revision captured with the reservation**:
+        // a same-account re-login while the dispatched request parked makes it
+        // obsolete before any member effect — including pause — instead of
+        // letting an obsolete request change the pause intent or the runtime
+        // under a freshly captured revision.
+        let guard = evidence.pin_activation(
+            &self.admission_guard(profile.account_key),
+            self.auth.clone(),
+        );
         let requested = connection
             .map(|id| {
                 hfdrive_core::ids::ConnectionId::from_uuid(id)
@@ -794,6 +1474,30 @@ impl Provider {
                     && requested.is_none_or(|id| id == record.connection_id)
             })
             .collect::<Vec<_>>();
+        // The disconnect marker revision the request admits was captured with
+        // its **original target reservation** and is carried unchanged: no
+        // fresh revision is read after the admission waits. The per-member
+        // map covers the bulk shape (its members are only known after the
+        // enumeration); the targeted shape uses the reservation's capture.
+        let account_handle = self
+            .state
+            .open_account(profile.account_key)
+            .await
+            .map_err(crate::operations::state_error)?;
+        let mut marker_at_reservation = std::collections::HashMap::new();
+        for record in &records {
+            let revision = if requested.is_some() {
+                evidence.marker_revision
+            } else {
+                account_handle
+                    .settings(format!("connection/{}/disconnected", record.connection_id))
+                    .await
+                    .map_err(crate::operations::state_error)?
+                    .filter(|row| row.value_json != serde_json::Value::Bool(false))
+                    .map(|row| row.revision)
+            };
+            marker_at_reservation.insert(record.connection_id, revision);
+        }
         if requested.is_some() && records.is_empty() {
             return Err(error(
                 wire::ProtocolErrorCode::NotFound,
@@ -828,7 +1532,7 @@ impl Provider {
                 // between bulk members a switch makes the request obsolete
                 // before the next member is touched.
                 self.require_active_account(profile.account_key)?;
-                self.set_connection_pause_intent(&account, record.connection_id, true)
+                self.set_connection_pause_intent(&account, record.connection_id, true, &guard)
                     .await?;
                 // The reserved account is rechecked after the durable write,
                 // and pause_guarded repeats the check after its running-map
@@ -851,8 +1555,16 @@ impl Provider {
                 if let Some(engine) = &self.engine {
                     match engine
                         .pause_guarded(record.connection_id, || {
+                            // The closure ends with the request's own
+                            // admission (revision read last): a same-account
+                            // re-login after the commit can never let the
+                            // obsolete request publish a successful Pause.
                             self.require_active_account(profile.account_key)
-                                .map_err(|_| crate::sync::EngineError::AccountChanged)
+                                .map_err(|_| crate::sync::EngineError::AccountChanged)?;
+                            if !guard.is_admitted() {
+                                return Err(crate::sync::EngineError::AccountChanged);
+                            }
+                            Ok(())
                         })
                         .await
                     {
@@ -912,9 +1624,72 @@ impl Provider {
             let Some(engine) = &self.engine else {
                 return Err(engine_failure(crate::sync::EngineError::UnknownConnection));
             };
-            let transitioned_to_running = self
-                .resume_admitted_target(engine, &account, record, profile, requested.is_some())
-                .await?;
+            let resumed = self
+                .resume_admitted_target(
+                    engine,
+                    &account,
+                    record,
+                    profile,
+                    ResumeAdmission {
+                        targeted: requested.is_some(),
+                        marker_at_reservation: marker_at_reservation
+                            .get(&record.connection_id)
+                            .copied()
+                            .flatten(),
+                    },
+                    &guard,
+                )
+                .await;
+            let resumed = match resumed {
+                Ok(resumed) => resumed,
+                Err(failure) => {
+                    match failure {
+                        // Only a **bulk** Resume omits a member whose typed
+                        // Disconnect won while it waited — and only after the
+                        // request's original admission is rechecked. A
+                        // targeted request reports the Disconnect; a removal
+                        // keeps its own outcome; an ordinary failure
+                        // (registration, validation) always propagates and is
+                        // never reported as batch success.
+                        ConnectEntryFailure::Disconnected
+                            if requested.is_none() && guard.is_admitted() =>
+                        {
+                            continue
+                        }
+                        ConnectEntryFailure::Disconnected => {
+                            return Err(error(
+                                wire::ProtocolErrorCode::Conflict,
+                                "the connection was disconnected while the resume was running",
+                            ));
+                        }
+                        ConnectEntryFailure::Removed
+                            if requested.is_none() && guard.is_admitted() =>
+                        {
+                            continue
+                        }
+                        ConnectEntryFailure::Removed => {
+                            return Err(error(
+                                wire::ProtocolErrorCode::NotFound,
+                                "The Connection is not running",
+                            ));
+                        }
+                        ConnectEntryFailure::Failed(error) => return Err(error),
+                    }
+                }
+            };
+            let Some(transitioned_to_running) = resumed else {
+                // A deliberately disconnected member is skipped by a bulk
+                // resume — no durable write, no publication, no result ID. A
+                // targeted request is the user's explicit reconnect of one
+                // drive: its absence is reported, never an empty success.
+                if requested.is_some() {
+                    return Err(error(
+                        wire::ProtocolErrorCode::NotFound,
+                        "The Connection is not running",
+                    ));
+                }
+                continue;
+            };
             // The second one-shot window of this request: between the member's
             // tentative resume and its durable commit. A target resume already
             // parked at its validated-admission boundary above, so this models
@@ -924,19 +1699,121 @@ impl Provider {
             {
                 self.hold_test_gate(&self.admission_gate).await;
             }
-            // The resume dispatch is held through its durable commit: the
-            // commit runs only while the account it was admitted for is still
-            // active, and an account switch in the admission span makes the
-            // request obsolete and leaves this member's durable pause intent
-            // set. A commit that fails is not a resume: only an actual
-            // transition into running is rolled back — the final account-check
-            // or settings-write failure restores the paused state, so live
+            // The resume dispatch is held through its durable commit, and the
+            // commit itself runs **inside the engine's lifecycle lock** after
+            // a membership and disposition recheck there: a Disconnect or
+            // unlink that finishes while this member waited is observed
+            // before the write — `paused = false` is never recorded for a
+            // drive the user disconnected or removed in that span, and a
+            // permanent unlink can never receive an orphan setting. A commit
+            // that fails is not a resume: only an actual transition into
+            // running is rolled back — the final account-check or
+            // settings-write failure restores the paused state, so live
             // synchronization never stays enabled while the durable pause
             // intent still says paused — and a failed redundant resume of an
             // already-running member never newly pauses it.
-            let committed = self
-                .set_connection_pause_intent(&account, record.connection_id, false)
-                .await;
+            // The membership/disposition recheck runs under the lifecycle
+            // lock — the same lock the Disconnect records under — and the
+            // lock is released before the durable write: the state worker's
+            // round-trip may block behind concurrent health probes and
+            // session switches, so holding the lifecycle lock across it would
+            // deadlock them. The request's own admission — held through the
+            // commit — guards the write, and a disposition or membership that
+            // changed across it is caught by the post-write recheck and
+            // skipped.
+            let admission_result = self.admit_account_commit(profile.account_key).await;
+            let committed = match admission_result {
+                Err(error) => Err(error),
+                Ok((activation, admission)) => {
+                    // The commit body runs as one fallible block so every
+                    // failure — including the `?`s below — reaches the
+                    // commit's rollback instead of returning past it. The
+                    // membership and disconnect-marker checks are part of the
+                    // same SQLite transaction as the write, so a Disconnect
+                    // or unlink landing in this span can never leave a wrong
+                    // durable intent or an orphan setting behind.
+                    async {
+                        // The worker predicate carries the request's own
+                        // admission — and the activation-commit test hook,
+                        // whose wait belongs on the state worker's thread and
+                        // never on the request's runtime.
+                        let write_guard = guard.clone();
+                        #[cfg(test)]
+                        let test_gate = ACTIVATION_COMMIT_TEST_GATE
+                            .try_with(|gate| gate.clone())
+                            .ok();
+                        let committed = account
+                            .commit_resume_intent_if_member(record.connection_id, move || {
+                                #[cfg(test)]
+                                if let Some(gate) = test_gate
+                                    && !gate.wait_and_is_current() {
+                                        return false;
+                                    }
+                                admission.is_current() && write_guard.is_admitted()
+                            })
+                            .await
+                            .map_err(crate::operations::state_error)?;
+                        let _activation = activation;
+                        // The transaction is the Resume commit point: a
+                        // Disconnect landing after it runs its own effects
+                        // and disposition, and this member is resumed. The
+                        // distinct skip reasons travel out unchanged.
+                        Ok(committed)
+                    }
+                    .await
+                }
+            };
+            let removed_skip = matches!(
+                &committed,
+                Ok(hfdrive_state::PauseCommit::MemberRemoved)
+            );
+            let committed = match committed {
+                // The transaction is the Resume commit point: this member is
+                // resumed and reported.
+                Ok(hfdrive_state::PauseCommit::Written(_)) => Ok(()),
+                Ok(hfdrive_state::PauseCommit::NotAdmitted) => Err(account_activation_changed()),
+                Ok(
+                    hfdrive_state::PauseCommit::MemberRemoved
+                    | hfdrive_state::PauseCommit::MemberDisconnected,
+                ) => {
+                    // The member left (unlinked) or the user's Disconnect
+                    // applies: nothing was written. The tentative unpause is
+                    // undone exactly like a failed commit's, the member is
+                    // skipped for a bulk request, and a targeted request
+                    // reports the exact disposition — a removal is NotFound,
+                    // a Disconnect is its own conflict — never an empty
+                    // success and never one flattened into the other.
+                    if transitioned_to_running {
+                        match engine.pause(record.connection_id).await {
+                            Ok(()) | Err(crate::sync::EngineError::UnknownConnection) => {}
+                            Err(failure) => tracing::warn!(
+                                %failure, connection = %record.connection_id,
+                                "a skipped member could not restore the paused runtime state"
+                            ),
+                        }
+                        self.rollback_status_resume_transition(
+                            record.connection_id,
+                            profile.account_key,
+                        );
+                    }
+                    if requested.is_some() {
+                        return Err(error(
+                            if removed_skip {
+                                wire::ProtocolErrorCode::NotFound
+                            } else {
+                                wire::ProtocolErrorCode::Conflict
+                            },
+                            if removed_skip {
+                                "The Connection is not running"
+                            } else {
+                                "the connection was disconnected while the resume was running"
+                            },
+                        ));
+                    }
+                    continue;
+                }
+                Err(error) => Err(error),
+            };
             if let Err(error) = committed {
                 // The rollback undoes this request's own tentative resume: the
                 // runtime is still protected by the admission lease held across
@@ -1374,6 +2251,28 @@ pub(crate) fn engine_failure(error_value: crate::sync::EngineError) -> wire::Pro
             wire::ProtocolErrorCode::NotFound,
             "The connection is not running",
         ),
+        EngineError::ConnectionRemoved => error(
+            wire::ProtocolErrorCode::NotFound,
+            "The connection is not running",
+        ),
+        EngineError::Disconnected => error(
+            wire::ProtocolErrorCode::Conflict,
+            "the connection was disconnected while the request was running",
+        ),
+        EngineError::ProvisionalTeardown { refusal, .. } => {
+            // The compound refusal keeps its inner refusal's code — the
+            // caller's disposition is the refusal's, with the unsettled
+            // teardown named in the message.
+            let inner = engine_failure(*refusal);
+            error(
+                inner.code,
+                "the refusal stands and its provisional teardown is unsettled; nothing was published",
+            )
+        }
+        EngineError::ShuttingDown => error(
+            wire::ProtocolErrorCode::Conflict,
+            "The provider is shutting down; retry later",
+        ),
         EngineError::UnknownConflict => error(
             wire::ProtocolErrorCode::NotFound,
             "The conflict or its preserved evidence is unavailable",
@@ -1609,11 +2508,15 @@ mod tests {
     }
 
     /// Declared after `Fixture`, this guard drops first during unwinding and
-    /// owns the temporary tree until native retirement is proven settled. Any
-    /// failed unregister retains the tree, including while unwinding.
+    /// retires its own root's registration. The temporary **tree** is never
+    /// owned here: [`MultiRootCleanup`] keeps it and deletes it only when
+    /// every tracked root — not just this one — showed a positive fenced
+    /// retirement proof. A guard may still carry a tree for the standalone
+    /// unwinding test; anything unsettled keeps it.
     struct SyncRootGuard {
         user_sid: String,
         connection: hfdrive_core::ids::ConnectionId,
+        root: std::path::PathBuf,
         live: bool,
         unsettled: bool,
         directory: Option<tempfile::TempDir>,
@@ -1624,14 +2527,24 @@ mod tests {
         fn new(
             user_sid: &str,
             connection: hfdrive_core::ids::ConnectionId,
-            directory: tempfile::TempDir,
+            root: std::path::PathBuf,
+            directory: Option<tempfile::TempDir>,
         ) -> Self {
+            // Automatic deletion is disabled while the guard is armed: only
+            // the explicit close path — after the unregister proof — may
+            // delete a tree this guard carries. A failed proof or an unwind
+            // before it must never leave an automatic drop deleting the tree.
+            let directory = directory.map(|mut directory| {
+                directory.disable_cleanup(true);
+                directory
+            });
             Self {
                 user_sid: user_sid.to_owned(),
                 connection,
+                root,
                 live: true,
                 unsettled: false,
-                directory: Some(directory),
+                directory,
                 fail_unregister: false,
             }
         }
@@ -1640,7 +2553,19 @@ mod tests {
             if self.fail_unregister {
                 return Err(crate::sync::registry::AdmissionError::Registration);
             }
-            crate::sync::registry::unregister_connection(&self.user_sid, self.connection)
+            // The fenced unregistration's own retirement proof is the gate:
+            // an unproven native retirement keeps the tree, never deleting a
+            // root a live sync root may still drive.
+            let retirement = crate::sync::registry::unregister_connection(
+                &self.user_sid,
+                self.connection,
+                &self.root,
+            )?;
+            if retirement.native_root_retired {
+                Ok(())
+            } else {
+                Err(crate::sync::registry::AdmissionError::Registration)
+            }
         }
 
         fn unregister(&mut self) -> Result<(), crate::sync::registry::AdmissionError> {
@@ -1666,10 +2591,17 @@ mod tests {
                     "the sync root teardown never settled; its root tree is kept",
                 ));
             }
-            self.directory
-                .take()
-                .expect("the fixture tree is closed once")
-                .close()
+            match self.directory.take() {
+                Some(mut directory) => {
+                    // The explicit path: the teardown proofs succeeded, so
+                    // the tree may go.
+                    directory.disable_cleanup(false);
+                    directory.close()
+                }
+                // The tree is owned elsewhere and deleted only under every
+                // tracked root's positive retirement proof.
+                None => Ok(()),
+            }
         }
     }
 
@@ -1680,15 +2612,14 @@ mod tests {
                 self.live = false;
                 self.unsettled |= result.is_err();
             }
-            if self.unsettled {
-                if let Some(directory) = self.directory.take() {
+            if self.unsettled
+                && let Some(directory) = self.directory.take() {
                     tracing::error!(
                         path = %directory.path().display(),
                         "the sync root teardown never settled; its root tree is kept"
                     );
                     let _ = directory.keep();
                 }
-            }
         }
     }
 
@@ -1700,7 +2631,8 @@ mod tests {
             let mut guard = SyncRootGuard::new(
                 "S-1-5-21-unwind-fixture",
                 hfdrive_core::ids::ConnectionId::new(),
-                directory,
+                directory.path().join("root"),
+                Some(directory),
             );
             guard.fail_unregister = true;
             panic!("exercise fixture cleanup during unwinding");
@@ -1852,12 +2784,6 @@ mod tests {
                     } else {
                         ("200 OK", "[]".to_owned())
                     }
-                } else if method == "HEAD"
-                    && path
-                        .strip_prefix(bucket_path.as_str())
-                        .is_some_and(|tail| tail.starts_with("/resolve/"))
-                {
-                    ("404 Not Found", String::new())
                 } else {
                     ("404 Not Found", String::new())
                 };
@@ -1873,12 +2799,130 @@ mod tests {
         PreviewServer { endpoint, task }
     }
 
+    /// Armed at fixture construction — before any registration-capable
+    /// operation — and dropped after everything else it owns. It tracks every
+    /// root the fixture may register and deletes the temporary tree only when
+    /// every tracked root showed a positive fenced retirement proof; an
+    /// unwinding test that never proved retirement keeps the tree instead of
+    /// deleting live registrations' directories.
+    struct MultiRootCleanup {
+        user_sid: String,
+        tracked: std::sync::Mutex<Vec<(hfdrive_core::ids::ConnectionId, std::path::PathBuf)>>,
+        root: std::path::PathBuf,
+        directory: std::sync::Mutex<Option<tempfile::TempDir>>,
+    }
+
+    impl MultiRootCleanup {
+        fn new(user_sid: &str, directory: tempfile::TempDir) -> Self {
+            Self {
+                user_sid: user_sid.to_owned(),
+                tracked: std::sync::Mutex::new(Vec::new()),
+                root: directory.path().to_path_buf(),
+                directory: std::sync::Mutex::new(Some(directory)),
+            }
+        }
+
+        /// The temporary tree's path — kept even after the tree is handed to
+        /// a per-root guard, while the tree still exists.
+        fn path(&self) -> &std::path::Path {
+            &self.root
+        }
+
+        fn track(&self, connection: hfdrive_core::ids::ConnectionId, root: std::path::PathBuf) {
+            self.tracked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((connection, root));
+        }
+
+        /// Unregisters every tracked root and deletes the tree only when each
+        /// one showed a positive fenced retirement proof; otherwise the tree
+        /// is retained and the unsettled roots are reported.
+        fn settle(&self) -> Result<(), String> {
+            let tracked = self
+                .tracked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let mut unsettled = Vec::new();
+            for (connection, root) in &tracked {
+                match crate::sync::registry::unregister_connection(
+                    &self.user_sid,
+                    *connection,
+                    root,
+                ) {
+                    Ok(retirement) if retirement.native_root_retired => {}
+                    Ok(_) => unsettled.push(format!("{} (retirement unproven)", root.display())),
+                    Err(error) => unsettled.push(format!("{} ({error})", root.display())),
+                }
+            }
+            let directory = self
+                .directory
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if unsettled.is_empty() {
+                if let Some(directory) = directory {
+                    directory
+                        .close()
+                        .map_err(|error| format!("the tree could not be deleted: {error}"))?;
+                }
+                Ok(())
+            } else {
+                if let Some(directory) = directory {
+                    let retained = directory.keep();
+                    unsettled.push(format!("tree kept at {}", retained.display()));
+                }
+                Err(unsettled.join("; "))
+            }
+        }
+    }
+
+    impl Drop for MultiRootCleanup {
+        fn drop(&mut self) {
+            // Automatic deletion is permitted only on the explicit
+            // post-drain/post-close path (`settle`): on an unwinding drop the
+            // provider, the account stores and their SQLite workers may still
+            // be open — field drop order alone cannot prove otherwise — so
+            // the registrations are retired best-effort and the tree is
+            // always retained here, never deleted under live handles.
+            let tracked = self
+                .tracked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            for (connection, root) in &tracked {
+                if let Err(error) =
+                    crate::sync::registry::unregister_connection(&self.user_sid, *connection, root)
+                {
+                    tracing::error!(
+                        %error,
+                        root = %root.display(),
+                        "the fixture sync root teardown failed on unwind"
+                    );
+                }
+            }
+            if let Some(directory) = self
+                .directory
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                let retained = directory.keep();
+                tracing::warn!(
+                    path = %retained.display(),
+                    "the fixture tree is retained on teardown; delete it manually"
+                );
+            }
+        }
+    }
+
     /// Two real connections on one account in deterministic order, with a
     /// provider whose engine registry holds one live runtime and one stale
     /// entry (installed without a CFAPI pump, exactly the residue of a root
     /// that stopped being driven).
     struct Fixture {
-        directory: Option<tempfile::TempDir>,
+        cleanup: MultiRootCleanup,
         provider: Arc<Provider>,
         account: hfdrive_state::AccountStore,
         connections: Vec<hfdrive_core::ids::ConnectionId>,
@@ -1965,8 +3009,14 @@ mod tests {
             }
             drop(raw);
             let account = provider.state.open_account(key).await.unwrap();
+            // Armed before the first registration-capable operation: every
+            // root this fixture may register is tracked from the start.
+            let cleanup = MultiRootCleanup::new(&provider.user_sid, fixture.directory);
+            for (connection, root) in connections.iter().zip(&roots) {
+                cleanup.track(*connection, root.clone());
+            }
             Self {
-                directory: Some(fixture.directory),
+                cleanup,
                 provider,
                 account,
                 connections,
@@ -2033,18 +3083,8 @@ mod tests {
                     root_item_id: root_item,
                     device_id: self.provider.device_id,
                     root,
-                    staging_dir: self
-                        .directory
-                        .as_ref()
-                        .unwrap()
-                        .path()
-                        .join(format!("snapshots-{label}")),
-                    recovery_dir: self
-                        .directory
-                        .as_ref()
-                        .unwrap()
-                        .path()
-                        .join(format!("recovery-{label}")),
+                    staging_dir: self.cleanup.path().join(format!("snapshots-{label}")),
+                    recovery_dir: self.cleanup.path().join(format!("recovery-{label}")),
                     mode: ConnectionMode::Writable,
                     start_paused,
                 },
@@ -2111,12 +3151,7 @@ mod tests {
             binding.bucket.bucket_id = BucketId::new("resume-account-b-bucket".to_owned()).unwrap();
             binding.bucket.bucket_name =
                 BucketName::new("resume-account-b-bucket".to_owned()).unwrap();
-            let root = self
-                .directory
-                .as_ref()
-                .unwrap()
-                .path()
-                .join("account-b-root");
+            let root = self.cleanup.path().join("account-b-root");
             std::fs::create_dir(&root).unwrap();
             let root_item = ItemId::new();
             let setup = self
@@ -2157,6 +3192,7 @@ mod tests {
                 None,
             );
             let profile = auth.restore_account(key).unwrap();
+            self.cleanup.track(setup.connection_id, root.clone());
             SecondAccount {
                 key,
                 connection: setup.connection_id,
@@ -2218,7 +3254,7 @@ mod tests {
             // exactly like the control and status fixtures.
             self.provider.close_aggregate_readers_for_test().await;
             let Self {
-                directory,
+                cleanup,
                 provider,
                 account,
                 runtimes,
@@ -2239,8 +3275,11 @@ mod tests {
             // Drain and join SQLite rather than relying on its detached Drop
             // shutdown while TempDir removes the files underneath it.
             state.close().await.unwrap();
-            if let Some(directory) = directory {
-                directory.close().unwrap();
+            // Per-root teardown gate: every tracked root must show a positive
+            // fenced retirement proof before the tree is deleted; an unproven
+            // teardown keeps the tree and fails the test.
+            if let Err(unsettled) = cleanup.settle() {
+                panic!("the fixture sync root teardown never settled: {unsettled}");
             }
         }
     }
@@ -2548,15 +3587,16 @@ mod tests {
         );
 
         release_tx.send(()).unwrap();
-        let restored = tokio::time::timeout(std::time::Duration::from_secs(2), restore)
+        let failure = tokio::time::timeout(std::time::Duration::from_secs(2), restore)
             .await
             .expect("the held restore finishes")
             .unwrap()
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(failure.code, wire::ProtocolErrorCode::Conflict);
         assert_eq!(
-            restored.len(),
-            2,
-            "the restore admits exactly its own account's connections"
+            failure.message,
+            "The active account changed while the request was running; retry from the active account",
+            "an account switch makes the whole restore obsolete before any repair effect",
         );
         tokio::time::timeout(std::time::Duration::from_secs(2), admission)
             .await
@@ -3326,6 +4366,281 @@ mod tests {
         fixture.close().await;
     }
 
+    /// A real `DisconnectKeepRegistration` landing while a targeted Resume is
+    /// parked at the **provider reservation** (the IPC boundary, before any
+    /// handler wait): the Resume admitted the marker revision captured with
+    /// its reservation, so the Disconnect's newer marker wins — the member is
+    /// reported as disconnected and the marker is never cleared by the older
+    /// request.
+    #[tokio::test]
+    async fn a_disconnect_during_the_reservation_window_is_never_cleared_by_an_older_resume() {
+        let mut fixture = Fixture::open().await;
+        fixture.attach(0, true).await;
+        let target = *fixture.connections[0].as_uuid();
+
+        // The user's Disconnect is prepared first: its preview is required by
+        // the Unlink request.
+        let prepared = fixture
+            .provider
+            .dispatch(
+                wire::Request::PrepareUnlink(wire::PrepareUnlinkRequest {
+                    operation_id: uuid::Uuid::new_v4(),
+                    connection_id: target,
+                    mode: wire::UnlinkMode::DisconnectKeepRegistration,
+                }),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        let preview_id = match prepared.result.unwrap() {
+            wire::ResponseResult::PrepareUnlink(preview) => preview.preview_id,
+            other => panic!("expected an unlink preview, got {other:?}"),
+        };
+
+        // Scenario A: a Disconnect that completes **before** the Resume is
+        // dispatched. The Resume's reservation capture sees the marker, and
+        // the user's explicit Resume is exactly the reconnect that admits it:
+        // the drive reconnects and the marker is cleared at the admitted
+        // revision.
+        let disconnected = fixture
+            .provider
+            .dispatch(
+                wire::Request::Unlink(wire::UnlinkRequest {
+                    operation_id: uuid::Uuid::new_v4(),
+                    connection_id: target,
+                    mode: wire::UnlinkMode::DisconnectKeepRegistration,
+                    preview_id,
+                    accept_online_only_data_loss: false,
+                }),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            disconnected.result.is_ok(),
+            "the Disconnect completes: {disconnected:?}"
+        );
+        let marker_before = fixture
+            .account
+            .settings(format!(
+                "connection/{}/disconnected",
+                fixture.connections[0]
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            marker_before.as_ref().map(|row| row.value_json.clone()),
+            Some(serde_json::Value::Bool(true)),
+            "the Disconnect's marker is set before the Resume"
+        );
+        let early = fixture
+            .provider
+            .dispatch(
+                wire::Request::Resume(wire::ResumeRequest {
+                    operation_id: uuid::Uuid::new_v4(),
+                    connection_id: Some(target),
+                }),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            early.result.is_ok(),
+            "an explicit Resume of a disconnected drive is the reconnect that admits its marker: {early:?}"
+        );
+        let cleared = fixture
+            .account
+            .settings(format!(
+                "connection/{}/disconnected",
+                fixture.connections[0]
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            cleared.map(|row| row.value_json),
+            Some(serde_json::Value::Bool(false)),
+            "the explicit reconnect clears the marker it admitted"
+        );
+
+        // Scenario B: a Disconnect landing in the reservation window of an
+        // older Resume. The marker revision captured at the reservation is
+        // unchanged by the newer Disconnect, so the CAS refuses and the
+        // marker survives exactly — same value **and** same revision.
+        let second_preview = match fixture
+            .provider
+            .dispatch(
+                wire::Request::PrepareUnlink(wire::PrepareUnlinkRequest {
+                    operation_id: uuid::Uuid::new_v4(),
+                    connection_id: target,
+                    mode: wire::UnlinkMode::DisconnectKeepRegistration,
+                }),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .result
+            .unwrap()
+        {
+            wire::ResponseResult::PrepareUnlink(preview) => preview.preview_id,
+            other => panic!("expected an unlink preview, got {other:?}"),
+        };
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *fixture
+            .provider
+            .reservation_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((reached_tx, release_rx));
+        let provider = fixture.provider.clone();
+        let resume = tokio::spawn(async move {
+            provider
+                .dispatch(
+                    wire::Request::Resume(wire::ResumeRequest {
+                        operation_id: uuid::Uuid::new_v4(),
+                        connection_id: Some(target),
+                    }),
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+        });
+        reached_rx.await.unwrap();
+
+        // The real DisconnectKeepRegistration completes inside the window.
+        let disconnected = fixture
+            .provider
+            .dispatch(
+                wire::Request::Unlink(wire::UnlinkRequest {
+                    operation_id: uuid::Uuid::new_v4(),
+                    connection_id: target,
+                    mode: wire::UnlinkMode::DisconnectKeepRegistration,
+                    preview_id: second_preview,
+                    accept_online_only_data_loss: false,
+                }),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            disconnected.result.is_ok(),
+            "the Disconnect completes in the window: {disconnected:?}"
+        );
+        // The Disconnect's marker is the exact state the older Resume must
+        // leave untouched: same value **and** same revision.
+        let marker_race_baseline = fixture
+            .account
+            .settings(format!(
+                "connection/{}/disconnected",
+                fixture.connections[0]
+            ))
+            .await
+            .unwrap();
+        drop(release_tx);
+        let resumed = resume.await.unwrap();
+
+        // The older Resume observed the newer marker at its installation and
+        // refused instead of clearing it: its target is reported disconnected,
+        // and the marker survives exactly as the Disconnect left it.
+        let resumed_error = resumed.result.unwrap_err();
+        assert_eq!(
+            resumed_error.code,
+            wire::ProtocolErrorCode::Conflict,
+            "the exact Disconnect disposition for the older Resume: {resumed_error:?}"
+        );
+        let marker_after = fixture
+            .account
+            .settings(format!(
+                "connection/{}/disconnected",
+                fixture.connections[0]
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            marker_after.map(|row| (row.value_json, row.revision)),
+            marker_race_baseline.map(|row| (row.value_json, row.revision)),
+            "the Disconnect's marker value and revision are both unchanged by the older Resume"
+        );
+        fixture.close().await;
+    }
+
+    /// An account admission that goes stale while the registration waits is
+    /// refused inside the Windows registration fence: no native registration
+    /// is created, no settings row is written, and the caller sees the
+    /// account-change refusal instead of a silent install.
+    #[tokio::test]
+    async fn a_stale_admission_refuses_the_registration_before_any_effect() {
+        use hfdrive_windows::filesystem::validate::{RootContext, validate_sync_root};
+        let fixture = Fixture::open().await;
+        let user_sid = fixture.provider.user_sid.clone();
+        let connection = hfdrive_core::ids::ConnectionId::new();
+        let mut directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("guarded-root");
+        std::fs::create_dir(&root).unwrap();
+        // Automatic deletion is disabled before the registration-capable
+        // call: if this refusal ever regressed and an assertion unwound, the
+        // tree would otherwise be deleted under a live registration.
+        directory.disable_cleanup(true);
+        let validated = validate_sync_root(
+            &root,
+            &RootContext {
+                state_dir: directory.path().join("state"),
+                configured_roots: Vec::new(),
+                existing_sync_root_id: None,
+            },
+        )
+        .unwrap();
+        let refused = crate::sync::registry::register_connection(
+            &fixture.account,
+            connection,
+            &validated,
+            &user_sid,
+            "HF Drive guard regression",
+            env!("CARGO_PKG_VERSION"),
+            crate::sync::registry::AdmissionGuard::new(|| false),
+        )
+        .await;
+        // Capture every observation as a Result — no unwrap — then settle the
+        // fenced retirement (deleting only on a proven one, otherwise
+        // retaining and naming the tree) **before** any assertion, so a failed
+        // assertion can never leave an unnamed tree behind even when the
+        // retirement succeeded.
+        let settings = crate::sync::registry::load_registration(&fixture.account, connection).await;
+        let native = crate::sync::registry::registration_present(&user_sid, connection);
+        let path_native =
+            hfdrive_windows::cfapi::sync_root_registered_at_path(&validated.final_path);
+        let retirement =
+            hfdrive_windows::cfapi::unregister_sync_root(&user_sid, connection, &validated.final_path);
+        match retirement {
+            Ok(true) => {
+                // The retirement is proven — the tree may go.
+                directory.disable_cleanup(false);
+                directory.close().unwrap();
+            }
+            other => {
+                let retained = directory.keep();
+                eprintln!(
+                    "the fenced retirement is unproven ({other:?}); the tree is retained at {}",
+                    retained.display()
+                );
+            }
+        }
+        // Every observation is settled; the assertions can fail safely now.
+        assert!(
+            matches!(
+                refused,
+                Err(crate::sync::registry::AdmissionError::AccountChanged)
+            ),
+            "the refused registration outcome is preserved: {refused:?}"
+        );
+        assert!(
+            matches!(settings, Ok(None)),
+            "a refused registration writes no settings row: {settings:?}"
+        );
+        assert!(
+            matches!(native, Ok(false)),
+            "a refused registration creates no registration by id: {native:?}"
+        );
+        assert!(
+            matches!(path_native, Ok(false)),
+            "a refused registration creates no registration at the known path: {path_native:?}"
+        );
+        fixture.close().await;
+    }
+
     /// A fresh Connect operation against an already-registered root: the root
     /// already carries this connection's own Windows registration, so the
     /// connect admission must go through the persisted-registration restore —
@@ -3338,14 +4653,18 @@ mod tests {
     async fn fresh_connect_operation_against_an_already_registered_root_restores_its_registration()
     {
         use hfdrive_windows::filesystem::validate::{RootContext, validate_sync_root};
-        let mut fixture = Fixture::open().await;
+        let fixture = Fixture::open().await;
         let connection = fixture.connections[0];
         let user_sid = fixture.provider.user_sid.clone();
         // Install cleanup before any registration or assertion: if this test
         // unwinds, the real root is unregistered before `fixture` drops its
         // temporary directory (the same ordering as repair's SyncRootGuard).
-        let mut sync_root =
-            SyncRootGuard::new(&user_sid, connection, fixture.directory.take().unwrap());
+        let mut sync_root = SyncRootGuard::new(
+            &user_sid,
+            connection,
+            fixture.roots[0].clone(),
+            None,
+        );
         let account_key = fixture.account.account_key();
         let record = fixture
             .provider
@@ -3369,6 +4688,7 @@ mod tests {
                 volume_serial: 0,
                 registered: false,
             },
+            || true,
         )
         .await
         .unwrap();
@@ -3402,6 +4722,7 @@ mod tests {
             &user_sid,
             "HF Drive connect regression",
             env!("CARGO_PKG_VERSION"),
+            crate::sync::registry::AdmissionGuard::always(),
         )
         .await
         .unwrap();
@@ -3448,8 +4769,12 @@ mod tests {
         fixture.attach(0, true).await;
         let connection = fixture.connections[0];
         let user_sid = fixture.provider.user_sid.clone();
-        let mut sync_root =
-            SyncRootGuard::new(&user_sid, connection, fixture.directory.take().unwrap());
+        let mut sync_root = SyncRootGuard::new(
+            &user_sid,
+            connection,
+            fixture.roots[0].clone(),
+            None,
+        );
         let record = fixture
             .provider
             .state
@@ -3476,6 +4801,7 @@ mod tests {
             &user_sid,
             "HF Drive preview regression",
             env!("CARGO_PKG_VERSION"),
+            crate::sync::registry::AdmissionGuard::always(),
         )
         .await
         .unwrap();
@@ -3558,7 +4884,7 @@ mod tests {
         let profile = fixture.provider.current_account().unwrap();
         fixture
             .provider
-            .resume_reserved_connection(&engine, profile.account_key, connection)
+            .resume_reserved_connection(&engine, profile.account_key, connection, &crate::sync::registry::AdmissionGuard::always())
             .await
             .expect_err("Resume cannot cross the standalone Public observation");
         drop(engine);
@@ -3611,7 +4937,7 @@ mod tests {
 
         let _failure = fixture
             .provider
-            .read_live_namespace(&profile, &setup, true, revision)
+            .read_live_namespace(&profile, &setup, true, revision, fixture.provider.activation_revision())
             .await
             .err()
             .expect("the injected inventory failure follows the Public observation");
@@ -3664,7 +4990,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let record = fixture.account.get_connection(target).await.unwrap().unwrap();
+        let record = fixture
+            .account
+            .get_connection(target)
+            .await
+            .unwrap()
+            .unwrap();
         let setup = fixture
             .provider
             .state
@@ -3691,7 +5022,7 @@ mod tests {
             connection_id: target,
             setup_id: Some(setup.setup_id),
             mode: ProbeMode::Full,
-            staging_dir: fixture.directory.as_ref().unwrap().path().join("repair-probe"),
+            staging_dir: fixture.cleanup.path().join("repair-probe"),
         };
         let revision = record.config_json["visibility_revision"]
             .as_u64()
@@ -3705,14 +5036,18 @@ mod tests {
             )
             .max()
             .unwrap_or(0);
+        let always = crate::sync::registry::AdmissionGuard::always();
         let verification = crate::repair::RepairVerifier::verify(
             fixture.provider.as_ref(),
+            &always,
             &candidate,
             &profile,
             &record,
-            fixture.root_items[0],
-            revision,
-            &probe,
+            crate::repair::RepairVerification {
+                root_item_id: fixture.root_items[0],
+                visibility_revision: revision,
+                probe: &probe,
+            },
         );
         let failure = crate::repair::deny_candidate_after_visibility(verification)
             .await
@@ -3792,9 +5127,7 @@ mod tests {
                 created_at: "2026-12-03T00:00:00Z".to_owned(),
             };
             let root = fixture
-                .directory
-                .as_ref()
-                .unwrap()
+                .cleanup
                 .path()
                 .join(format!("confirmed-attach-{enable}-root"));
             std::fs::create_dir(&root).unwrap();
@@ -3827,16 +5160,21 @@ mod tests {
                 .unwrap();
             let server = preview_server(&binding).await;
             let _endpoint = use_preview_endpoint(server.endpoint.clone());
+            let request = wire::ConnectRequest {
+                operation_id: *OperationId::new().as_uuid(),
+                preview_id: *preview_id.as_uuid(),
+                accept_public_history: false,
+            };
+            let evidence = crate::storage::ReservationEvidence::capture(
+                &fixture.provider,
+                &wire::Request::Connect(request.clone()),
+                Some(&profile),
+            )
+            .await
+            .unwrap();
             let failure = fixture
                 .provider
-                .connect(
-                    &profile,
-                    wire::ConnectRequest {
-                        operation_id: *OperationId::new().as_uuid(),
-                        preview_id: *preview_id.as_uuid(),
-                        accept_public_history: false,
-                    },
-                )
+                .connect(&profile, request, evidence)
                 .await
                 .expect_err("the confirmed binding is absent from the observed namespace");
             assert_ne!(
@@ -3898,12 +5236,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let root = fixture
-            .directory
-            .as_ref()
-            .unwrap()
-            .path()
-            .join("first-attach-local-recheck");
+        let root = fixture.cleanup.path().join("first-attach-local-recheck");
         std::fs::create_dir(&root).unwrap();
         let server = preview_server(&binding).await;
         let _endpoint = use_preview_endpoint(server.endpoint.clone());
@@ -3943,16 +5276,21 @@ mod tests {
             .unwrap();
         std::fs::write(root.join("added-after-preview.txt"), b"new local bytes").unwrap();
 
+        let request = wire::ConnectRequest {
+            operation_id: *OperationId::new().as_uuid(),
+            preview_id: reviewed.preview_id,
+            accept_public_history: false,
+        };
+        let evidence = crate::storage::ReservationEvidence::capture(
+            &fixture.provider,
+            &wire::Request::Connect(request.clone()),
+            Some(&profile),
+        )
+        .await
+        .unwrap();
         let failure = fixture
             .provider
-            .connect(
-                &profile,
-                wire::ConnectRequest {
-                    operation_id: *OperationId::new().as_uuid(),
-                    preview_id: reviewed.preview_id,
-                    accept_public_history: false,
-                },
-            )
+            .connect(&profile, request, evidence)
             .await
             .expect_err("the post-review local file requires a refreshed review");
         assert_eq!(failure.code, wire::ProtocolErrorCode::PreviewChanged);
@@ -3977,7 +5315,7 @@ mod tests {
     /// release, the obsolete request is rejected and A never starts.
     #[tokio::test]
     async fn inactive_installation_never_starts_when_account_switches_before_release() {
-        let mut fixture = Fixture::open().await;
+        let fixture = Fixture::open().await;
         let target = fixture.connections[0];
         assert!(
             fixture
@@ -4007,8 +5345,12 @@ mod tests {
         let profile_a = fixture.provider.current_account().unwrap();
         let engine = fixture.provider.engine.clone().unwrap();
         let user_sid = fixture.provider.user_sid.clone();
-        let mut sync_root =
-            SyncRootGuard::new(&user_sid, target, fixture.directory.take().unwrap());
+        let mut sync_root = SyncRootGuard::new(
+            &user_sid,
+            target,
+            fixture.roots[0].clone(),
+            None,
+        );
         let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         *fixture
@@ -4021,8 +5363,19 @@ mod tests {
         let install_profile = profile_a.clone();
         let install = tokio::spawn(async move {
             let _lease = provider.engine_account.lock().await;
+            let guard = provider.admission_guard(install_profile.account_key);
             provider
-                .connect_restored_entry(&install_engine, &entry, &install_profile, false, false)
+                .connect_restored_entry(
+                    &install_engine,
+                    &entry,
+                    &install_profile,
+                    RestoredConnectOptions {
+                        replace: false,
+                        release_after_connect: false,
+                        marker_admission: None,
+                    },
+                    &guard,
+                )
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(10), reached_rx)
@@ -4050,6 +5403,10 @@ mod tests {
             .expect("the gated installation finishes")
             .unwrap()
             .unwrap_err();
+        let failure = match failure {
+            ConnectEntryFailure::Failed(error) => error,
+            other => panic!("expected a protocol failure, got {other:?}"),
+        };
         assert_eq!(failure.code, wire::ProtocolErrorCode::Conflict);
         assert!(
             engine.health(target).await.unwrap().paused,
@@ -4075,12 +5432,7 @@ mod tests {
         binding.workspace_id = WorkspaceId::new();
         binding.bucket.bucket_id = BucketId::new("connect-preview-race".to_owned()).unwrap();
         binding.bucket.bucket_name = BucketName::new("connect-preview-race".to_owned()).unwrap();
-        let root = fixture
-            .directory
-            .as_ref()
-            .unwrap()
-            .path()
-            .join("connect-preview-race-root");
+        let root = fixture.cleanup.path().join("connect-preview-race-root");
         std::fs::create_dir(&root).unwrap();
         let setup = fixture
             .provider
@@ -4133,12 +5485,15 @@ mod tests {
             .provider
             .finalize_connect_registry(
                 profile.account_key,
-                setup.setup_id,
-                false,
-                accepted_id,
-                root,
-                ConnectionMode::ReadOnly,
-                0,
+                crate::connect::ConnectRegistryFinalization {
+                    setup_id: setup.setup_id,
+                    replay: false,
+                    preview_id: accepted_id,
+                    root_path: root,
+                    mode: ConnectionMode::ReadOnly,
+                    evidence_generation: 0,
+                    probed_credential: None,
+                },
             )
             .await
             .expect_err("the replaced read-only review cannot finalize");
@@ -4181,12 +5536,7 @@ mod tests {
         binding.workspace_id = WorkspaceId::new();
         binding.bucket.bucket_id = BucketId::new("connect-finalize-switch".to_owned()).unwrap();
         binding.bucket.bucket_name = BucketName::new("connect-finalize-switch".to_owned()).unwrap();
-        let root = fixture
-            .directory
-            .as_ref()
-            .unwrap()
-            .path()
-            .join("connect-finalize-switch-root");
+        let root = fixture.cleanup.path().join("connect-finalize-switch-root");
         std::fs::create_dir(&root).unwrap();
         let setup = fixture
             .provider
@@ -4229,12 +5579,15 @@ mod tests {
             provider
                 .finalize_connect_registry(
                     profile_a.account_key,
-                    setup.setup_id,
-                    false,
-                    preview_id,
-                    root,
-                    ConnectionMode::Writable,
-                    0,
+                    crate::connect::ConnectRegistryFinalization {
+                        setup_id: setup.setup_id,
+                        replay: false,
+                        preview_id,
+                        root_path: root,
+                        mode: ConnectionMode::Writable,
+                        evidence_generation: 0,
+                        probed_credential: None,
+                    },
                 )
                 .await
         });
@@ -4302,12 +5655,7 @@ mod tests {
         )
         .unwrap();
         drop(raw);
-        let different = fixture
-            .directory
-            .as_ref()
-            .unwrap()
-            .path()
-            .join("different-candidate-root");
+        let different = fixture.cleanup.path().join("different-candidate-root");
         std::fs::create_dir(&different).unwrap();
         let refusal = fixture
             .provider
@@ -4352,33 +5700,43 @@ mod tests {
         profile_b.subject = "reserved-connect-repair-account-b".to_owned();
         fixture.provider.switch_session_for_test(Some(profile_b));
 
+        let request = hfdrive_protocol::Request::Connect(wire::ConnectRequest {
+            operation_id: *OperationId::new().as_uuid(),
+            preview_id: uuid::Uuid::new_v4(),
+            accept_public_history: false,
+        });
+        let evidence = crate::storage::ReservationEvidence::capture(
+            &fixture.provider,
+            &request,
+            Some(&profile_a),
+        )
+        .await
+        .unwrap();
         let connect = fixture
             .provider
-            .execute_mutation_action(
-                hfdrive_protocol::Request::Connect(wire::ConnectRequest {
-                    operation_id: *OperationId::new().as_uuid(),
-                    preview_id: uuid::Uuid::new_v4(),
-                    accept_public_history: false,
-                }),
-                Some(&profile_a),
-            )
+            .execute_mutation_action(request, Some(&profile_a), evidence)
             .await
             .reply
             .result
             .unwrap_err();
         assert_eq!(connect.code, wire::ProtocolErrorCode::Conflict);
 
+        let request = hfdrive_protocol::Request::RepairStorage(wire::RepairStorageRequest {
+            operation_id: *OperationId::new().as_uuid(),
+            connection_id: *fixture.connections[0].as_uuid(),
+            credentials_from_connection_id: *fixture.connections[1].as_uuid(),
+            staging_operation_id: None,
+        });
+        let evidence = crate::storage::ReservationEvidence::capture(
+            &fixture.provider,
+            &request,
+            Some(&profile_a),
+        )
+        .await
+        .unwrap();
         let repair = fixture
             .provider
-            .execute_mutation_action(
-                hfdrive_protocol::Request::RepairStorage(wire::RepairStorageRequest {
-                    operation_id: *OperationId::new().as_uuid(),
-                    connection_id: *fixture.connections[0].as_uuid(),
-                    credentials_from_connection_id: *fixture.connections[1].as_uuid(),
-                    staging_operation_id: None,
-                }),
-                Some(&profile_a),
-            )
+            .execute_mutation_action(request, Some(&profile_a), evidence)
             .await
             .reply
             .result
@@ -4538,6 +5896,7 @@ mod tests {
                 target,
                 None,
                 Some(true),
+                &crate::sync::registry::AdmissionGuard::always(),
             )
             .await
             .expect("the consented public replay succeeds");
@@ -4604,6 +5963,7 @@ mod tests {
                 target,
                 None,
                 Some((false, 0, false)),
+                &crate::sync::registry::AdmissionGuard::always(),
             )
             .await
             .expect_err("the newer Public review rejects the old Private replay");
@@ -4625,7 +5985,7 @@ mod tests {
         let profile = fixture.provider.current_account().unwrap();
         let resume = fixture
             .provider
-            .resume_reserved_connection(&engine, profile.account_key, target)
+            .resume_reserved_connection(&engine, profile.account_key, target, &crate::sync::registry::AdmissionGuard::always())
             .await
             .expect_err("the durable Public-consent block also rejects a later resume");
         assert_eq!(resume.code, wire::ProtocolErrorCode::Conflict);
@@ -4659,6 +6019,7 @@ mod tests {
                     target,
                     None,
                     Some((false, 0, false)),
+                &crate::sync::registry::AdmissionGuard::always(),
                 )
                 .await
         });
@@ -4731,6 +6092,7 @@ mod tests {
                     &provider.engine.clone().unwrap(),
                     profile.account_key,
                     target,
+                    &crate::sync::registry::AdmissionGuard::always(),
                 )
                 .await
         });
@@ -4801,6 +6163,7 @@ mod tests {
                     &provider.engine.clone().unwrap(),
                     resume_profile.account_key,
                     target,
+                    &crate::sync::registry::AdmissionGuard::always(),
                 )
                 .await
         });
@@ -4854,7 +6217,7 @@ mod tests {
         let profile = fixture.provider.current_account().unwrap();
         fixture
             .provider
-            .persist_refused_public_observation(profile.account_key, target, revision)
+            .persist_refused_public_observation(profile.account_key, target, revision, &crate::sync::registry::AdmissionGuard::always())
             .await
             .unwrap();
         assert!(engine.health(target).await.unwrap().paused);
@@ -4879,7 +6242,7 @@ mod tests {
         assert!(public_consent_outstanding(&record));
         let failure = fixture
             .provider
-            .resume_reserved_connection(&engine, profile.account_key, target)
+            .resume_reserved_connection(&engine, profile.account_key, target, &crate::sync::registry::AdmissionGuard::always())
             .await
             .expect_err("ordinary Resume sees the refused Public observation");
         assert_eq!(failure.code, wire::ProtocolErrorCode::Conflict);
@@ -4922,6 +6285,7 @@ mod tests {
                 target,
                 None,
                 Some(true),
+                &crate::sync::registry::AdmissionGuard::always(),
             )
             .await
             .expect("the newer Public release is accepted and running");
@@ -4929,7 +6293,7 @@ mod tests {
 
         let installed = fixture
             .provider
-            .persist_refused_public_observation(profile.account_key, target, stale_revision)
+            .persist_refused_public_observation(profile.account_key, target, stale_revision, &crate::sync::registry::AdmissionGuard::always())
             .await
             .expect("a stale refusal is harmless");
         assert_eq!(installed, None, "the old observation installs no revision");
@@ -4982,7 +6346,7 @@ mod tests {
         let lease = fixture.provider.engine_account.lock().await;
         fixture
             .provider
-            .release_installed_connection(profile.account_key, lease, fixture.connections[0], None)
+            .release_installed_connection(profile.account_key, lease, fixture.connections[0], None, &crate::sync::registry::AdmissionGuard::always())
             .await
             .expect("the release completes");
         let health = engine.health(fixture.connections[0]).await.unwrap();
@@ -5013,7 +6377,7 @@ mod tests {
         let lease = fixture.provider.engine_account.lock().await;
         fixture
             .provider
-            .release_installed_connection(profile.account_key, lease, fixture.connections[1], None)
+            .release_installed_connection(profile.account_key, lease, fixture.connections[1], None, &crate::sync::registry::AdmissionGuard::always())
             .await
             .expect("the release completes");
         let health = engine.health(fixture.connections[1]).await.unwrap();
@@ -5050,7 +6414,7 @@ mod tests {
         let release = tokio::spawn(async move {
             let lease = provider.engine_account.lock().await;
             provider
-                .release_installed_connection(profile_a.account_key, lease, target, None)
+                .release_installed_connection(profile_a.account_key, lease, target, None, &crate::sync::registry::AdmissionGuard::always())
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(2), reached_rx)
@@ -5123,6 +6487,7 @@ mod tests {
                 lease,
                 fixture.connections[0],
                 None,
+                &crate::sync::registry::AdmissionGuard::always(),
             ),
         )
         .await

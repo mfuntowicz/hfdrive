@@ -268,7 +268,7 @@ async fn reserve_setup_is_idempotent_and_conflict_checked() {
         "the same operation yields the same setup"
     );
     assert_eq!(first.connection_id, second.connection_id);
-    assert_eq!(first.initialize, true);
+    assert!(first.initialize);
 
     // Same operation id, different request: refused.
     let conflicting = SetupDraft {

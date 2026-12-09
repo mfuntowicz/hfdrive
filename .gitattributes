@@ -1,0 +1,21 @@
+# Vendored sources and their deltas are canonical LF: the published archives
+# ship LF, and the vendor patches apply strictly to them. Windows checkouts
+# must not rewrite them to CRLF — a working-tree byte comparison against the
+# archive would otherwise fail for files the delta does not touch. `text=auto`
+# leaves binary assets (PDFs, images) byte-identical: forcing `text` would
+# replace their CRLF bytes and break byte-for-byte reconstruction.
+vendor/xet-core/** text=auto eol=lf
+# Binary assets are never normalized, whatever the detector says.
+*.pdf -text
+*.png -text
+*.jpg -text
+*.jpeg -text
+*.gif -text
+*.ico -text
+*.woff -text
+*.woff2 -text
+*.ttf -text
+*.otf -text
+*.zip -text
+*.gz -text
+*.patch text eol=lf

@@ -34,6 +34,7 @@
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  xmlns:desktop3="http://schemas.microsoft.com/appx/manifest/desktop/windows10/3"
   xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
   xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
@@ -41,7 +42,7 @@
   xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   xmlns:virtualization="http://schemas.microsoft.com/appx/manifest/virtualization/windows10"
-  IgnorableNamespaces="com desktop4 desktop5 uap uap5 uap10 rescap virtualization">
+  IgnorableNamespaces="com desktop3 desktop4 desktop5 uap uap5 uap10 rescap virtualization">
 
   <Identity
     Name="HFDrive"
@@ -107,16 +108,6 @@
           Registered for files (*) and folders (Directory) only — not
           Directory\Background.
         -->
-        <com:Extension Category="windows.comServer">
-          <com:ComServer>
-            <com:SurrogateServer DisplayName="HF Drive shell commands">
-              <com:Class
-                Id="3071D4E7-5A86-4356-8BCE-CBB4E4C76734"
-                Path="shell\HfDrive.Shell\HfDrive.Shell.dll"
-                ThreadingModel="STA" />
-            </com:SurrogateServer>
-          </com:ComServer>
-        </com:Extension>
         <desktop4:Extension Category="windows.fileExplorerContextMenus">
           <desktop4:FileExplorerContextMenus>
             <desktop5:ItemType Type="*">
@@ -168,6 +159,32 @@
             Enabled="false"
             DisplayName="HF Drive Provider" />
         </uap5:Extension>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:SurrogateServer DisplayName="HF Drive shell commands">
+              <com:Class
+                Id="3071D4E7-5A86-4356-8BCE-CBB4E4C76734"
+                Path="shell\HfDrive.Shell\HfDrive.Shell.dll"
+                ThreadingModel="STA" />
+              <com:Class
+                Id="A3F2C1B4-5D6E-4F70-9A1B-2C3D4E5F6A7B"
+                Path="shell\HfDrive.Shell\HfDrive.Shell.dll"
+                ThreadingModel="STA" />
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
+        <desktop3:Extension Category="windows.cloudFiles">
+          <desktop3:CloudFiles>
+            <desktop3:CustomStateHandler Clsid="A3F2C1B4-5D6E-4F70-9A1B-2C3D4E5F6A7B" />
+            <!-- MakeAppx requires these handler slots. HF Drive does not
+                 implement them, so their CLSIDs are intentionally unregistered
+                 and Explorer falls back to its default handlers. -->
+            <desktop3:ThumbnailProviderHandler Clsid="20000000-0000-0000-0000-000000000001" />
+            <desktop3:ExtendedPropertyHandler Clsid="20000000-0000-0000-0000-000000000002" />
+            <desktop3:BannersHandler Clsid="20000000-0000-0000-0000-000000000003" />
+            <desktop3:CloudFilesContextMenus />
+          </desktop3:CloudFiles>
+        </desktop3:Extension>
       </Extensions>
     </Application>
 

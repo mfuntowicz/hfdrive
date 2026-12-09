@@ -182,18 +182,16 @@ pub struct FixtureTokens {
 }
 
 impl TokenSource for FixtureTokens {
-    fn access_token(
+    async fn access_token(
         &self,
         account: AccountKey,
-    ) -> impl Future<Output = Result<Arc<SecretAccessToken>, AuthorizationError>> + Send {
-        async move {
-            Ok(Arc::new(SecretAccessToken::new(
-                Zeroizing::new("fixture-token".to_owned()),
-                account,
-                1,
-                2_000_000_000,
-            )))
-        }
+    ) -> Result<Arc<SecretAccessToken>, AuthorizationError> {
+        Ok(Arc::new(SecretAccessToken::new(
+            Zeroizing::new("fixture-token".to_owned()),
+            account,
+            1,
+            2_000_000_000,
+        )))
     }
 
     fn refresh_after_unauthorized(
@@ -294,72 +292,64 @@ impl PublicationStore for FixtureStore {
         &self.binding
     }
 
-    fn read_head(
+    async fn read_head(
         &self,
         _lease: &NativeLease,
         _cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<HeadVersion, PublicationError>> + Send {
-        async move {
-            let key = self.binding.head_key().as_str().to_owned();
-            let (body, etag) = self
-                .remote
-                .lock()
-                .unwrap()
-                .get(&key)
-                .ok_or(PublicationError::Absent)?;
-            let head = decode_head(&body)?;
-            Ok(HeadVersion {
-                head,
-                etag: OpaqueEtag::new(etag)?,
-            })
-        }
+    ) -> Result<HeadVersion, PublicationError> {
+        let key = self.binding.head_key().as_str().to_owned();
+        let (body, etag) = self
+            .remote
+            .lock()
+            .unwrap()
+            .get(&key)
+            .ok_or(PublicationError::Absent)?;
+        let head = decode_head(&body)?;
+        Ok(HeadVersion {
+            head,
+            etag: OpaqueEtag::new(etag)?,
+        })
     }
 
-    fn create_head(
+    async fn create_head(
         &self,
         _lease: &NativeLease,
         head: &HeadV1,
         _cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<PublishOutcome, PublicationError>> + Send {
+    ) -> Result<PublishOutcome, PublicationError> {
         let body = format::to_head_bytes(head).expect("candidate head is validated");
-        async move {
-            let key = self.binding.head_key().as_str().to_owned();
-            Ok(self.remote.lock().unwrap().create(&key, body))
-        }
+        let key = self.binding.head_key().as_str().to_owned();
+        Ok(self.remote.lock().unwrap().create(&key, body))
     }
 
-    fn replace_head(
+    async fn replace_head(
         &self,
         _lease: &NativeLease,
         expected: &OpaqueEtag,
         head: &HeadV1,
         _cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<PublishOutcome, PublicationError>> + Send {
+    ) -> Result<PublishOutcome, PublicationError> {
         let body = format::to_head_bytes(head).expect("candidate head is validated");
         let expected = expected.as_str().to_owned();
-        async move {
-            let key = self.binding.head_key().as_str().to_owned();
-            Ok(self.remote.lock().unwrap().replace(&key, &expected, body))
-        }
+        let key = self.binding.head_key().as_str().to_owned();
+        Ok(self.remote.lock().unwrap().replace(&key, &expected, body))
     }
 
-    fn read_metadata(
+    async fn read_metadata(
         &self,
         _lease: &NativeLease,
         record: MetadataRecord,
         _cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<BoundedRecord, PublicationError>> + Send {
-        async move {
-            let key = metadata_key(&self.binding, record);
-            let (body, etag) = self
-                .remote
-                .lock()
-                .unwrap()
-                .get(&key)
-                .ok_or(PublicationError::Absent)?;
-            let etag = OpaqueEtag::new(etag)?;
-            Ok(BoundedRecord::from_parts(etag, Bytes::from(body)))
-        }
+    ) -> Result<BoundedRecord, PublicationError> {
+        let key = metadata_key(&self.binding, record);
+        let (body, etag) = self
+            .remote
+            .lock()
+            .unwrap()
+            .get(&key)
+            .ok_or(PublicationError::Absent)?;
+        let etag = OpaqueEtag::new(etag)?;
+        Ok(BoundedRecord::from_parts(etag, Bytes::from(body)))
     }
 }
 
@@ -377,19 +367,17 @@ pub struct FixtureRanges {
 }
 
 impl RangeSource for FixtureRanges {
-    fn next_chunk(
+    async fn next_chunk(
         &mut self,
         _cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<Option<Bytes>, NativeError>> + Send {
-        async move {
-            if self.offset >= self.bytes.len() {
-                return Ok(None);
-            }
-            let end = (self.offset + 64 * 1024).min(self.bytes.len());
-            let chunk = Bytes::copy_from_slice(&self.bytes[self.offset..end]);
-            self.offset = end;
-            Ok(Some(chunk))
+    ) -> Result<Option<Bytes>, NativeError> {
+        if self.offset >= self.bytes.len() {
+            return Ok(None);
         }
+        let end = (self.offset + 64 * 1024).min(self.bytes.len());
+        let chunk = Bytes::copy_from_slice(&self.bytes[self.offset..end]);
+        self.offset = end;
+        Ok(Some(chunk))
     }
 }
 
@@ -450,146 +438,132 @@ impl PublicationNative for FixtureNative {
         Ok(lease())
     }
 
-    fn check_read(
+    async fn check_read(
         &self,
         _lease: &NativeLease,
         _cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<(), NativeError>> + Send {
-        async move {
-            if self.remote.lock().unwrap().deny_native_read {
-                Err(NativeError::PermissionDenied)
-            } else {
-                Ok(())
-            }
+    ) -> Result<(), NativeError> {
+        if self.remote.lock().unwrap().deny_native_read {
+            Err(NativeError::PermissionDenied)
+        } else {
+            Ok(())
         }
     }
 
-    fn check_write(
+    async fn check_write(
         &self,
         _lease: &NativeLease,
         _cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<(), NativeError>> + Send {
-        async move {
-            if self.remote.lock().unwrap().deny_native_write {
-                Err(NativeError::PermissionDenied)
-            } else {
-                Ok(())
-            }
+    ) -> Result<(), NativeError> {
+        if self.remote.lock().unwrap().deny_native_write {
+            Err(NativeError::PermissionDenied)
+        } else {
+            Ok(())
         }
     }
 
-    fn upload_record(
+    async fn upload_record(
         &self,
         _lease: &NativeLease,
         target: ImmutableKey,
         bytes: Vec<u8>,
         _cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<UploadEvidence, NativeError>> + Send {
-        async move {
-            let key = self.key(target);
-            let mut remote = self.remote.lock().unwrap();
-            if remote.fail_next_upload {
-                remote.fail_next_upload = false;
-                return Err(NativeError::Transport);
-            }
-            let evidence = self.checkpoints(&key, &bytes);
-            remote.seed(key.as_str(), bytes);
-            Ok(evidence)
+    ) -> Result<UploadEvidence, NativeError> {
+        let key = self.key(target);
+        let mut remote = self.remote.lock().unwrap();
+        if remote.fail_next_upload {
+            remote.fail_next_upload = false;
+            return Err(NativeError::Transport);
         }
+        let evidence = self.checkpoints(&key, &bytes);
+        remote.seed(key.as_str(), bytes);
+        Ok(evidence)
     }
 
-    fn upload_snapshot(
+    async fn upload_snapshot(
         &self,
         _lease: &NativeLease,
         snapshot: StableSnapshot,
         _cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<UploadEvidence, NativeError>> + Send {
-        async move {
-            let mut remote = self.remote.lock().unwrap();
-            if remote.fail_next_upload {
-                remote.fail_next_upload = false;
-                return Err(NativeError::Transport);
-            }
-            let bytes = std::fs::read(&snapshot.path).map_err(|_| NativeError::SourceChanged)?;
-            if bytes.len() as u64 != snapshot.size || Sha256Digest::of(&bytes) != snapshot.sha256 {
-                return Err(NativeError::SourceChanged);
-            }
-            let key = self.key(ImmutableKey::Payload(snapshot.upload_id));
-            let evidence = self.checkpoints(&key, &bytes);
-            remote.payloads.insert(snapshot.upload_id, bytes.clone());
-            remote.seed(key.as_str(), bytes);
-            Ok(evidence)
+    ) -> Result<UploadEvidence, NativeError> {
+        let mut remote = self.remote.lock().unwrap();
+        if remote.fail_next_upload {
+            remote.fail_next_upload = false;
+            return Err(NativeError::Transport);
         }
+        let bytes = std::fs::read(&snapshot.path).map_err(|_| NativeError::SourceChanged)?;
+        if bytes.len() as u64 != snapshot.size || Sha256Digest::of(&bytes) != snapshot.sha256 {
+            return Err(NativeError::SourceChanged);
+        }
+        let key = self.key(ImmutableKey::Payload(snapshot.upload_id));
+        let evidence = self.checkpoints(&key, &bytes);
+        remote.payloads.insert(snapshot.upload_id, bytes.clone());
+        remote.seed(key.as_str(), bytes);
+        Ok(evidence)
     }
 
-    fn object_metadata(
+    async fn object_metadata(
         &self,
         _lease: &NativeLease,
         key: &RelativeKey,
         _cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<Option<ObjectMetadata>, NativeError>> + Send {
-        async move {
-            let remote = self.remote.lock().unwrap();
-            let Some(bytes) = remote.bytes(key.as_str()) else {
-                return Ok(None);
-            };
-            let xet_file_id = synthetic_xet(&Sha256Digest::of(&bytes));
-            Ok(Some(ObjectMetadata {
-                key: key.clone(),
-                size: bytes.len() as u64,
-                xet_file_id: Some(xet_file_id),
-            }))
-        }
+    ) -> Result<Option<ObjectMetadata>, NativeError> {
+        let remote = self.remote.lock().unwrap();
+        let Some(bytes) = remote.bytes(key.as_str()) else {
+            return Ok(None);
+        };
+        let xet_file_id = synthetic_xet(&Sha256Digest::of(&bytes));
+        Ok(Some(ObjectMetadata {
+            key: key.clone(),
+            size: bytes.len() as u64,
+            xet_file_id: Some(xet_file_id),
+        }))
     }
 
-    fn paths_info(
+    async fn paths_info(
         &self,
         _lease: &NativeLease,
         keys: &[RelativeKey],
         _cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<PathsInfoReport, NativeError>> + Send {
-        async move {
-            let remote = self.remote.lock().unwrap();
-            let mut report = PathsInfoReport::default();
-            for key in keys {
-                match remote.bytes(key.as_str()) {
-                    Some(bytes) => report.found.push(PathInfo {
-                        key: key.clone(),
-                        kind: PathKind::File,
-                        size: bytes.len() as u64,
-                        xet_file_id: Some(synthetic_xet(&Sha256Digest::of(&bytes))),
-                    }),
-                    None => report.missing.push(key.clone()),
-                }
+    ) -> Result<PathsInfoReport, NativeError> {
+        let remote = self.remote.lock().unwrap();
+        let mut report = PathsInfoReport::default();
+        for key in keys {
+            match remote.bytes(key.as_str()) {
+                Some(bytes) => report.found.push(PathInfo {
+                    key: key.clone(),
+                    kind: PathKind::File,
+                    size: bytes.len() as u64,
+                    xet_file_id: Some(synthetic_xet(&Sha256Digest::of(&bytes))),
+                }),
+                None => report.missing.push(key.clone()),
             }
-            Ok(report)
         }
+        Ok(report)
     }
 
-    fn open_range(
+    async fn open_range(
         &self,
         _lease: &NativeLease,
         object: &ObjectRef,
         range: ByteRange,
         _cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<FixtureRanges, NativeError>> + Send {
-        async move {
-            let remote = self.remote.lock().unwrap();
-            let bytes = remote
-                .payloads
-                .get(&object.key.upload_id())
-                .cloned()
-                .ok_or(NativeError::RemoteContentUnavailable)?;
-            range
-                .validate_for(bytes.len() as u64)
-                .map_err(|_| NativeError::InvalidRange)?;
-            let start = range.start() as usize;
-            let end = range.end_exclusive() as usize;
-            Ok(FixtureRanges {
-                bytes: bytes[start..end].to_vec(),
-                offset: 0,
-            })
-        }
+    ) -> Result<FixtureRanges, NativeError> {
+        let remote = self.remote.lock().unwrap();
+        let bytes = remote
+            .payloads
+            .get(&object.key.upload_id())
+            .cloned()
+            .ok_or(NativeError::RemoteContentUnavailable)?;
+        range
+            .validate_for(bytes.len() as u64)
+            .map_err(|_| NativeError::InvalidRange)?;
+        let start = range.start() as usize;
+        let end = range.end_exclusive() as usize;
+        Ok(FixtureRanges {
+            bytes: bytes[start..end].to_vec(),
+            offset: 0,
+        })
     }
 }
 
@@ -621,85 +595,77 @@ impl FixtureProbeTransport {
 }
 
 impl ProbeTransport for FixtureProbeTransport {
-    fn read(
+    async fn read(
         &self,
         _lease: &NativeLease,
         key: &ProbeKey,
         max_bytes: usize,
         _cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<BoundedRecord, PublicationError>> + Send {
-        async move {
-            self.owned(key)?;
-            let (body, etag) = self
-                .remote
-                .lock()
-                .unwrap()
-                .get(key.as_str())
-                .ok_or(PublicationError::Absent)?;
-            if body.len() > max_bytes {
-                return Err(PublicationError::RecordTooLarge);
-            }
-            Ok(BoundedRecord::from_parts(
-                OpaqueEtag::new(etag)?,
-                Bytes::from(body),
-            ))
+    ) -> Result<BoundedRecord, PublicationError> {
+        self.owned(key)?;
+        let (body, etag) = self
+            .remote
+            .lock()
+            .unwrap()
+            .get(key.as_str())
+            .ok_or(PublicationError::Absent)?;
+        if body.len() > max_bytes {
+            return Err(PublicationError::RecordTooLarge);
         }
+        Ok(BoundedRecord::from_parts(
+            OpaqueEtag::new(etag)?,
+            Bytes::from(body),
+        ))
     }
 
-    fn create(
+    async fn create(
         &self,
         _lease: &NativeLease,
         key: &ProbeKey,
         body: ProbeRecord,
         _cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<PublishOutcome, PublicationError>> + Send {
-        async move {
-            self.owned(key)?;
-            Ok(self
-                .remote
-                .lock()
-                .unwrap()
-                .create(key.as_str(), body.as_bytes().to_vec()))
-        }
+    ) -> Result<PublishOutcome, PublicationError> {
+        self.owned(key)?;
+        Ok(self
+            .remote
+            .lock()
+            .unwrap()
+            .create(key.as_str(), body.as_bytes().to_vec()))
     }
 
-    fn replace(
+    async fn replace(
         &self,
         _lease: &NativeLease,
         key: &ProbeKey,
         expected: &OpaqueEtag,
         body: ProbeRecord,
         _cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<PublishOutcome, PublicationError>> + Send {
+    ) -> Result<PublishOutcome, PublicationError> {
         let expected = expected.as_str().to_owned();
-        async move {
-            self.owned(key)?;
-            Ok(self.remote.lock().unwrap().replace(
-                key.as_str(),
-                &expected,
-                body.as_bytes().to_vec(),
-            ))
-        }
+        self.owned(key)?;
+        Ok(self.remote.lock().unwrap().replace(
+            key.as_str(),
+            &expected,
+            body.as_bytes().to_vec(),
+        ))
     }
 
-    fn delete_owned(
+    async fn delete_owned(
         &self,
         _lease: &NativeLease,
         keys: &[ProbeKey],
         _cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<u32, PublicationError>> + Send {
-        async move {
-            for key in keys {
-                self.owned(key)?;
-            }
-            let mut deleted = 0;
-            for key in keys {
-                if self.remote.lock().unwrap().delete(key.as_str()) {
-                    deleted += 1;
-                }
-            }
-            Ok(deleted)
+    ) -> Result<u32, PublicationError> {
+        for key in keys {
+            self.owned(key)?;
         }
+        let mut deleted = 0;
+        for key in keys {
+            if self.remote.lock().unwrap().delete(key.as_str()) {
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
     }
 }
 
@@ -709,61 +675,52 @@ pub struct FixtureJournal {
 }
 
 impl ProbeJournal for FixtureJournal {
-    fn reserve(
-        &self,
-        record: ProbeKeyRecord,
-    ) -> impl Future<Output = Result<ProbeKeyRecord, StateError>> + Send {
-        async move {
-            let mut rows = self.rows.lock().unwrap();
-            if !rows.iter().any(|row| row.key == record.key) {
-                rows.push(record.clone());
-            }
-            Ok(record)
+    async fn reserve(&self, record: ProbeKeyRecord) -> Result<ProbeKeyRecord, StateError> {
+        let mut rows = self.rows.lock().unwrap();
+        if !rows.iter().any(|row| row.key == record.key) {
+            rows.push(record.clone());
         }
+        Ok(record)
     }
 
-    fn set_state(
+    async fn set_state(
         &self,
         _connection_id: ConnectionId,
         _run_id: GenerationId,
         key: &str,
         state: ProbeKeyState,
-    ) -> impl Future<Output = Result<ProbeKeyRecord, StateError>> + Send {
+    ) -> Result<ProbeKeyRecord, StateError> {
         let key = key.to_owned();
-        async move {
-            let mut rows = self.rows.lock().unwrap();
-            let row = rows
-                .iter_mut()
-                .find(|row| row.key == key)
-                .expect("state transitions only follow reservations");
-            row.state = state;
-            Ok(row.clone())
-        }
+        let mut rows = self.rows.lock().unwrap();
+        let row = rows
+            .iter_mut()
+            .find(|row| row.key == key)
+            .expect("state transitions only follow reservations");
+        row.state = state;
+        Ok(row.clone())
     }
 
-    fn keys(
+    async fn keys(
         &self,
         _connection_id: ConnectionId,
         _run_id: GenerationId,
-    ) -> impl Future<Output = Result<Vec<ProbeKeyRecord>, StateError>> + Send {
-        async move { Ok(self.rows.lock().unwrap().clone()) }
+    ) -> Result<Vec<ProbeKeyRecord>, StateError> {
+        Ok(self.rows.lock().unwrap().clone())
     }
 
-    fn cleanup_candidates(
+    async fn cleanup_candidates(
         &self,
         _connection_id: ConnectionId,
         _run_id: GenerationId,
-    ) -> impl Future<Output = Result<Vec<ProbeKeyRecord>, StateError>> + Send {
-        async move {
-            Ok(self
-                .rows
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|row| row.state == ProbeKeyState::Created)
-                .cloned()
-                .collect())
-        }
+    ) -> Result<Vec<ProbeKeyRecord>, StateError> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|row| row.state == ProbeKeyState::Created)
+            .cloned()
+            .collect())
     }
 }
 
@@ -961,107 +918,97 @@ impl OrdinaryChunks for FixtureOrdinaryRead {
         &self.observed
     }
 
-    fn next_chunk(
+    async fn next_chunk(
         &mut self,
         cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<Option<Bytes>, PublicationError>> + Send {
-        async move {
-            if cancel.is_cancelled() {
-                return Err(PublicationError::Cancelled);
-            }
-            if self.offset >= self.content.len() {
-                return Ok(None);
-            }
-            let end = (self.offset + self.chunk_bound).min(self.content.len());
-            let piece = self.content.slice(self.offset..end);
-            self.offset = end;
-            Ok(Some(piece))
+    ) -> Result<Option<Bytes>, PublicationError> {
+        if cancel.is_cancelled() {
+            return Err(PublicationError::Cancelled);
         }
+        if self.offset >= self.content.len() {
+            return Ok(None);
+        }
+        let end = (self.offset + self.chunk_bound).min(self.content.len());
+        let piece = self.content.slice(self.offset..end);
+        self.offset = end;
+        Ok(Some(piece))
     }
 }
 
 impl OrdinaryTransport for FixtureOrdinary {
     type Read = FixtureOrdinaryRead;
 
-    fn observe(
+    async fn observe(
         &self,
         _lease: &NativeLease,
         key: &OrdinaryPath,
         cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<OrdinaryObservation, PublicationError>> + Send {
-        async move {
-            if cancel.is_cancelled() {
-                return Err(PublicationError::Cancelled);
-            }
-            let Some((bytes, raw)) = self.lock().get(key.as_str()) else {
-                return Err(PublicationError::Absent);
-            };
-            OrdinaryObservation::from_head(key.clone(), Some(bytes.len() as i64), Some(raw))
+    ) -> Result<OrdinaryObservation, PublicationError> {
+        if cancel.is_cancelled() {
+            return Err(PublicationError::Cancelled);
         }
+        let Some((bytes, raw)) = self.lock().get(key.as_str()) else {
+            return Err(PublicationError::Absent);
+        };
+        OrdinaryObservation::from_head(key.clone(), Some(bytes.len() as i64), Some(raw))
     }
 
-    fn open(
+    async fn open(
         &self,
         _lease: &NativeLease,
         key: &OrdinaryPath,
         chunk_bound: NonZeroUsize,
         cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<Self::Read, PublicationError>> + Send {
-        async move {
-            if cancel.is_cancelled() {
-                return Err(PublicationError::Cancelled);
-            }
-            let Some((bytes, raw)) = self.lock().get(key.as_str()) else {
-                return Err(PublicationError::Absent);
-            };
-            let observed =
-                OrdinaryObservation::from_head(key.clone(), Some(bytes.len() as i64), Some(raw))?;
-            let mut content = Bytes::from(bytes);
-            if self.short_read {
-                content = content.slice(..content.len().saturating_sub(1));
-            }
-            Ok(FixtureOrdinaryRead {
-                observed,
-                content,
-                offset: 0,
-                chunk_bound: chunk_bound.get(),
-            })
+    ) -> Result<Self::Read, PublicationError> {
+        if cancel.is_cancelled() {
+            return Err(PublicationError::Cancelled);
         }
+        let Some((bytes, raw)) = self.lock().get(key.as_str()) else {
+            return Err(PublicationError::Absent);
+        };
+        let observed =
+            OrdinaryObservation::from_head(key.clone(), Some(bytes.len() as i64), Some(raw))?;
+        let mut content = Bytes::from(bytes);
+        if self.short_read {
+            content = content.slice(..content.len().saturating_sub(1));
+        }
+        Ok(FixtureOrdinaryRead {
+            observed,
+            content,
+            offset: 0,
+            chunk_bound: chunk_bound.get(),
+        })
     }
 
-    fn create(
+    async fn create(
         &self,
         _lease: &NativeLease,
         key: &OrdinaryPath,
         source: &StableSnapshot,
         cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<OrdinaryWrite, PublicationError>> + Send {
-        async move {
-            if cancel.is_cancelled() {
-                return Err(PublicationError::Cancelled);
-            }
-            let bytes = read_snapshot(source)?;
-            let outcome = self.lock().create(key.as_str(), bytes);
-            Ok(self.answer(key, source, outcome))
+    ) -> Result<OrdinaryWrite, PublicationError> {
+        if cancel.is_cancelled() {
+            return Err(PublicationError::Cancelled);
         }
+        let bytes = read_snapshot(source)?;
+        let outcome = self.lock().create(key.as_str(), bytes);
+        Ok(self.answer(key, source, outcome))
     }
 
-    fn replace(
+    async fn replace(
         &self,
         _lease: &NativeLease,
         key: &OrdinaryPath,
         source: &StableSnapshot,
         expected: &OpaqueEtag,
         cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<OrdinaryWrite, PublicationError>> + Send {
-        async move {
-            if cancel.is_cancelled() {
-                return Err(PublicationError::Cancelled);
-            }
-            let bytes = read_snapshot(source)?;
-            let outcome = self.lock().replace(key.as_str(), expected.as_str(), bytes);
-            Ok(self.answer(key, source, outcome))
+    ) -> Result<OrdinaryWrite, PublicationError> {
+        if cancel.is_cancelled() {
+            return Err(PublicationError::Cancelled);
         }
+        let bytes = read_snapshot(source)?;
+        let outcome = self.lock().replace(key.as_str(), expected.as_str(), bytes);
+        Ok(self.answer(key, source, outcome))
     }
 }
 

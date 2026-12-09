@@ -96,7 +96,7 @@ fn project_conflict(
         .revisions_json
         .get("kind")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| unsupported_conflict())?;
+        .ok_or_else(unsupported_conflict)?;
     let kind = match kind {
         "content_divergence" | "content_and_location" => wire::ConflictKind::Content,
         "rename_race" => wire::ConflictKind::Rename,
@@ -109,7 +109,7 @@ fn project_conflict(
         .revisions_json
         .get("sides")
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| unsupported_conflict())?;
+        .ok_or_else(unsupported_conflict)?;
     let revisions = sides
         .iter()
         .map(|side| {
@@ -117,7 +117,7 @@ fn project_conflict(
                 .and_then(serde_json::Value::as_str)
                 .and_then(|value| value.parse::<OperationId>().ok())
                 .map(|id| *id.as_uuid())
-                .ok_or_else(|| unsupported_conflict())
+                .ok_or_else(unsupported_conflict)
         })
         .collect::<Result<Vec<_>, _>>()?;
     if revisions.len() != 2 {
@@ -146,7 +146,7 @@ fn project_conflict(
         detected_at: conflict_timestamp(
             record
                 .detected_at_ms
-                .ok_or_else(|| unsupported_conflict())?,
+                .ok_or_else(unsupported_conflict)?,
         )?,
         resolution_state,
     })
@@ -158,7 +158,7 @@ fn conflict_timestamp(milliseconds: u64) -> Result<String, wire::ProtocolError> 
     let windows_100ns = WINDOWS_EPOCH_OFFSET_MS
         .checked_add(milliseconds)
         .and_then(|value| value.checked_mul(10_000))
-        .ok_or_else(|| unsupported_conflict())?;
+        .ok_or_else(unsupported_conflict)?;
     Ok(crate::sync::outbox::display_timestamp(windows_100ns))
 }
 

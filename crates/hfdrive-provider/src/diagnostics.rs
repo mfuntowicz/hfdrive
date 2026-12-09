@@ -31,13 +31,12 @@ impl Provider {
                 .ok_or_else(|| invalid("Diagnostics destination has no file name"))?,
         );
         for record in roots {
-            if let Ok(root) = std::fs::canonicalize(&record.root_path) {
-                if path_within(&root, &destination) {
+            if let Ok(root) = std::fs::canonicalize(&record.root_path)
+                && path_within(&root, &destination) {
                     return Err(invalid(
                         "Diagnostics archives cannot be written inside a sync root",
                     ));
                 }
-            }
         }
         let connections = self.connection_statuses().await?;
         let account = self.status.borrow().account.clone();

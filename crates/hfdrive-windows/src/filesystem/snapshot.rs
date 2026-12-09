@@ -283,11 +283,10 @@ pub fn capture_snapshot_with(
     }
 
     // Bind to the caller's observed generation.
-    if let Some(expect) = expect {
-        if !same_observation(&pre, expect) {
+    if let Some(expect) = expect
+        && !same_observation(&pre, expect) {
             return Err(FsError::IdentityChanged);
         }
-    }
 
     let warnings = collect_warnings(source, pre.usn);
 
@@ -516,11 +515,10 @@ fn open_coherent_verified(
     if !same_observation(&state, binding.pre) {
         return Err(FsError::SourceChanged);
     }
-    if let Some(expect) = binding.expect {
-        if !same_observation(&state, expect) {
+    if let Some(expect) = binding.expect
+        && !same_observation(&state, expect) {
             return Err(FsError::IdentityChanged);
         }
-    }
     // The policy verdict must hold for the handle-derived kind too, so a
     // bound recapture is bound to the identity decoded from this handle.
     policy_allows(source, &kind, binding.policy)?;
@@ -744,10 +742,11 @@ pub(crate) mod seams {
 
     use super::SourceKind;
 
+    type ClassificationHook = Box<dyn FnMut(&Path) -> SourceKind>;
+
     thread_local! {
-        static CLASSIFY: RefCell<Option<Box<dyn FnMut(&Path) -> SourceKind>>> =
-            RefCell::new(None);
-        static BYPASS_CLASSIFICATION: Cell<bool> = Cell::new(false);
+        static CLASSIFY: RefCell<Option<ClassificationHook>> = RefCell::new(None);
+        static BYPASS_CLASSIFICATION: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Suspends the classification override while a raw coherent read opens
@@ -789,7 +788,7 @@ pub(crate) mod seams {
     /// Registers a classification override for captures on this thread until
     /// it is replaced. Install a fresh hook before every capture a test
     /// performs.
-    pub(crate) fn install_classification(hook: Box<dyn FnMut(&Path) -> SourceKind>) {
+    pub(crate) fn install_classification(hook: ClassificationHook) {
         CLASSIFY.with(|slot| *slot.borrow_mut() = Some(hook));
     }
 }

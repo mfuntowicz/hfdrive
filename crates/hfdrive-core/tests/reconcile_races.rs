@@ -472,9 +472,8 @@ fn conflict_identity_and_name_are_run_stable() {
         a.conflict_id, c.conflict_id,
         "conflict kind is part of the tuple"
     );
-    assert_eq!(
-        conflict_name("x.txt", a.conflict_id).len() > "x.txt".len(),
-        true
+    assert!(
+        conflict_name("x.txt", a.conflict_id).len() > "x.txt".len()
     );
     // Extension candidates never repeat the canonical spelling.
     let mut names = ConflictNames::new("x.txt", a.conflict_id);

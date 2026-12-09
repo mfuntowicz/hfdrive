@@ -60,7 +60,11 @@
 //! `S3Transport::bind` and a new unique probe prefix per run. S3 is used only
 //! for the conditional HEAD create; every read-back assertion is native.
 
-use std::path::PathBuf;
+use std::ffi::{OsStr, c_void};
+use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -96,7 +100,7 @@ use hfdrive_publication::{
     AccountIdentity, BoundedRecord, OpaqueEtag, ProbeKey, ProbeRecord, PublicationBinding,
     PublicationError, PublishOutcome, S3Transport, SupplementalCredentialRecord,
 };
-use hfdrive_state::{ConnectionMode, StatePaths, StateStore};
+use hfdrive_state::{ConnectionMode, SetupDraft, StatePaths, StateStore};
 use hfdrive_windows::credentials::{CredentialStore, RecordName};
 use tokio_util::sync::CancellationToken;
 
@@ -132,6 +136,15 @@ fn ensure(condition: bool, message: &str) -> LiveResult<()> {
     }
 }
 
+/// Accumulates teardown failures instead of overwriting the previous reason,
+/// so the final diagnostic names every stage that failed.
+fn push_teardown(slot: &mut Option<String>, text: String) {
+    *slot = Some(match slot.take() {
+        Some(previous) => format!("{previous}; {text}"),
+        None => text,
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Entry point: gates first, cleanup always
 // ---------------------------------------------------------------------------
@@ -148,9 +161,17 @@ async fn native_xet_file_hydrates_through_cfapi() {
     let run_id = uuid::Uuid::new_v4();
     let mut cleanup = Cleanup::new(run_id);
     let outcome = live_run(run_id, &mut cleanup).await;
-    cleanup.run().await;
-    if let Err(failure) = outcome {
-        panic!("live native acceptance failed: {failure}");
+    let teardown = cleanup.run().await;
+    // When both the run and the teardown fail, both failures — and the
+    // collected deletion errors and affected paths — are reported together:
+    // neither is lost behind the other's panic.
+    match (outcome, teardown) {
+        (Ok(()), None) => {}
+        (Err(failure), None) => panic!("live native acceptance failed: {failure}"),
+        (Ok(()), Some(teardown)) => panic!("live native acceptance teardown failed: {teardown}"),
+        (Err(failure), Some(teardown)) => {
+            panic!("live native acceptance failed: {failure}; teardown also failed: {teardown}")
+        }
     }
 }
 
@@ -158,16 +179,714 @@ async fn native_xet_file_hydrates_through_cfapi() {
 // Best-effort teardown (always runs: engine drain, unregister, prefix cleanup)
 // ---------------------------------------------------------------------------
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DirectoryIdentity {
+    volume_serial_number: u64,
+    file_id: [u8; 16],
+}
+
+/// The original handle comes from the same atomic operation that exclusively
+/// creates the directory. Cleanup separately binds the pathname with delete
+/// sharing denied and accepts it only when its volume/file ID matches.
+struct CreatedDirectoryGuard {
+    path: PathBuf,
+    identity_handle: std::fs::File,
+    identity: DirectoryIdentity,
+}
+
+impl CreatedDirectoryGuard {
+    fn create(path: &Path) -> Result<Self, String> {
+        let identity_handle = create_directory_exclusive(path)?;
+        let identity = directory_identity(&identity_handle)
+            .map_err(|failure| format!("{}: {failure}", path.display()))?;
+        Ok(Self {
+            path: path.to_owned(),
+            identity_handle,
+            identity,
+        })
+    }
+
+    /// Deny replacement during admission, registration, and fixture effects
+    /// without requesting DELETE access; production registration remains
+    /// sharing-compatible with this verified read handle.
+    fn bind_verified_path(&self) -> Result<std::fs::File, String> {
+        self.bind_path(false)
+    }
+
+    fn bind_for_cleanup(&self) -> Result<std::fs::File, String> {
+        self.bind_path(true)
+    }
+
+    fn bind_path(&self, for_cleanup: bool) -> Result<std::fs::File, String> {
+        const DELETE: u32 = 0x0001_0000;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const OPEN_EXISTING: u32 = 3;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+        let wide = wide_path(&self.path);
+        let access = GENERIC_READ | FILE_READ_ATTRIBUTES | if for_cleanup { DELETE } else { 0 };
+        let share = if for_cleanup {
+            FILE_SHARE_READ
+        } else {
+            FILE_SHARE_READ | FILE_SHARE_WRITE
+        };
+        // SAFETY: `wide` is NUL-terminated and lives through the call.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                access,
+                share,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw.is_null() || raw == (-1isize as *mut c_void) {
+            return Err(format!(
+                "opening {} for cleanup failed: {}",
+                self.path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: CreateFileW returned a new, valid handle with one owner.
+        let bound = unsafe { std::fs::File::from_raw_handle(raw) };
+        if directory_identity(&self.identity_handle)? != self.identity {
+            return Err("the original directory identity changed".to_owned());
+        }
+        if directory_identity(&bound)? != self.identity {
+            return Err(format!(
+                "the child directory at {} no longer has the created volume/file identity",
+                self.path.display()
+            ));
+        }
+        let attributes = attribute_tag(&bound)?;
+        if attributes.file_attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(format!("{} is no longer a directory", self.path.display()));
+        }
+        if attributes.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(format!(
+                "the child directory at {} became a reparse point; its target is retained",
+                self.path.display()
+            ));
+        }
+        Ok(bound)
+    }
+
+    fn delete_tree_if_still_ours(self, remove_children: bool) -> Result<(), String> {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        let cleanup = self.bind_for_cleanup()?;
+        if remove_children {
+            delete_directory_contents(&cleanup)?;
+        }
+        if directory_identity(&cleanup)? != self.identity {
+            return Err("the cleanup directory identity changed".to_owned());
+        }
+        if attribute_tag(&cleanup)?.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("the cleanup root became a reparse point".to_owned());
+        }
+        mark_deleted(&cleanup)
+    }
+}
+
+type NativeHandle = *mut c_void;
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root_directory: NativeHandle,
+    object_name: *mut UnicodeString,
+    attributes: u32,
+    security_descriptor: *const c_void,
+    security_quality_of_service: *const c_void,
+}
+
+#[repr(C)]
+struct IoStatusBlock {
+    status: i32,
+    information: usize,
+}
+
+#[repr(C)]
+struct FileDispositionInfo {
+    delete_file: bool,
+}
+
+#[repr(C)]
+struct FileAttributeTagInfo {
+    file_attributes: u32,
+    reparse_tag: u32,
+}
+
+#[repr(C)]
+struct FileNamesInformation {
+    next_entry_offset: u32,
+    file_index: u32,
+    file_name_length: u32,
+    file_name: [u16; 1],
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtCreateFile(
+        file_handle: *mut NativeHandle,
+        desired_access: u32,
+        object_attributes: *const ObjectAttributes,
+        io_status_block: *mut IoStatusBlock,
+        allocation_size: *const i64,
+        file_attributes: u32,
+        share_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+        ea_buffer: *const c_void,
+        ea_length: u32,
+    ) -> i32;
+    fn NtQueryDirectoryFile(
+        file_handle: NativeHandle,
+        event: NativeHandle,
+        apc_routine: *const c_void,
+        apc_context: *const c_void,
+        io_status_block: *mut IoStatusBlock,
+        file_information: *mut c_void,
+        length: u32,
+        file_information_class: u32,
+        return_single_entry: bool,
+        file_name: *const UnicodeString,
+        restart_scan: bool,
+    ) -> i32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateFileW(
+        name: *const u16,
+        desired_access: u32,
+        share_mode: u32,
+        security_attributes: *const c_void,
+        creation_disposition: u32,
+        flags_and_attributes: u32,
+        template_file: NativeHandle,
+    ) -> NativeHandle;
+    fn GetFileInformationByHandleEx(
+        handle: NativeHandle,
+        information_class: i32,
+        information: *mut c_void,
+        buffer_size: u32,
+    ) -> i32;
+    fn SetFileInformationByHandle(
+        handle: NativeHandle,
+        information_class: i32,
+        information: *const c_void,
+        buffer_size: u32,
+    ) -> i32;
+    fn DeviceIoControl(
+        handle: NativeHandle,
+        control_code: u32,
+        input: *const c_void,
+        input_size: u32,
+        output: *mut c_void,
+        output_size: u32,
+        bytes_returned: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+}
+
+/// Exclusive directory creation and original-handle return are one native
+/// operation; no pathname reopen can adopt a replacement's baseline identity.
+fn create_directory_exclusive(path: &Path) -> Result<std::fs::File, String> {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_CREATE: u32 = 2;
+    const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+    const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
+    const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+
+    let mut wide = native_path(path)?;
+    let mut name = UnicodeString {
+        length: ((wide.len() - 1) * size_of::<u16>()) as u16,
+        maximum_length: (wide.len() * size_of::<u16>()) as u16,
+        buffer: wide.as_mut_ptr(),
+    };
+    let attributes = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: std::ptr::null_mut(),
+        object_name: &mut name,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: std::ptr::null(),
+        security_quality_of_service: std::ptr::null(),
+    };
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: IoStatusBlock is a plain native output structure.
+    let mut io_status: IoStatusBlock = unsafe { zeroed() };
+    // SAFETY: all pointers remain valid for the synchronous call and `wide`
+    // stays NUL-terminated for its entire duration.
+    let status = unsafe {
+        NtCreateFile(
+            &mut raw,
+            GENERIC_READ | FILE_READ_ATTRIBUTES,
+            &attributes,
+            &mut io_status,
+            std::ptr::null(),
+            FILE_ATTRIBUTE_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if status < 0 {
+        return Err(format!(
+            "NtCreateFile(FILE_CREATE, FILE_DIRECTORY_FILE) failed with NTSTATUS 0x{:08x}",
+            status as u32
+        ));
+    }
+    // SAFETY: successful NtCreateFile returned a new handle with one owner.
+    Ok(unsafe { std::fs::File::from_raw_handle(raw) })
+}
+
+fn native_path(path: &Path) -> Result<Vec<u16>, String> {
+    let absolute = std::path::absolute(path)
+        .map_err(|failure| format!("resolving {} failed: {failure}", path.display()))?;
+    let wide: Vec<u16> = OsStr::new(absolute.as_os_str()).encode_wide().collect();
+    let extended: Vec<u16> = OsStr::new(r"\\?\").encode_wide().collect();
+    let extended_unc: Vec<u16> = OsStr::new(r"\\?\UNC\").encode_wide().collect();
+    let unc: Vec<u16> = OsStr::new(r"\\").encode_wide().collect();
+    let nt_dos: Vec<u16> = OsStr::new(r"\??\").encode_wide().collect();
+    let nt_unc: Vec<u16> = OsStr::new(r"\??\UNC\").encode_wide().collect();
+    let mut native = if wide.starts_with(&extended_unc) {
+        [nt_unc, wide[extended_unc.len()..].to_vec()].concat()
+    } else if wide.starts_with(&extended) {
+        [nt_dos, wide[extended.len()..].to_vec()].concat()
+    } else if wide.starts_with(&unc) {
+        [nt_unc, wide[unc.len()..].to_vec()].concat()
+    } else {
+        [nt_dos, wide].concat()
+    };
+    native.push(0);
+    Ok(native)
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    OsStr::new(path.as_os_str())
+        .encode_wide()
+        .chain(Some(0))
+        .collect()
+}
+
+fn directory_identity(handle: &std::fs::File) -> Result<DirectoryIdentity, String> {
+    const FILE_ID_INFO: i32 = 18;
+    // SAFETY: DirectoryIdentity has the exact FILE_ID_INFO C layout.
+    let mut info: DirectoryIdentity = unsafe { zeroed() };
+    // SAFETY: `info` is a valid, correctly sized output buffer.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle(),
+            FILE_ID_INFO,
+            &mut info as *mut DirectoryIdentity as *mut c_void,
+            size_of::<DirectoryIdentity>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "GetFileInformationByHandleEx(FileIdInfo) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(info)
+}
+
+fn attribute_tag(handle: &std::fs::File) -> Result<FileAttributeTagInfo, String> {
+    const FILE_ATTRIBUTE_TAG_INFO: i32 = 9;
+    // SAFETY: FileAttributeTagInfo has the exact native C layout.
+    let mut info: FileAttributeTagInfo = unsafe { zeroed() };
+    // SAFETY: `info` is a valid, correctly sized output buffer.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle(),
+            FILE_ATTRIBUTE_TAG_INFO,
+            &mut info as *mut FileAttributeTagInfo as *mut c_void,
+            size_of::<FileAttributeTagInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "GetFileInformationByHandleEx(FileAttributeTagInfo) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(info)
+}
+
+fn directory_names(directory: &std::fs::File) -> Result<Vec<Vec<u16>>, String> {
+    const FILE_NAMES_INFORMATION: u32 = 12;
+    const STATUS_NO_MORE_FILES: u32 = 0x8000_0006;
+
+    let mut names = Vec::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut restart = true;
+    loop {
+        // SAFETY: IoStatusBlock is a plain native output structure.
+        let mut io_status: IoStatusBlock = unsafe { zeroed() };
+        // SAFETY: the output buffer is writable and lives through the call;
+        // the directory handle remains open and no APC/context is supplied.
+        let status = unsafe {
+            NtQueryDirectoryFile(
+                directory.as_raw_handle(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut io_status,
+                buffer.as_mut_ptr() as *mut c_void,
+                buffer.len() as u32,
+                FILE_NAMES_INFORMATION,
+                false,
+                std::ptr::null(),
+                restart,
+            )
+        };
+        restart = false;
+        if status as u32 == STATUS_NO_MORE_FILES {
+            break;
+        }
+        if status < 0 {
+            return Err(format!(
+                "NtQueryDirectoryFile failed with NTSTATUS 0x{:08x}",
+                status as u32
+            ));
+        }
+        if io_status.information == 0 {
+            break;
+        }
+        let mut offset = 0usize;
+        loop {
+            // SAFETY: each entry begins within the returned buffer and the
+            // native variable-length name is bounded by FileNameLength.
+            let entry = unsafe { &*(buffer.as_ptr().add(offset) as *const FileNamesInformation) };
+            let name_len = entry.file_name_length as usize / size_of::<u16>();
+            // SAFETY: FileName immediately follows the fixed native header.
+            let name = unsafe { std::slice::from_raw_parts(entry.file_name.as_ptr(), name_len) };
+            if name != [46u16] && name != [46u16, 46u16] {
+                names.push(name.to_vec());
+            }
+            if entry.next_entry_offset == 0 {
+                break;
+            }
+            offset += entry.next_entry_offset as usize;
+        }
+    }
+    Ok(names)
+}
+
+fn open_relative(directory: &std::fs::File, name: &[u16]) -> Result<std::fs::File, String> {
+    const DELETE: u32 = 0x0001_0000;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_OPEN: u32 = 1;
+    const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
+    const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+
+    let mut wide = name.to_vec();
+    wide.push(0);
+    let mut name = UnicodeString {
+        length: std::mem::size_of_val(name) as u16,
+        maximum_length: (wide.len() * size_of::<u16>()) as u16,
+        buffer: wide.as_mut_ptr(),
+    };
+    let attributes = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: directory.as_raw_handle(),
+        object_name: &mut name,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: std::ptr::null(),
+        security_quality_of_service: std::ptr::null(),
+    };
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: IoStatusBlock is a plain native output structure.
+    let mut io_status: IoStatusBlock = unsafe { zeroed() };
+    // SAFETY: the relative name and object attributes remain live for the
+    // synchronous call. FILE_OPEN_REPARSE_POINT opens the link itself.
+    let status = unsafe {
+        NtCreateFile(
+            &mut raw,
+            DELETE | GENERIC_READ | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            &attributes,
+            &mut io_status,
+            std::ptr::null(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_OPEN,
+            FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if status < 0 {
+        return Err(format!(
+            "relative NtCreateFile failed with NTSTATUS 0x{:08x}",
+            status as u32
+        ));
+    }
+    // SAFETY: successful NtCreateFile returned a new handle with one owner.
+    Ok(unsafe { std::fs::File::from_raw_handle(raw) })
+}
+
+fn delete_directory_contents(directory: &std::fs::File) -> Result<(), String> {
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    for name in directory_names(directory)? {
+        let display_name = String::from_utf16_lossy(&name);
+        let child = open_relative(directory, &name)
+            .map_err(|failure| format!("opening child {display_name:?}: {failure}"))?;
+        let attributes = attribute_tag(&child)?;
+        if attributes.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && attributes.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+        {
+            delete_directory_contents(&child)
+                .map_err(|failure| format!("deleting child {display_name:?}: {failure}"))?;
+        }
+        // Files, empty directories, and reparse points themselves are marked
+        // on their exact relative handles. No link target is enumerated.
+        mark_deleted(&child).map_err(|failure| format!("deleting {display_name:?}: {failure}"))?;
+    }
+    Ok(())
+}
+
+fn mark_deleted(handle: &std::fs::File) -> Result<(), String> {
+    const FILE_DISPOSITION_INFO: i32 = 4;
+    let disposition = FileDispositionInfo { delete_file: true };
+    // SAFETY: this operates on the exact identity-verified cleanup handle.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw_handle(),
+            FILE_DISPOSITION_INFO,
+            &disposition as *const FileDispositionInfo as *const c_void,
+            size_of::<FileDispositionInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "SetFileInformationByHandle(FileDispositionInfo) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+fn make_junction(path: &Path, target: &Path) -> Result<(), String> {
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00a4;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xa000_0003;
+
+    let mut substitute = native_path(target)?;
+    let split = substitute.len() - 1;
+    if substitute.get(split.wrapping_sub(1)) != Some(&92) {
+        substitute.insert(split, 92);
+    }
+    let absolute = std::path::absolute(target)
+        .map_err(|failure| format!("resolving junction target failed: {failure}"))?;
+    let mut print: Vec<u16> = OsStr::new(absolute.as_os_str()).encode_wide().collect();
+    if print.last() != Some(&92) {
+        print.push(92);
+    }
+    print.push(0);
+    let substitute_bytes = (substitute.len() - 1) * size_of::<u16>();
+    let print_bytes = (print.len() - 1) * size_of::<u16>();
+    let data_length = 8 + substitute_bytes + 2 + print_bytes + 2;
+    let mut buffer = vec![0u8; 8 + data_length];
+    buffer[0..4].copy_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buffer[4..6].copy_from_slice(&(data_length as u16).to_le_bytes());
+    buffer[10..12].copy_from_slice(&(substitute_bytes as u16).to_le_bytes());
+    buffer[12..14].copy_from_slice(&((substitute_bytes + 2) as u16).to_le_bytes());
+    buffer[14..16].copy_from_slice(&(print_bytes as u16).to_le_bytes());
+    // SAFETY: native UTF-16 data is copied into the correctly sized reparse
+    // buffer, including each name's terminating NUL.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            substitute.as_ptr(),
+            buffer.as_mut_ptr().add(16) as *mut u16,
+            substitute.len(),
+        );
+        std::ptr::copy_nonoverlapping(
+            print.as_ptr(),
+            buffer.as_mut_ptr().add(16 + substitute_bytes + 2) as *mut u16,
+            print.len(),
+        );
+    }
+    let wide = wide_path(path);
+    // SAFETY: `wide` is NUL-terminated and lives through the call.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw.is_null() || raw == (-1isize as *mut c_void) {
+        return Err(format!(
+            "opening junction fixture failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: CreateFileW returned a new handle with one owner.
+    let handle = unsafe { std::fs::File::from_raw_handle(raw) };
+    // SAFETY: the input is a correctly sized mount-point reparse buffer and
+    // no output buffer or overlapped context is supplied.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle.as_raw_handle(),
+            FSCTL_SET_REPARSE_POINT,
+            buffer.as_ptr() as *const c_void,
+            buffer.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "FSCTL_SET_REPARSE_POINT failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn live_directory_guard_rejects_reparse_root_without_touching_target() {
+    let base = tempfile::tempdir().expect("temporary live fixture base");
+    let root = base.path().join("junction-root");
+    let target = base.path().join("outside-target");
+    std::fs::create_dir(&target).expect("create outside target");
+    std::fs::write(target.join("user-data"), b"outside the authorized root")
+        .expect("write outside target data");
+    let guard = CreatedDirectoryGuard::create(&root).expect("create original root");
+    if let Err(failure) = make_junction(&root, &target) {
+        eprintln!(
+            "skipping junction regression: this OS cannot create the fixture junction: {failure}"
+        );
+        return;
+    }
+    assert_eq!(
+        directory_identity(&guard.identity_handle).expect("original identity remains queryable"),
+        guard.identity,
+        "the junction fixture must preserve the root file identity"
+    );
+
+    let reason = guard
+        .delete_tree_if_still_ours(true)
+        .expect_err("a redirected root must be retained");
+    assert!(reason.contains("reparse point"), "{reason}");
+    assert_eq!(
+        std::fs::read(target.join("user-data")).expect("junction target survives"),
+        b"outside the authorized root"
+    );
+}
+
+#[test]
+fn live_directory_guard_deletes_child_junction_without_touching_target() {
+    let base = tempfile::tempdir().expect("temporary live fixture base");
+    let root = base.path().join("owned-root");
+    let target = base.path().join("outside-target");
+    std::fs::create_dir(&target).expect("create outside target");
+    std::fs::write(target.join("user-data"), b"outside the authorized root")
+        .expect("write outside target data");
+    let guard = CreatedDirectoryGuard::create(&root).expect("create original root");
+    let link = root.join("child-junction");
+    std::fs::create_dir(&link).expect("create child junction directory");
+    if let Err(failure) = make_junction(&link, &target) {
+        eprintln!(
+            "skipping child junction regression: this OS cannot create the fixture junction: {failure}"
+        );
+        return;
+    }
+
+    guard
+        .delete_tree_if_still_ours(true)
+        .expect("delete the child link itself without following it");
+    assert!(!root.exists());
+    assert_eq!(
+        std::fs::read(target.join("user-data")).expect("junction target survives"),
+        b"outside the authorized root"
+    );
+}
+
+#[test]
+fn live_directory_guard_retains_replacement_and_deletes_original() {
+    let base = tempfile::tempdir().expect("temporary live fixture base");
+    let replaced = base.path().join("replaced");
+    let guard = CreatedDirectoryGuard::create(&replaced).expect("create original root");
+    std::fs::remove_dir(&replaced).expect("remove original empty pathname");
+    std::fs::create_dir(&replaced).expect("create replacement root");
+    std::fs::write(replaced.join("user-data"), b"do not delete").expect("write user data");
+
+    let reason = guard
+        .delete_tree_if_still_ours(true)
+        .expect_err("replacement identity must be retained");
+    assert!(reason.contains("volume/file identity"), "{reason}");
+    assert_eq!(
+        std::fs::read(replaced.join("user-data")).expect("replacement survives"),
+        b"do not delete"
+    );
+
+    let owned = base.path().join("owned");
+    let guard = CreatedDirectoryGuard::create(&owned).expect("create owned root");
+    std::fs::write(owned.join("payload"), b"fixture").expect("write owned payload");
+    guard
+        .delete_tree_if_still_ours(true)
+        .expect("delete exact original root");
+    assert!(!owned.exists());
+}
+
 struct Cleanup {
     probe_prefix: RemotePrefix,
     engine: Option<Arc<SyncEngine<ProbeRemote>>>,
+    state: Option<Arc<hfdrive_state::StateStore>>,
     connection: Option<ConnectionId>,
     user_sid: String,
     native: Option<NativeBucketStore<AuthManager>>,
     /// Full bucket-relative keys created by this run, recorded before dispatch.
     created: Vec<hfdrive_core::storage::RelativeKey>,
     root: PathBuf,
-    root_was_empty: bool,
+    root_guard: Option<CreatedDirectoryGuard>,
+    /// Set only when this run attempts the engine connect: before it the run
+    /// owns no local content and the local sweep must not run.
+    connect_attempted: bool,
     temp_dirs: Vec<PathBuf>,
 }
 
@@ -176,48 +895,122 @@ impl Cleanup {
         Self {
             probe_prefix: RemotePrefix::probe(run_id).expect("run-scoped probe prefix is valid"),
             engine: None,
+            state: None,
             connection: None,
             user_sid: String::new(),
             native: None,
             created: Vec::new(),
             root: PathBuf::from(LIVE_ROOT),
-            root_was_empty: false,
+            root_guard: None,
+            connect_attempted: false,
             temp_dirs: Vec::new(),
         }
     }
 
-    async fn run(&mut self) {
+    async fn run(&mut self) -> Option<String> {
+        // The fixture is released before any local deletion: the engine and
+        // its StateStore/SQLite handles must be drained, closed and joined
+        // first — a live SQLite handle through `remove_dir_all` fails or
+        // corrupts the deletion.
+        let mut teardown_unproven = None;
         if let Some(engine) = self.engine.take() {
             if let Err(failure) = engine.drain().await {
+                // A pump or drive task that did not drain is a teardown
+                // failure: the recovery state is retained and the run
+                // reports it, even if the later close and unregister succeed.
                 eprintln!("best-effort engine drain failed: {failure}");
+                push_teardown(
+                    &mut teardown_unproven,
+                    format!("the engine pump/drive tasks did not drain: {failure}"),
+                );
             }
+            drop(engine);
         }
-        if let (Some(connection), false) = (self.connection.take(), self.user_sid.is_empty()) {
-            if let Err(failure) = registry::unregister_connection(&self.user_sid, connection) {
-                eprintln!("best-effort sync-root unregister failed: {failure}");
-            }
-        }
-        self.delete_created_keys().await;
-        // The acceptance root must end as it began: empty. Only this run's own
-        // files are ever removed; a pre-existing file is never touched.
-        if self.root_was_empty {
-            if let Ok(entries) = std::fs::read_dir(&self.root) {
-                for entry in entries.flatten() {
-                    let removed = if entry.path().is_dir() {
-                        std::fs::remove_dir_all(entry.path())
-                    } else {
-                        std::fs::remove_file(entry.path())
-                    };
-                    if let Err(failure) = removed {
-                        eprintln!("best-effort local cleanup of this run's file failed: {failure}");
+        if let Some(state) = self.state.take() {
+            match Arc::try_unwrap(state) {
+                Ok(state) => {
+                    if let Err(failure) = state.close().await {
+                        // A worker that could not be closed and joined is a
+                        // teardown failure: the recovery state is retained
+                        // and the run reports it.
+                        eprintln!("state worker close failed: {failure}");
+                        push_teardown(
+                            &mut teardown_unproven,
+                            format!("the state worker could not be closed and joined: {failure}"),
+                        );
                     }
+                }
+                Err(_) => {
+                    eprintln!("the state store still has an owner; its worker is not joined");
+                    push_teardown(
+                        &mut teardown_unproven,
+                        "the state store still has an owner; its worker is not joined".to_owned(),
+                    );
                 }
             }
         }
+        if let (Some(connection), false) = (self.connection.take(), self.user_sid.is_empty()) {
+            match registry::unregister_connection(&self.user_sid, connection, &self.root) {
+                Ok(retirement) if retirement.native_root_retired => {}
+                unproven => {
+                    // The fenced retirement proof is the only permission to
+                    // touch this run's local state: an unproven teardown
+                    // fails the run and retains the root and recovery state.
+                    eprintln!("sync-root retirement unproven ({unproven:?})");
+                    push_teardown(
+                        &mut teardown_unproven,
+                        format!("sync-root retirement unproven ({unproven:?})"),
+                    );
+                }
+            }
+        }
+        self.delete_created_keys().await;
+        if teardown_unproven.is_some() {
+            // The retained state is named exactly: this run's per-run root,
+            // the temporary engine directory and its recovery directory —
+            // the fixture keeps engine state under
+            // %TEMP%\hfdrive-live-engine-<run-id>, never under the root.
+            let engine_dir = self.temp_dirs.iter().find(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("hfdrive-live-engine-"))
+            });
+            let retained = format!(
+                "retaining this run's root ({}), engine directory ({}) and recovery directory ({}) for inspection",
+                self.root.display(),
+                engine_dir
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "<unknown>".to_owned()),
+                engine_dir
+                    .map(|path| path.join("recovery").display().to_string())
+                    .unwrap_or_else(|| "<unknown>".to_owned()),
+            );
+            eprintln!("{retained}");
+            push_teardown(&mut teardown_unproven, retained);
+            return teardown_unproven;
+        }
+        // The acceptance root is deleted only through a cleanup handle whose
+        // volume/file identity matches the original atomic creation handle.
+        // That cleanup handle denies replacement before any child is touched.
+        // Without a connect attempt the root must be empty: unexpected content
+        // makes the exact-handle delete fail rather than sweeping user data.
+        let mut failures = Vec::new();
+        if let Some(guard) = self.root_guard.take()
+            && let Err(failure) = guard.delete_tree_if_still_ours(self.connect_attempted)
+        {
+            failures.push(format!(
+                "{} ({failure}); the root tree is retained",
+                self.root.display()
+            ));
+        }
         for dir in &self.temp_dirs {
             if let Err(failure) = std::fs::remove_dir_all(dir) {
-                eprintln!("best-effort temp directory cleanup failed: {failure}");
+                failures.push(format!("{} ({failure})", dir.display()));
             }
+        }
+        if failures.is_empty() {
+            None
+        } else {
+            Some(format!("local deletion failed: {}", failures.join("; ")))
         }
     }
 
@@ -484,13 +1277,12 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
         .map_err(|failure| err("setup reservation lookup failed", failure))?;
     let setup = setups
         .into_iter()
-        .filter(|record| {
+        .rfind(|record| {
             record.account_key == account
                 && record.binding.bucket.bucket_id.as_str() == FIXTURE_BUCKET_ID
                 && record.binding.bucket.bucket_name.as_str() == FIXTURE_BUCKET
                 && record.credential_ref.is_some()
         })
-        .next_back()
         .ok_or_else(|| {
             "no SetupRecord with supplemental credentials for mfuntowicz/drive-dev; \
              run the setup wizard first"
@@ -934,21 +1726,19 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
 
     // ---- 6. read-only SyncEngine/LiveRemote runtime + real CFAPI hydration ----
 
-    let root = PathBuf::from(LIVE_ROOT);
-    std::fs::create_dir_all(&root)
-        .map_err(|failure| err("acceptance root creation failed", failure))?;
-    let root_empty = std::fs::read_dir(&root)
-        .map_err(|failure| err("acceptance root inspection failed", failure))?
-        .next()
-        .is_none();
-    if !root_empty {
-        return Err(format!(
-            "the acceptance root {} must be empty before the run",
-            root.display()
-        ));
-    }
-    cleanup.root_was_empty = true;
+    // The authorized base is created on its own — it may not exist yet after
+    // the remote fixture published. Atomic NtCreateFile(FILE_CREATE,
+    // FILE_DIRECTORY_FILE) exclusively creates the child and returns its
+    // original identity handle, so a create/open replacement cannot supply
+    // the baseline that later retirement-gated cleanup verifies.
+    let base = PathBuf::from(LIVE_ROOT);
+    std::fs::create_dir_all(&base)
+        .map_err(|failure| err("authorized acceptance base creation failed", failure))?;
+    let root = base.join(format!("live-hf-root-{run_id}"));
+    let root_guard = CreatedDirectoryGuard::create(&root)
+        .map_err(|failure| err("exclusive per-run acceptance root creation failed", failure))?;
     cleanup.root = root.clone();
+    cleanup.root_guard = Some(root_guard);
 
     // SEAM(parent): user SID of the current Windows user. Derivation from the
     // canonical pipe name avoids a second SID API; swap if `hfdrive_windows`
@@ -975,6 +1765,9 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
             .await
             .map_err(|failure| err("temporary engine state failed to open", failure))?,
     );
+    // The state worker is owned the moment it opens: every later fallible
+    // setup step gets the same close-and-join result in the cleanup.
+    cleanup.state = Some(engine_state.clone());
 
     let engine = Arc::new(SyncEngine::new(
         EngineConfig {
@@ -987,11 +1780,73 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
         Arc::new(Scheduler::new(Default::default())),
         cancel.child_token(),
     ));
-    let connection = ConnectionId::new();
+    // The fresh engine store has no account rows: the selected account lives
+    // only in the provider control state. Copy its record across so the setup
+    // reservation's account check accepts the disposable connection.
+    let selected_record = control_state
+        .get_account(account)
+        .await
+        .map_err(|failure| err("selected account record lookup failed", failure))?
+        .ok_or_else(|| "the selected account has no account record".to_owned())?;
+    engine_state
+        .record_account(selected_record)
+        .await
+        .map_err(|failure| err("account record copy into engine state failed", failure))?;
+    // The disposable connection is finalized in the test store first: the
+    // engine's connect rechecks durable membership under its lifecycle lock
+    // before any registration effect, so a fresh ID must own its row before
+    // the CFAPI registration is attempted.
+    let setup = engine_state
+        .reserve_setup(SetupDraft {
+            operation_id: OperationId::new(),
+            account_key: account,
+            binding: binding.clone(),
+            initialize: false,
+        })
+        .await
+        .map_err(|failure| err("temporary setup reservation failed", failure))?;
+    engine_state
+        .attach_setup_preview(
+            setup.setup_id,
+            serde_json::json!({"live": true}),
+            root.clone(),
+            ConnectionMode::ReadOnly,
+        )
+        .await
+        .map_err(|failure| err("temporary setup preview failed", failure))?;
+    engine_state
+        .finalize_setup(setup.setup_id)
+        .await
+        .map_err(|failure| err("temporary setup finalization failed", failure))?;
+    let connection = setup.connection_id;
+    // Cleanup is armed before the first registration-capable step: even an
+    // admission refusal or a failure after the registration effect must still
+    // retire the disposable sync root.
+    cleanup.engine = Some(engine.clone());
+    cleanup.connection = Some(connection);
     let admission = engine
         .admit(connection, &root, &binding)
         .await
         .map_err(|failure| err("root admission refused", failure))?;
+    let root_guard = cleanup
+        .root_guard
+        .as_ref()
+        .ok_or_else(|| "the original root identity guard is unavailable".to_owned())?;
+    ensure(
+        admission.validated.identity.volume_serial_number
+            == root_guard.identity.volume_serial_number
+            && admission.validated.identity.file_id == root_guard.identity.file_id,
+        &format!(
+            "admitted root at {} is not the directory returned by exclusive creation",
+            root.display()
+        ),
+    )?;
+    // Hold the verified path against replacement through registration and all
+    // fixture effects. This read-only handle denies delete sharing but does not
+    // request DELETE, so production registration's own binding remains valid.
+    let _fixture_binding = root_guard
+        .bind_verified_path()
+        .map_err(|failure| err("binding the admitted root failed", failure))?;
     let account_store = engine_state
         .open_account(account)
         .await
@@ -1000,6 +1855,10 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
     // Read-only runtime: committed state is rendered through the native
     // bounded record/range paths; no publication credentials reach it.
     let remote = LiveRemote::new(native.clone(), control, None);
+    // The connect is attempted now: only from here may the local cleanup
+    // remove anything from the acceptance root — before it, this run owns no
+    // local content and a retained tree from an earlier run must survive.
+    cleanup.connect_attempted = true;
     let _runtime = engine
         .connect(
             ConnectionConfig {
@@ -1020,11 +1879,10 @@ async fn live_run(run_id: uuid::Uuid, cleanup: &mut Cleanup) -> LiveResult<()> {
             &admission.validated,
             account_store,
             || Ok(()),
+            registry::AdmissionGuard::always(),
         )
         .await
         .map_err(|failure| err("engine connect (CFAPI registration) failed", failure))?;
-    cleanup.engine = Some(engine.clone());
-    cleanup.connection = Some(connection);
 
     // Bounded wait for the placeholder, then ordinary file I/O forces real
     // CFAPI hydration through the provider's FETCH_DATA callback.

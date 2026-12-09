@@ -6,7 +6,7 @@
 //!   credential record storage (OAuth/S3 envelopes). Plaintext is carried in
 //!   zeroizing buffers and never logged.
 //! * [`ownership`] — the single-provider-per-user lease (secured named mutex
-//!   + exclusive state-owner file lock), distinguishing "already running in
+//!   and exclusive state-owner file lock), distinguishing "already running in
 //!   this session" from "running in another session".
 //! * [`ipc`] — the authenticated per-user named-pipe boundary. Both sides
 //!   verify the other's token identity (user SID, logon SID, session,

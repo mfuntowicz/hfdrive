@@ -620,59 +620,55 @@ pub async fn run_round<R: RemoteOps>(
 ) -> Result<RoundOutcome, PublishError> {
     let mut driven: Vec<OperationId> = Vec::new();
     let result = run_round_inner(ctx, writable, &mut driven).await;
-    if let Err(error) = &result {
-        if !crate::sync::work_errors::publish_is_cancellation(error) {
-            for operation in driven {
-                // An owned site already recorded the newer failure for this
-                // work (after its own retry/state transitions).
-                if ctx
-                    .state
-                    .work_error(
-                        ctx.connection,
-                        hfdrive_state::WorkErrorKind::Outbox,
-                        *operation.as_uuid(),
-                    )
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
-                    continue;
-                }
-                let Some(entry) = ctx
-                    .state
-                    .outbox_entry(ctx.connection, operation)
-                    .await
-                    .ok()
-                    .flatten()
-                else {
-                    continue;
-                };
-                // Never stamp work that reached a published state before the
-                // abort (its local apply is separate work) or an excluded
-                // subtree (not this round's work).
-                if matches!(
-                    entry.state,
-                    OutboxState::Published | OutboxState::LocalApplyPending | OutboxState::Complete
-                ) {
-                    continue;
-                }
-                let excluded = match parse_intent(&entry) {
-                    Ok(intent) => {
-                        crate::sync::observe::excluded_here(
-                            ctx.state,
-                            ctx.connection,
-                            intent.item_id(),
-                        )
-                        .await
-                    }
-                    Err(_) => true,
-                };
-                if excluded {
-                    continue;
-                }
-                ctx.record_outbox_failure(operation, error).await;
+    if let Err(error) = &result
+        && !crate::sync::work_errors::publish_is_cancellation(error)
+    {
+        for operation in driven {
+            // An owned site already recorded the newer failure for this
+            // work (after its own retry/state transitions).
+            if ctx
+                .state
+                .work_error(
+                    ctx.connection,
+                    hfdrive_state::WorkErrorKind::Outbox,
+                    *operation.as_uuid(),
+                )
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                continue;
             }
+            let Some(entry) = ctx
+                .state
+                .outbox_entry(ctx.connection, operation)
+                .await
+                .ok()
+                .flatten()
+            else {
+                continue;
+            };
+            // Never stamp work that reached a published state before the
+            // abort (its local apply is separate work) or an excluded
+            // subtree (not this round's work).
+            if matches!(
+                entry.state,
+                OutboxState::Published | OutboxState::LocalApplyPending | OutboxState::Complete
+            ) {
+                continue;
+            }
+            let excluded = match parse_intent(&entry) {
+                Ok(intent) => {
+                    crate::sync::observe::excluded_here(ctx.state, ctx.connection, intent.item_id())
+                        .await
+                }
+                Err(_) => true,
+            };
+            if excluded {
+                continue;
+            }
+            ctx.record_outbox_failure(operation, error).await;
         }
     }
     result
@@ -959,17 +955,15 @@ async fn run_round_inner<R: RemoteOps>(
             ungrouped.push(entry);
         }
     }
+    let mut retired_ops = std::collections::HashSet::new();
+    let mut recovery = RecoveryState {
+        recovered: &mut recovered_candidate_items,
+        recovered_marks: &mut recovered_marks,
+        recovered_commands: &mut recovered_commands,
+        retired_ops: &mut retired_ops,
+    };
     for group in group_by_candidate(&dispatched) {
-        resume_group(
-            ctx,
-            &group,
-            &mut planning,
-            &mut outcome,
-            &mut recovered_candidate_items,
-            &mut recovered_marks,
-            &mut recovered_commands,
-        )
-        .await?;
+        resume_group(ctx, &group, &mut planning, &mut outcome, &mut recovery).await?;
     }
     for entry in ungrouped {
         resolve_parked_group(
@@ -977,12 +971,13 @@ async fn run_round_inner<R: RemoteOps>(
             std::slice::from_ref(&entry),
             &mut planning,
             &mut outcome,
-            &mut recovered_candidate_items,
-            &mut recovered_marks,
-            &mut recovered_commands,
+            &mut recovery,
         )
         .await?;
     }
+    // A later group's retirement is durable against every group loaded
+    // before it: a retired row never re-enters this round's plan.
+    planning.retain(|row| !retired_ops.contains(&row.operation_id));
     let pending_moves: HashSet<ItemId> = planning
         .iter()
         .filter_map(|entry| {
@@ -1155,6 +1150,12 @@ async fn run_round_inner<R: RemoteOps>(
 
     let mut planned =
         plan::plan_round(ctx.state, ctx.connection, ctx.workspace, ctx.mode, &sources).await?;
+    // A losing local capture is the contested item's resident file: transfer
+    // it to its preserved conflict copy (one guarded move, then the copy-owner
+    // mark) before the peer winner is materialized at the vacated path,
+    // instead of core's in-place replacement pair whose `VERIFY_IN_SYNC`
+    // update can never pass the capture's pending not-in-sync stamp.
+    let capture_transfers = plan::transfer_losing_captures(&mut planned.plan, &planning)?;
     stabilize_recovered_action_ids(ctx, &mut planned.plan, &remote, &recovered_marks)?;
     planned.outcomes.extend(
         superseded_before_capture
@@ -1267,6 +1268,7 @@ async fn run_round_inner<R: RemoteOps>(
         planned.plan.local_actions = allowed;
     }
     if planning.is_empty()
+        && recovered_marks.is_empty()
         && !recovery_only
         && !remote_moved
         && planned.retain_base.is_empty()
@@ -1287,12 +1289,18 @@ async fn run_round_inner<R: RemoteOps>(
         .filter(|entry| crate::sync::outbox::is_directory_conflict_resolution(entry))
         .map(|entry| entry.operation_id)
         .collect();
-    let observation_items: HashMap<ItemId, ItemId> = recovered_candidate_items
+    let mut observation_items: HashMap<ItemId, ItemId> = recovered_candidate_items
         .iter()
         .filter_map(|(item, recovered)| {
             recovered.observed_source.map(|(source, _)| (*item, source))
         })
         .collect();
+    // A transferred capture's copy has no observation row of its own: the
+    // contested item's observation guards its physical file, exactly like a
+    // recovered conflict copy's rename guard.
+    for transfer in &capture_transfers {
+        observation_items.insert(transfer.copy, transfer.original);
+    }
     let facts = bind_action_facts_for_round(
         ctx,
         &planned.plan,
@@ -1301,6 +1309,138 @@ async fn run_round_inner<R: RemoteOps>(
         &observation_items,
     )
     .await?;
+    // A transferred capture's rename is bound to its operation's journaled
+    // capture evidence — never to whatever currently occupies the source at
+    // planning time. A file replaced after its capture must never travel to
+    // the conflict copy: the transfer and its dependent winner create are
+    // refused together when the evidence no longer matches the live source.
+    // Ambiguous-commit recovery reconstructs the same transfer from its
+    // observed source: that rename binds to the **original** capture
+    // operation's journal too — the default action facts would otherwise
+    // sample whatever currently occupies the source and move a replaced file
+    // to the conflict name before any later digest check rejects it.
+    let mut facts = facts;
+    let mut refused: std::collections::HashSet<ActionId> = std::collections::HashSet::new();
+    let transfers: Vec<(ItemId, ItemId, hfdrive_core::ids::OperationId)> = capture_transfers
+        .iter()
+        .map(|transfer| (transfer.copy, transfer.original, transfer.operation))
+        .chain(
+            recovered_candidate_items
+                .iter()
+                .filter_map(|(item, recovered)| {
+                    recovered
+                        .observed_source
+                        .map(|(source, operation)| (*item, source, operation))
+                }),
+        )
+        .collect();
+    for (copy, original, operation) in &transfers {
+        let Some(action) = planned.plan.local_actions.iter().find(|action| {
+            action.item_id == *copy
+                && action.action == hfdrive_core::reconcile::LocalActionKind::Rename
+        }) else {
+            continue;
+        };
+        let rename_id = action.action_id;
+        let journal = load_journal(ctx.state, ctx.connection, *operation).await?;
+        // A rename that already applied keeps its deterministic Applied
+        // receipt: that receipt plus the destination proof binds the
+        // transfer. The live-source requirement belongs only to a
+        // not-yet-applied rename — hiding an applied receipt behind a stale
+        // source match would leave the content-only capture unable to mark
+        // its moved copy at all.
+        let applied = ctx
+            .state
+            .local_action(ctx.connection, rename_id)
+            .await?
+            .is_some_and(|row| {
+                matches!(
+                    row.state,
+                    LocalActionState::Applied | LocalActionState::Recovered
+                )
+            });
+        let bound = match (
+            journal.capture.as_ref(),
+            facts
+                .get(&rename_id)
+                .and_then(|fact| fact.source_path.as_ref()),
+        ) {
+            (Some(evidence), _) if applied => facts
+                .get(&rename_id)
+                .and_then(|fact| fact.target_path.clone())
+                .is_some_and(|target| {
+                    hfdrive_windows::filesystem::volume::query_file_state(&ctx.root.join(target))
+                        .is_ok_and(|live| {
+                            live.identity.volume_serial_number == evidence.volume_serial_number
+                                && live.identity.file_id == evidence.file_id
+                                && live.size == evidence.size
+                                && live.last_write_time_100ns == evidence.last_write_time_100ns
+                        })
+                }),
+            (Some(evidence), Some(source)) => {
+                hfdrive_windows::filesystem::volume::query_file_state(&ctx.root.join(source))
+                    .is_ok_and(|live| {
+                        live.identity.volume_serial_number == evidence.volume_serial_number
+                            && live.identity.file_id == evidence.file_id
+                            && live.size == evidence.size
+                            && live.last_write_time_100ns == evidence.last_write_time_100ns
+                    })
+            }
+            _ => false,
+        };
+        if !bound {
+            refused.insert(rename_id);
+            for action in &planned.plan.local_actions {
+                if action.item_id == *original
+                    && action.action == hfdrive_core::reconcile::LocalActionKind::CreatePlaceholder
+                {
+                    refused.insert(action.action_id);
+                }
+            }
+            continue;
+        }
+        let moved_source = facts
+            .get(&rename_id)
+            .and_then(|fact| fact.source_path.clone());
+        if let (Some(evidence), Some(fact)) = (journal.capture.as_ref(), facts.get_mut(&rename_id))
+        {
+            fact.expected_file_id = Some(hex_file_id(&evidence.file_id));
+            fact.expected_usn = evidence.usn.and_then(|usn| u64::try_from(usn).ok());
+            // A proven move — the original NTFS identity with the capture's
+            // coherent digest at the moved source — binds the CURRENT usn:
+            // the strict rename guard runs against the moved file's own
+            // state, never a pre-rename USN it can no longer present.
+            if let Some(source) = moved_source {
+                let moved_path = ctx.root.join(source);
+                let moved = tokio::task::spawn_blocking(move || {
+                    hfdrive_windows::filesystem::snapshot::read_hashed_coherent(&moved_path)
+                })
+                .await
+                .ok()
+                .and_then(|result| result.ok());
+                if let Some((live, digest, size)) = moved
+                    && live.identity.volume_serial_number == evidence.volume_serial_number
+                    && live.identity.file_id == evidence.file_id
+                    && ctx
+                        .state
+                        .outbox_entry(ctx.connection, *operation)
+                        .await?
+                        .and_then(|row| row.object_ref)
+                        .is_some_and(|object| {
+                            object.size == size && *object.sha256.as_bytes() == digest
+                        })
+                {
+                    fact.expected_usn = live.usn.and_then(|usn| u64::try_from(usn).ok());
+                }
+            }
+        }
+    }
+    if !refused.is_empty() {
+        planned
+            .plan
+            .local_actions
+            .retain(|action| !refused.contains(&action.action_id));
+    }
     if !unresolved_paths.is_empty() {
         let mut allowed = Vec::with_capacity(planned.plan.local_actions.len());
         for action in planned.plan.local_actions.drain(..) {
@@ -1331,11 +1471,13 @@ async fn run_round_inner<R: RemoteOps>(
         plan::persist_plan_records(ctx.state, ctx.connection, &planned.plan, &facts).await?;
         finish_remote_application(
             ctx,
-            &planning,
-            &planned,
-            &remote,
-            remote_key,
-            &head,
+            RemoteApplication {
+                entries: &planning,
+                planned: &planned,
+                committed: &remote,
+                key: remote_key,
+                head: &head,
+            },
             &mut outcome,
             &recovered_marks,
         )
@@ -1609,9 +1751,11 @@ async fn run_round_inner<R: RemoteOps>(
                 &round_entries,
                 &planned,
                 &remote,
+                &selected_namespace,
                 &head,
                 &batch,
                 commit_id,
+                &recovered_marks,
                 &mut outcome,
             )
             .await?;
@@ -1708,6 +1852,73 @@ fn name_vacating_dependency(
         .then_some(occupant_index)
 }
 
+struct RemoteOperationOrdering<'a> {
+    ops: &'a [hfdrive_core::reconcile::RemoteOp],
+    committed: &'a CatalogView,
+    positions: HashMap<ItemId, usize>,
+    occupants: HashMap<NameLocation, ItemId>,
+    visiting: BTreeSet<usize>,
+    placed: BTreeSet<usize>,
+    ordered: Vec<usize>,
+}
+
+impl<'a> RemoteOperationOrdering<'a> {
+    fn new(committed: &'a CatalogView, ops: &'a [hfdrive_core::reconcile::RemoteOp]) -> Self {
+        let positions = ops
+            .iter()
+            .enumerate()
+            .map(|(index, op)| (op.record.item_id, index))
+            .collect();
+        let occupants = committed_name_occupants(committed);
+        Self {
+            ops,
+            committed,
+            positions,
+            occupants,
+            visiting: BTreeSet::new(),
+            placed: BTreeSet::new(),
+            ordered: Vec::with_capacity(ops.len()),
+        }
+    }
+
+    fn visit(&mut self, index: usize) -> Result<(), PublishError> {
+        if self.placed.contains(&index) {
+            return Ok(());
+        }
+        if !self.visiting.insert(index) {
+            return Err(PublishError::Plan(PlanError::Rejected(
+                "catalog operation dependencies contain a cycle".to_owned(),
+            )));
+        }
+        if let Some(dependency) =
+            name_vacating_dependency(self.ops, &self.positions, &self.occupants, index)
+        {
+            self.visit(dependency)?;
+        }
+        let record = &self.ops[index].record;
+        if !record.deleted
+            && let Some(parent) = record.parent_id
+            && self.committed.get(parent).is_none_or(|state| state.deleted)
+        {
+            let Some(&parent_index) = self.positions.get(&parent) else {
+                return Err(PublishError::Plan(PlanError::Rejected(
+                    "a live operation's new parent is not committed".to_owned(),
+                )));
+            };
+            if self.ops[parent_index].record.deleted {
+                return Err(PublishError::Plan(PlanError::Rejected(
+                    "a live operation's new parent is deleted".to_owned(),
+                )));
+            }
+            self.visit(parent_index)?;
+        }
+        self.visiting.remove(&index);
+        self.placed.insert(index);
+        self.ordered.push(index);
+        Ok(())
+    }
+}
+
 /// Restores catalog-write dependencies disturbed by coalescing: a new parent
 /// precedes its children, and a committed sibling vacates a name before
 /// another item's final operation claims it. Unrelated operations retain the
@@ -1716,83 +1927,13 @@ fn order_remote_operation_dependencies(
     committed: &CatalogView,
     plan: &mut ReconcilePlan,
 ) -> Result<(), PublishError> {
-    fn visit(
-        index: usize,
-        ops: &[hfdrive_core::reconcile::RemoteOp],
-        committed: &CatalogView,
-        positions: &HashMap<ItemId, usize>,
-        occupants: &HashMap<NameLocation, ItemId>,
-        visiting: &mut BTreeSet<usize>,
-        placed: &mut BTreeSet<usize>,
-        ordered: &mut Vec<usize>,
-    ) -> Result<(), PublishError> {
-        if placed.contains(&index) {
-            return Ok(());
+    let ordered = {
+        let mut ordering = RemoteOperationOrdering::new(committed, &plan.remote_ops);
+        for index in 0..plan.remote_ops.len() {
+            ordering.visit(index)?;
         }
-        if !visiting.insert(index) {
-            return Err(PublishError::Plan(PlanError::Rejected(
-                "catalog operation dependencies contain a cycle".to_owned(),
-            )));
-        }
-        if let Some(dependency) = name_vacating_dependency(ops, positions, occupants, index) {
-            visit(
-                dependency, ops, committed, positions, occupants, visiting, placed, ordered,
-            )?;
-        }
-        let record = &ops[index].record;
-        if !record.deleted
-            && let Some(parent) = record.parent_id
-            && committed.get(parent).is_none_or(|state| state.deleted)
-        {
-            let Some(&parent_index) = positions.get(&parent) else {
-                return Err(PublishError::Plan(PlanError::Rejected(
-                    "a live operation's new parent is not committed".to_owned(),
-                )));
-            };
-            if ops[parent_index].record.deleted {
-                return Err(PublishError::Plan(PlanError::Rejected(
-                    "a live operation's new parent is deleted".to_owned(),
-                )));
-            }
-            visit(
-                parent_index,
-                ops,
-                committed,
-                positions,
-                occupants,
-                visiting,
-                placed,
-                ordered,
-            )?;
-        }
-        visiting.remove(&index);
-        placed.insert(index);
-        ordered.push(index);
-        Ok(())
-    }
-
-    let positions: HashMap<ItemId, usize> = plan
-        .remote_ops
-        .iter()
-        .enumerate()
-        .map(|(index, op)| (op.record.item_id, index))
-        .collect();
-    let occupants = committed_name_occupants(committed);
-    let mut visiting = BTreeSet::new();
-    let mut placed = BTreeSet::new();
-    let mut ordered = Vec::with_capacity(plan.remote_ops.len());
-    for index in 0..plan.remote_ops.len() {
-        visit(
-            index,
-            &plan.remote_ops,
-            committed,
-            &positions,
-            &occupants,
-            &mut visiting,
-            &mut placed,
-            &mut ordered,
-        )?;
-    }
+        ordering.ordered
+    };
     if ordered.iter().enumerate().any(|(index, &old)| index != old) {
         let mut ops: Vec<Option<hfdrive_core::reconcile::RemoteOp>> =
             std::mem::take(&mut plan.remote_ops)
@@ -2411,7 +2552,8 @@ fn actions_in_committed_namespace(
         .filter(|action| action.action != hfdrive_core::reconcile::LocalActionKind::PreserveDirty)
         .map(|action| action.item_id)
         .collect();
-    plan.local_actions
+    let mut runnable: Vec<hfdrive_core::reconcile::LocalAction> = plan
+        .local_actions
         .iter()
         .filter(|action| {
             if action.action == hfdrive_core::reconcile::LocalActionKind::PreserveDirty {
@@ -2422,7 +2564,34 @@ fn actions_in_committed_namespace(
             }
         })
         .cloned()
-        .collect()
+        .collect();
+    // A winner's create at the path the preserved copy's rename must vacate is
+    // runnable only together with that rename: the resident loser still holds
+    // the path until the guarded move runs, even when the copy's own remote
+    // operation is committed elsewhere in the plan — a create dispatched
+    // alone only collides and requeues.
+    let blocked: Vec<ActionId> = runnable
+        .iter()
+        .filter(|action| {
+            action.action == hfdrive_core::reconcile::LocalActionKind::CreatePlaceholder
+        })
+        .filter(|create| {
+            create.target.as_ref().is_some_and(|target| {
+                plan.local_actions.iter().any(|rename| {
+                    rename.action == hfdrive_core::reconcile::LocalActionKind::Rename
+                        && rename.expected.as_ref().is_some_and(|source| {
+                            source.parent_id == target.parent_id && source.name == target.name
+                        })
+                        && !runnable
+                            .iter()
+                            .any(|runnable| runnable.action_id == rename.action_id)
+                })
+            })
+        })
+        .map(|action| action.action_id)
+        .collect();
+    runnable.retain(|action| !blocked.contains(&action.action_id));
+    runnable
 }
 
 fn namespace_matches(selected: &CatalogView, final_namespace: &CatalogView, item: ItemId) -> bool {
@@ -2479,7 +2648,30 @@ fn bookkeeping_proven(
                 || (superseded_before_capture.contains(&entry.operation_id)
                     && selected.get(item).is_none()
                     && final_namespace.get(item).is_none());
-            deletion_proven && namespace_matches(selected, final_namespace, item)
+            deletion_proven
+                && namespace_matches(selected, final_namespace, item)
+                // The actual post-batch content must be exactly this
+                // capture's payload — looked up at the capture's owner (the
+                // preserved conflict copy for a losing edit), never at the
+                // intent's original item — before it is admitted to the
+                // candidate: the merged namespace alone never proves one
+                // capture. A capture without content claims none.
+                && (matches!(kind, plan::IntentOutcomeKind::Superseded)
+                    || capture_content_proven(
+                        entry,
+                        Some(
+                            capture_owner_item(
+                                entry,
+                                item,
+                                &planned.plan,
+                                selected,
+                                &planned.plan.remote_ops,
+                            )
+                            .unwrap_or(item),
+                        ),
+                        selected,
+                        &planned.plan.remote_ops,
+                    ))
         }
         plan::IntentOutcomeKind::Conflicted => {
             if !namespace_matches(selected, final_namespace, item) {
@@ -2629,7 +2821,7 @@ async fn exact_candidate_in_ancestry<R: RemoteOps>(
             distance += 1;
             if distance == power {
                 tortoise = hare;
-                power = power.checked_mul(2).unwrap_or(usize::MAX);
+                power = power.saturating_mul(2);
                 distance = 0;
             }
         }
@@ -2698,6 +2890,12 @@ struct RecoveredMark {
     /// Other captures may already have converted against their candidate;
     /// they are still checked against a selected descendant version below.
     deferred_conversion: bool,
+    /// The settlement's guarded mark refused. The refusal is carried into the
+    /// finish pass, which retries the same exact proof: until it proves (or a
+    /// newer capture proves ownership) the dependent completion and the
+    /// applied baseline stay back — a settled namespace is never accepted
+    /// without the capture's mark or a later owner's receipt.
+    mark_refused: bool,
 }
 
 type RecoveredMarks = std::collections::BTreeMap<OperationId, RecoveredMark>;
@@ -2717,6 +2915,35 @@ fn recovered_marks_need_finish(marks: &RecoveredMarks, committed: &CatalogView) 
         .any(|mark| recovered_mark_needs_finish(mark, committed))
 }
 
+/// Resolves the parked entry's exact candidate against one observed HEAD.
+/// `None` means the row has no immutable candidate evidence; otherwise the
+/// boolean distinguishes committed ancestry from conclusive absence.
+async fn parked_candidate_in_ancestry<R: RemoteOps>(
+    ctx: &RoundContext<'_, R>,
+    entry: &OutboxEntry,
+    head: &RemoteHead,
+) -> Result<Option<bool>, PublishError> {
+    let Some(bundle_json) = entry.candidate_head_json.clone() else {
+        return Ok(None);
+    };
+    let bundle: CandidateBundle =
+        serde_json::from_value(bundle_json).map_err(|_| PublishError::UnsupportedFormat)?;
+    let commit = bundle.commit_v1()?;
+    if entry.candidate_commit != Some(commit.commit_id) {
+        return Err(PublishError::UnsupportedFormat);
+    }
+    Ok(Some(
+        head.head.commit_id == commit.commit_id
+            || exact_candidate_in_ancestry(
+                ctx,
+                head.head.commit_id,
+                commit.commit_id,
+                commit.parent_commit_id,
+            )
+            .await?,
+    ))
+}
+
 /// The parked entry's exact dispatched candidate when that commit is provably
 /// in committed ancestry. A descendant rename may carry the same adopted
 /// operation ID, but it is not the candidate and cannot settle this entry.
@@ -2727,27 +2954,22 @@ async fn classify_parked<R: RemoteOps>(
     ctx: &RoundContext<'_, R>,
     entry: &OutboxEntry,
 ) -> Result<Option<CommitId>, PublishError> {
-    let Some(bundle_json) = entry.candidate_head_json.clone() else {
-        return Ok(None);
-    };
-    let bundle: CandidateBundle =
-        serde_json::from_value(bundle_json).map_err(|_| PublishError::UnsupportedFormat)?;
-    let commit = bundle.commit_v1()?;
     let Some(head) = read_valid_head(ctx).await? else {
         return Ok(None);
     };
-    if head.head.commit_id == commit.commit_id
-        || exact_candidate_in_ancestry(
-            ctx,
-            head.head.commit_id,
-            commit.commit_id,
-            commit.parent_commit_id,
-        )
-        .await?
-    {
-        return Ok(Some(commit.commit_id));
-    }
-    Ok(None)
+    Ok(
+        match parked_candidate_in_ancestry(ctx, entry, &head).await? {
+            Some(true) => entry.candidate_commit,
+            Some(false) | None => None,
+        },
+    )
+}
+
+struct RecoveryState<'a> {
+    recovered: &'a mut HashMap<ItemId, plan::RecoveredCandidateItem>,
+    recovered_marks: &'a mut RecoveredMarks,
+    recovered_commands: &'a mut Vec<OutboxEntry>,
+    retired_ops: &'a mut HashSet<OperationId>,
 }
 
 /// Resumes one candidate-commit group after a crash. The exact committed
@@ -2760,9 +2982,7 @@ async fn resume_group<R: RemoteOps>(
     group: &[OutboxEntry],
     planning: &mut Vec<OutboxEntry>,
     outcome: &mut RoundOutcome,
-    recovered: &mut HashMap<ItemId, plan::RecoveredCandidateItem>,
-    recovered_marks: &mut RecoveredMarks,
-    recovered_commands: &mut Vec<OutboxEntry>,
+    recovery: &mut RecoveryState<'_>,
 ) -> Result<(), PublishError> {
     let Some(first) = group.first() else {
         return Ok(());
@@ -2789,16 +3009,7 @@ async fn resume_group<R: RemoteOps>(
     };
     match committed {
         Some(commit_id) => {
-            settle_committed_group(
-                ctx,
-                group,
-                commit_id,
-                outcome,
-                recovered,
-                recovered_marks,
-                recovered_commands,
-            )
-            .await?;
+            settle_committed_group(ctx, group, commit_id, outcome, planning, recovery).await?;
         }
         None => {
             for entry in group {
@@ -2820,7 +3031,11 @@ async fn resume_group<R: RemoteOps>(
                     OutboxState::Published | OutboxState::LocalApplyPending
                 ) {
                     return Err(RemoteError::RemoteContentUnavailable.into());
-                } else {
+                } else if next_step(entry, now_ms()) != PhaseStep::Wait {
+                    // A parked retry whose deadline has not passed never
+                    // re-enters the plan: it keeps its classification until
+                    // its deadline (or an explicit retry-now) — exactly the
+                    // production dispatch gate.
                     planning.push(entry.clone());
                 }
             }
@@ -2838,26 +3053,23 @@ async fn resolve_parked_group<R: RemoteOps>(
     group: &[OutboxEntry],
     planning: &mut Vec<OutboxEntry>,
     outcome: &mut RoundOutcome,
-    recovered: &mut HashMap<ItemId, plan::RecoveredCandidateItem>,
-    recovered_marks: &mut RecoveredMarks,
-    recovered_commands: &mut Vec<OutboxEntry>,
+    recovery: &mut RecoveryState<'_>,
 ) -> Result<(), PublishError> {
     let Some(first) = group.first() else {
         return Ok(());
     };
     if let Some(commit_id) = classify_parked(ctx, first).await? {
-        settle_committed_group(
-            ctx,
-            group,
-            commit_id,
-            outcome,
-            recovered,
-            recovered_marks,
-            recovered_commands,
-        )
-        .await?;
+        settle_committed_group(ctx, group, commit_id, outcome, planning, recovery).await?;
     } else {
-        planning.extend(group.iter().cloned());
+        // An absent candidate re-plans every member that is ready to retry;
+        // a parked retry whose deadline has not passed keeps its
+        // classification and never re-enters the plan.
+        planning.extend(
+            group
+                .iter()
+                .filter(|entry| next_step(entry, now_ms()) != PhaseStep::Wait)
+                .cloned(),
+        );
     }
     Ok(())
 }
@@ -3051,11 +3263,38 @@ async fn settle_committed_group<R: RemoteOps>(
     group: &[OutboxEntry],
     commit_id: CommitId,
     outcome: &mut RoundOutcome,
-    recovered: &mut HashMap<ItemId, plan::RecoveredCandidateItem>,
-    recovered_marks: &mut RecoveredMarks,
-    recovered_commands: &mut Vec<OutboxEntry>,
+    replanned: &mut Vec<OutboxEntry>,
+    recovery: &mut RecoveryState<'_>,
 ) -> Result<(), PublishError> {
+    let recovered = &mut *recovery.recovered;
+    let recovered_marks = &mut *recovery.recovered_marks;
+    let recovered_commands = &mut *recovery.recovered_commands;
+    let retired_ops = &mut *recovery.retired_ops;
     let group = whole_candidate_group(ctx, group, commit_id).await?;
+    if group
+        .iter()
+        .all(|entry| retired_ops.contains(&entry.operation_id))
+    {
+        return Ok(());
+    }
+    let mut wholly_complete = true;
+    for entry in &group {
+        if ctx
+            .state
+            .outbox_entry(ctx.connection, entry.operation_id)
+            .await?
+            .is_none_or(|entry| entry.state != OutboxState::Complete)
+        {
+            wholly_complete = false;
+            break;
+        }
+    }
+    if wholly_complete {
+        // A newer group may have completed this entire stale group after the
+        // active-only scan loaded it. It has no recovery evidence left to
+        // overlay, and must not reconstruct an older base over the winner.
+        return Ok(());
+    }
     // candidate_commit also records later converged/superseded bookkeeping
     // adoption. Only the immutable commit's operation list was dispatched in
     // this candidate and may reconstruct captures or the local base.
@@ -3071,10 +3310,17 @@ async fn settle_committed_group<R: RemoteOps>(
         return Err(PublishError::UnsupportedFormat);
     }
     let dispatched_operations: BTreeSet<OperationId> = commit.operation_ids.into_iter().collect();
+    let reconstruction_operations: BTreeSet<OperationId> = dispatched_operations
+        .iter()
+        .copied()
+        .filter(|operation| !retired_ops.contains(operation))
+        .collect();
     let mut observed_location_claims: HashMap<ItemId, Vec<(Option<ItemId>, String, OperationId)>> =
         HashMap::new();
     for entry in &group {
-        if crate::sync::outbox::is_directory_conflict_resolution(entry) {
+        if retired_ops.contains(&entry.operation_id)
+            || crate::sync::outbox::is_directory_conflict_resolution(entry)
+        {
             continue;
         }
         let intent = parse_intent(entry).map_err(|_| PublishError::UnsupportedFormat)?;
@@ -3107,7 +3353,7 @@ async fn settle_committed_group<R: RemoteOps>(
     let mut deletion_operations: HashMap<ItemId, BTreeSet<OperationId>> = HashMap::new();
     for entry in group
         .iter()
-        .filter(|entry| dispatched_operations.contains(&entry.operation_id))
+        .filter(|entry| reconstruction_operations.contains(&entry.operation_id))
     {
         let intent = parse_intent(entry).map_err(|_| PublishError::UnsupportedFormat)?;
         let item = intent.item_id();
@@ -3182,7 +3428,7 @@ async fn settle_committed_group<R: RemoteOps>(
     if let Some(candidate) = &candidate {
         for entry in group
             .iter()
-            .filter(|entry| dispatched_operations.contains(&entry.operation_id))
+            .filter(|entry| reconstruction_operations.contains(&entry.operation_id))
         {
             let intent = parse_intent(entry).map_err(|_| PublishError::UnsupportedFormat)?;
             let item = intent.item_id();
@@ -3314,7 +3560,7 @@ async fn settle_committed_group<R: RemoteOps>(
         // also valid proof when it names both that content and this group's
         // later deletion (including a covering ancestor deletion); the capture
         // then closes without materializing.
-        for (_, (operation, capture_item, _, _)) in &selected_captures {
+        for (operation, capture_item, _, _) in selected_captures.values() {
             let Some(state) = candidate.get(*capture_item) else {
                 return Err(PublishError::UnsupportedFormat);
             };
@@ -3333,10 +3579,23 @@ async fn settle_committed_group<R: RemoteOps>(
             }
         }
     }
+    let mut owed: std::collections::HashSet<hfdrive_core::ids::OperationId> =
+        group.iter().map(|entry| entry.operation_id).collect();
     for entry in &group {
-        if entry.state == OutboxState::Complete {
-            continue;
-        }
+        // Membership is reloaded per entry: an earlier group's retirement may
+        // have completed this row after this group was loaded, and a stale
+        // in-memory copy must never be transitioned a second time.
+        let reloaded = ctx
+            .state
+            .outbox_entry(ctx.connection, entry.operation_id)
+            .await?;
+        let entry = match &reloaded {
+            Some(live) if live.state != OutboxState::Complete => live,
+            _ => {
+                owed.remove(&entry.operation_id);
+                continue;
+            }
+        };
         if !matches!(
             entry.state,
             OutboxState::MetadataReady
@@ -3378,9 +3637,25 @@ async fn settle_committed_group<R: RemoteOps>(
                     entry.state,
                     OutboxState::MetadataReady | OutboxState::PublishUnknown
                 )
+                && !mark_capture_in_sync(ctx, entry, *capture_item, &empty_plan, candidate, &[])
+                    .await?
             {
-                mark_capture_in_sync(ctx, entry, *capture_item, &empty_plan, candidate, &[])
-                    .await?;
+                // The guarded mark refused during settlement. Carry that
+                // refusal into finish_remote_application as well: dependent
+                // moves and the applied base must not advance merely because
+                // this member stayed pending before the normal recovered-mark
+                // loop. The finish pass retries the same exact proof.
+                recovered_marks.insert(
+                    entry.operation_id,
+                    RecoveredMark {
+                        entry: entry.clone(),
+                        item: *capture_item,
+                        candidate: candidate.clone(),
+                        deferred_conversion: relocated,
+                        mark_refused: true,
+                    },
+                );
+                continue;
             }
             // A peer/conflict rename must run before a deferred conversion
             // changes the USN. Captures already converted against the candidate
@@ -3393,17 +3668,136 @@ async fn settle_committed_group<R: RemoteOps>(
                     item: *capture_item,
                     candidate: candidate.clone(),
                     deferred_conversion: relocated,
+                    mark_refused: false,
                 },
             );
         }
-        mark_published_locally(ctx, entry, outcome, Some(commit_id)).await?;
-        if intent.pending_content().is_some()
+        // Per-member disposition before any closure. A content capture is
+        // closed as bookkeeping only when its supersession is **proven** —
+        // the proven final deletion, or a proven higher-generation capture of
+        // the same item owning the candidate content. An unproven mismatch
+        // (including a newer capture than the selected one) is never closed
+        // onto another capture's content and never moved toward completion:
+        // it stays active and is re-planned in generation order.
+        let selected_capture =
+            selected.is_some_and(|(operation, _, _, _)| *operation == entry.operation_id);
+        let owner = selected
+            .as_ref()
+            .map(|(_, capture_item, _, _)| *capture_item)
+            .unwrap_or(item);
+        // A bound capture whose own payload is exactly the candidate content
+        // is proven equal at its capture owner (the preserved conflict copy
+        // for a losing edit) — even when it was never a member of the
+        // dispatched candidate.
+        let own_equal = !final_deleted
+            && entry.object_ref.is_some()
+            && candidate.as_ref().is_some_and(|candidate| {
+                capture_content_proven(entry, Some(owner), candidate, &[])
+                    || capture_content_proven(entry, entry.item_id, candidate, &[])
+            });
+        // A content capture is closed as bookkeeping only when its
+        // supersession is **proven** — the proven final deletion, a proven
+        // higher-generation capture of the same item owning the candidate
+        // content, or its own proven-equal payload. An unproven mismatch
+        // (including a newer capture than the selected one) is never closed
+        // onto another capture's content and never moved toward completion:
+        // it stays active and is re-planned in generation order.
+        let superseded = intent.pending_content().is_some()
             && (final_deleted
-                || selected.is_some_and(|(operation, _, _, _)| *operation != entry.operation_id))
+                || (!selected_capture
+                    && (entry.object_ref.is_none()
+                        || own_equal
+                        || candidate.as_ref().is_some_and(|candidate| {
+                            superseded_by_proven_capture(
+                                entry,
+                                &group,
+                                candidate,
+                                selected.map(|(_, capture_item, _, _)| *capture_item),
+                            )
+                        }))));
+        if intent.pending_content().is_some() && !selected_capture && !superseded {
+            // A genuinely unmatched member is not this candidate's work: its
+            // bound payload re-bases onto the new base and re-plans against
+            // it — never left attached to a landed candidate whose settlement
+            // would repeat every round without publishing the bytes. A parked
+            // member whose candidate settled without it re-enters the same
+            // rebase through the proven-absent edge instead of staying
+            // attached to that candidate forever.
+            if matches!(
+                entry.state,
+                OutboxState::MetadataReady | OutboxState::PublishUnknown
+            ) && let Some(snapshot_id) = entry.snapshot_id
+            {
+                let row = if entry.state == OutboxState::PublishUnknown {
+                    ctx.state
+                        .transition_outbox(
+                            ctx.connection,
+                            entry.operation_id,
+                            OutboxTransition::MetadataReady {
+                                candidate_commit: entry
+                                    .candidate_commit
+                                    .ok_or(PublishError::UnsupportedFormat)?,
+                                candidate_head_json: entry
+                                    .candidate_head_json
+                                    .clone()
+                                    .ok_or(PublishError::UnsupportedFormat)?,
+                                expected_etag: entry.expected_etag.clone().unwrap_or_default(),
+                            },
+                        )
+                        .await?
+                } else {
+                    entry.clone()
+                };
+                let rebased = ctx
+                    .state
+                    .transition_outbox(
+                        ctx.connection,
+                        row.operation_id,
+                        OutboxTransition::Rebased { snapshot_id },
+                    )
+                    .await?;
+                replanned.push(rebased);
+            }
+            continue;
+        }
+        if superseded && own_equal && selected.is_none() {
+            // The member's own payload IS an unrelated commit's content and no
+            // selected capture of its item carries a receipt: run the guarded
+            // mark first so the adopted namespace's identity is a durable
+            // receipt on the live placeholder before any closure clears the
+            // current generation — a lost-HEAD recovery must never treat bare
+            // equality as supersession and complete without stamping. A
+            // refused mark keeps the generation and the row untouched for
+            // re-planning.
+            let Some(candidate) = candidate.as_ref() else {
+                continue;
+            };
+            if !mark_capture_in_sync(ctx, entry, owner, &empty_plan, candidate, &[]).await? {
+                continue;
+            }
+        }
+        owed.remove(&entry.operation_id);
+        // The same durable retirement the commit path performs: an older
+        // capture of this item must never outlive the recovery that settled
+        // this member and republish stale bytes over it. The retirement is
+        // durable with the winning completion; rows it retires also leave
+        // this round's already-loaded planning list so a retired generation
+        // is never planned again in the same round.
+        if entry.object_ref.is_some()
+            && let Some(item) = entry.item_id
+            && let Some(head) = read_valid_head(ctx).await?
         {
+            let retired =
+                retire_older_captures(ctx, item, entry.observed_generation, &head, &owed).await?;
+            retired_ops.extend(retired.iter().copied());
+            replanned.retain(|row| !retired_ops.contains(&row.operation_id));
+        }
+        mark_published_locally(ctx, entry, outcome, Some(commit_id)).await?;
+        if superseded {
             // Older captures, and every capture superseded by the proven final
-            // deletion, close as bookkeeping without scheduling more work or
-            // materializing content that no longer exists locally.
+            // deletion or a proven newer capture, close as bookkeeping without
+            // scheduling more work or materializing content that no longer
+            // exists locally.
             apply::complete_publication(ctx.state, ctx.connection, entry.operation_id).await?;
         }
         #[cfg(test)]
@@ -3797,6 +4191,25 @@ fn stabilize_recovered_action_ids<R: RemoteOps>(
                         .as_ref()
                         .is_some_and(|target| versioned_state_equal(target, current)))
         }) {
+            // Recovery can rebuild the same deterministic capture transfer
+            // after the candidate overlay rebased its expected state to the
+            // captured version. Restore the sealed pre-transfer identity
+            // before the durable rename row is compared or reused.
+            if action.action == hfdrive_core::reconcile::LocalActionKind::Rename
+                && let Some(original) = mark.entry.item_id.filter(|original| *original != mark.item)
+                && let Some(captured_version) = current.content_version_id
+                && parse_intent(&mark.entry).is_ok_and(|intent| {
+                    intent.pending_content().is_some_and(|content| {
+                        VersionId::from_uuid(content.version_id).ok() == Some(captured_version)
+                    })
+                })
+            {
+                let pre_transfer_version =
+                    plan::capture_pre_transfer_version(&mark.entry, original, captured_version)?;
+                if let Some(expected) = action.expected.as_mut() {
+                    expected.content_version_id = pre_transfer_version;
+                }
+            }
             let kind = match action.action {
                 hfdrive_core::reconcile::LocalActionKind::CreatePlaceholder => b"create",
                 hfdrive_core::reconcile::LocalActionKind::Rename => b"rename",
@@ -3944,16 +4357,27 @@ async fn advance_base_with_requeued<R: RemoteOps>(
     Ok(())
 }
 
+struct RemoteApplication<'a> {
+    entries: &'a [OutboxEntry],
+    planned: &'a PlannedRound,
+    committed: &'a Arc<CatalogView>,
+    key: RemoteViewKey,
+    head: &'a RemoteHead,
+}
+
 async fn finish_remote_application<R: RemoteOps>(
     ctx: &RoundContext<'_, R>,
-    entries: &[OutboxEntry],
-    planned: &PlannedRound,
-    committed: &Arc<CatalogView>,
-    key: RemoteViewKey,
-    head: &RemoteHead,
+    application: RemoteApplication<'_>,
     outcome: &mut RoundOutcome,
     recovered_marks: &RecoveredMarks,
 ) -> Result<(), PublishError> {
+    let RemoteApplication {
+        entries,
+        planned,
+        committed,
+        key,
+        head,
+    } = application;
     let actions = execute_pending_actions(ctx).await?;
     outcome.applied_local_actions = actions.applied;
     // A recovered edit may have a peer rename in the same candidate. Convert
@@ -3964,6 +4388,7 @@ async fn finish_remote_application<R: RemoteOps>(
     // transition is the retirement proof. Equal bytes under a newer immutable
     // version need no content action: verify the live capture against that
     // selected version and convert its identity before retiring the old one.
+    let mut capture_mark_refused = false;
     for mark in recovered_marks.values() {
         let candidate_state = mark
             .candidate
@@ -3972,14 +4397,29 @@ async fn finish_remote_application<R: RemoteOps>(
         let current_state = committed
             .get(mark.item)
             .ok_or(PublishError::UnsupportedFormat)?;
-        if !mark.deferred_conversion && versioned_state_equal(current_state, candidate_state) {
+        if !mark.deferred_conversion
+            && !mark.mark_refused
+            && versioned_state_equal(current_state, candidate_state)
+        {
             continue;
         }
         if !current_state.deleted && current_state.content_equal(candidate_state) {
             let identity_changed =
                 current_state.content_version_id != candidate_state.content_version_id;
-            mark_capture_in_sync(ctx, &mark.entry, mark.item, &planned.plan, committed, &[])
-                .await?;
+            if !mark_capture_in_sync(ctx, &mark.entry, mark.item, &planned.plan, committed, &[])
+                .await?
+            {
+                // The mark refused: the capture and its dependent work stay
+                // pending until the mark succeeds or a newer capture proves
+                // ownership — never closed onto a receipt it never stamped.
+                capture_mark_refused = true;
+                continue;
+            }
+            if mark.mark_refused {
+                // The settlement's refusal kept this row pending; the proven
+                // mark now runs the same closure chain a settled row gets.
+                mark_published_locally(ctx, &mark.entry, outcome, None).await?;
+            }
             if identity_changed {
                 // The selected-version guard above is the identity-only apply
                 // for B->C->B: no content action exists, but the obsolete
@@ -3994,10 +4434,21 @@ async fn finish_remote_application<R: RemoteOps>(
                 "the newer committed content has not been applied; the obsolete capture remains pending",
             ));
         }
+        if mark.mark_refused {
+            mark_published_locally(ctx, &mark.entry, outcome, None).await?;
+        }
         apply::complete_publication(ctx.state, ctx.connection, mark.entry.operation_id).await?;
     }
+    if capture_mark_refused {
+        // A metadata-only member of the same recovered candidate must not
+        // complete and clear dirty while its older capture is still unproven.
+        // The applied baseline is part of that same dependency: advancing it
+        // would make the next controller accept the rename without the
+        // capture's mark or a later owner's receipt.
+        return Ok(());
+    }
     require_namespace_application(ctx).await?;
-    close_bookkeeping(ctx, entries, planned, head, outcome).await?;
+    close_bookkeeping(ctx, entries, planned, head, outcome, committed).await?;
     if actions.requeued != 0
         && !requeued_intents_settled_or_retained(ctx, &planned.retain_base).await?
     {
@@ -4063,14 +4514,39 @@ async fn require_namespace_application<R: RemoteOps>(
     Ok(())
 }
 
+/// Closes the bookkeeping-only intents of a round that committed nothing.
+/// A **converged** intent is local/remote agreement for unchanged content:
+/// the current committed head already satisfies it. Its capture was stamped
+/// not-in-sync by the pre-upload pending transition, so before the closure
+/// chain runs, the same guarded transition a completed publication gets marks
+/// it in-sync — exact capture evidence, the selected catalog's owned version
+/// identity, a newer local generation refused — with the stamped USN rebound
+/// into the observation cursor (never a phantom local change, never a stale
+/// cursor). A superseded capture belongs to newer dirty work (or a proven
+/// deletion) and is never marked in-sync: it keeps its pending state until
+/// that work's own publication settles.
 async fn close_bookkeeping<R: RemoteOps>(
     ctx: &RoundContext<'_, R>,
     entries: &[OutboxEntry],
     planned: &PlannedRound,
     head: &RemoteHead,
     outcome: &mut RoundOutcome,
+    committed: &CatalogView,
 ) -> Result<(), PublishError> {
+    let mut retired: Vec<(ItemId, u64)> = Vec::new();
     for entry in entries {
+        // A newer member may have retired this row earlier in the same loop.
+        // Reload before every disposition so the stale planning snapshot is
+        // never transitioned a second time.
+        let live = ctx
+            .state
+            .outbox_entry(ctx.connection, entry.operation_id)
+            .await?
+            .ok_or(PublishError::UnsupportedFormat)?;
+        if live.state == OutboxState::Complete {
+            continue;
+        }
+        let entry = &live;
         let Some((_, kind)) = planned
             .outcomes
             .iter()
@@ -4080,6 +4556,61 @@ async fn close_bookkeeping<R: RemoteOps>(
         };
         match kind {
             plan::IntentOutcomeKind::Converged | plan::IntentOutcomeKind::Superseded => {
+                if matches!(kind, plan::IntentOutcomeKind::Converged) {
+                    // Unchanged local/remote agreement ends in-sync — but the
+                    // planner's Converged verdict is the final merged state,
+                    // not proof about this capture. Only a capture whose own
+                    // payload is exactly the selected committed content may
+                    // close and be marked: an older parked capture A and a
+                    // newer capture B must never both close/mark when a peer
+                    // committed one of the payloads, and no capture is ever
+                    // stamped with another capture's version. The proof looks
+                    // up the capture's owner (the preserved conflict copy for
+                    // a losing edit), never the intent's original item.
+                    let owner = entry.item_id.and_then(|item| {
+                        capture_owner_item(entry, item, &planned.plan, committed, &[])
+                    });
+                    let proven = match (entry.item_id, owner) {
+                        (Some(item), Some(owner)) => {
+                            capture_content_proven(entry, Some(owner), committed, &[])
+                                || capture_content_proven(entry, Some(item), committed, &[])
+                        }
+                        (Some(item), None) => {
+                            capture_content_proven(entry, Some(item), committed, &[])
+                        }
+                        (None, _) => false,
+                    };
+                    if proven {
+                        if !mark_entry_in_sync(ctx, entry, &planned.plan, committed, &[]).await? {
+                            // Not proven after all: retained and re-planned in
+                            // generation order, never closed onto it.
+                            continue;
+                        }
+                    } else if !superseded_by_proven_capture(entry, entries, committed, owner) {
+                        // An unproven mismatch with no proven newer generation
+                        // is retained for retry in generation order.
+                        continue;
+                    }
+                    // A superseded capture settles as bookkeeping below
+                    // without any stamping.
+                }
+                // Retire every proven older member before completing this
+                // winner, including older rows that appear later in `entries`.
+                // Deferring those rows until their own turn loses the
+                // retirement if the process stops after B but before A. The
+                // reload above skips any row retired here when its turn comes.
+                if entry.object_ref.is_some()
+                    && let Some(item) = entry.item_id
+                {
+                    retire_older_captures(
+                        ctx,
+                        item,
+                        entry.observed_generation,
+                        head,
+                        &std::collections::HashSet::new(),
+                    )
+                    .await?;
+                }
                 // Legal closure chain: the current committed head IS the
                 // evidence that satisfies this intent, so the entry adopts it
                 // as its candidate evidence and closes through the ordinary
@@ -4116,6 +4647,13 @@ async fn close_bookkeeping<R: RemoteOps>(
                     .await?;
                 apply::complete_publication(ctx.state, ctx.connection, entry.operation_id).await?;
                 outcome.converged_operations.push(entry.operation_id);
+                #[cfg(test)]
+                tests::after_bookkeeping_entry(entry.operation_id)?;
+                if entry.object_ref.is_some()
+                    && let Some(item) = entry.item_id
+                {
+                    retired.push((item, entry.observed_generation));
+                }
             }
             plan::IntentOutcomeKind::Conflicted => {
                 outcome.conflicted_operations.push(entry.operation_id)
@@ -4125,6 +4663,28 @@ async fn close_bookkeeping<R: RemoteOps>(
             }
             plan::IntentOutcomeKind::Published => {}
         }
+    }
+    // A converged close settles the item's current content: every older
+    // capture of that item retires as superseded bookkeeping (without any
+    // stamping) exactly as after a publication, so a stale parked generation
+    // can never re-publish over the content the converged close agreed —
+    // an uncertain publication is never retired blindly and stays parked.
+    let mut generations: HashMap<ItemId, u64> = HashMap::new();
+    for (item, generation) in retired {
+        generations
+            .entry(item)
+            .and_modify(|current| *current = (*current).max(generation))
+            .or_insert(generation);
+    }
+    for (item, generation) in generations {
+        retire_older_captures(
+            ctx,
+            item,
+            generation,
+            head,
+            &std::collections::HashSet::new(),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -4156,9 +4716,11 @@ async fn finish_commit<R: RemoteOps>(
     round_entries: &[OutboxEntry],
     planned: &PlannedRound,
     committed: &CatalogView,
+    selected: &CatalogView,
     head: &RemoteHead,
     batch: &hfdrive_core::reconcile::CommitBatch,
     commit_id: CommitId,
+    recovered_marks: &RecoveredMarks,
     outcome: &mut RoundOutcome,
 ) -> Result<(), PublishError> {
     record_committed_candidate(ctx, head, batch, commit_id).await?;
@@ -4172,15 +4734,52 @@ async fn finish_commit<R: RemoteOps>(
     require_namespace_application(ctx).await?;
 
     // Mark locally published content in-sync (guarded), then close entries.
+    // The digest proof and the stamped identity read the **selected** commit
+    // namespace the batch just committed — a re-binding of identical bytes
+    // stamps the version `advance_base` records, and an untouched item keeps
+    // the HEAD facts. Per-member completion never transitions other rows: the
+    // superseded generations of each settled item are retired once, after
+    // every selected member's disposition is computed, so a row retired
+    // mid-loop is never transitioned a second time by a later member's
+    // completion.
+    let mut retired: Vec<(ItemId, u64)> = Vec::new();
+    let mut refused_marks: Vec<hfdrive_core::ids::OperationId> = Vec::new();
+    let mut owed: std::collections::HashSet<hfdrive_core::ids::OperationId> = round_entries
+        .iter()
+        .map(|entry| entry.operation_id)
+        .collect();
     for entry in round_entries {
-        if let Err(error) =
-            mark_entry_in_sync(ctx, entry, &planned.plan, committed, &batch.remote_ops).await
+        match mark_entry_in_sync(ctx, entry, &planned.plan, selected, &batch.remote_ops).await {
+            Err(error) => {
+                // A guarded local-apply failure at this owned site, recorded
+                // before it aborts the round (the transitions below would clear
+                // errors; they have not run yet, so this is the newest failure).
+                ctx.record_outbox_failure(entry.operation_id, &error).await;
+                return Err(error);
+            }
+            // A capture that does not prove the selected committed content is
+            // never closed onto it and never completes/clears dirty without
+            // publishing: it stays active and is re-planned in generation
+            // order.
+            Ok(false) => {
+                refused_marks.push(entry.operation_id);
+                owed.remove(&entry.operation_id);
+                continue;
+            }
+            Ok(true) => {}
+        }
+        owed.remove(&entry.operation_id);
+        if entry.object_ref.is_some()
+            && let Some(item) = entry.item_id
         {
-            // A guarded local-apply failure at this owned site, recorded
-            // before it aborts the round (the transitions below would clear
-            // errors; they have not run yet, so this is the newest failure).
-            ctx.record_outbox_failure(entry.operation_id, &error).await;
-            return Err(error);
+            // The retirement decision is durable with the winning completion,
+            // not only at the end of the loop: a later member's failure (or a
+            // crash) must never lose it and let an older excluded capture
+            // republish over the settled content. Rows this loop still owes a
+            // disposition settle through their own closure; the sweep below
+            // and the restarted candidate group reconstruct any remainder.
+            retire_older_captures(ctx, item, entry.observed_generation, head, &owed).await?;
+            retired.push((item, entry.observed_generation));
         }
         ctx.state
             .transition_outbox(
@@ -4214,7 +4813,59 @@ async fn finish_commit<R: RemoteOps>(
         }
         outcome.published_operations.push(entry.operation_id);
     }
+    // Each settled item's older captures retire as superseded bookkeeping —
+    // without any stamping — so a stale parked generation can never be
+    // re-published over the content the settled capture owns.
+    let mut generations: HashMap<ItemId, u64> = HashMap::new();
+    for (item, generation) in retired {
+        generations
+            .entry(item)
+            .and_modify(|current| *current = (*current).max(generation))
+            .or_insert(generation);
+    }
+    for (item, generation) in generations {
+        retire_older_captures(
+            ctx,
+            item,
+            generation,
+            head,
+            &std::collections::HashSet::new(),
+        )
+        .await?;
+    }
     outcome.committed.push(commit_id);
+    refused_marks.extend(
+        recovered_marks
+            .values()
+            .filter(|mark| mark.mark_refused)
+            .map(|mark| mark.entry.operation_id),
+    );
+    // A capture whose mark refused keeps the applied-agreement cursor back
+    // exactly while it stays unproven: the next controller must reach the
+    // same recovery boundary instead of accepting the dependent metadata-only
+    // rename without the capture's mark or a later owner's receipt. A refusal
+    // whose row this same closure retired under a proven newer capture has
+    // that receipt and no longer holds the cursor. The landed namespace still
+    // seals its base rows and refreshes the item registry — exact facts about
+    // the committed tree, and the refused capture's own source-path resolution
+    // depends on them — but those rows are only ever the base at the applied
+    // commit, so sealing them here claims no agreement.
+    let mut refused_pending = false;
+    for operation in &refused_marks {
+        if ctx
+            .state
+            .outbox_entry(ctx.connection, *operation)
+            .await?
+            .is_some_and(|row| row.state != OutboxState::Complete)
+        {
+            refused_pending = true;
+            break;
+        }
+    }
+    if refused_pending {
+        advance_base(ctx, commit_id, &batch.remote_ops, planned, committed).await?;
+        return Ok(());
+    }
     if actions.requeued != 0
         && !requeued_intents_settled_or_retained(ctx, &planned.retain_base).await?
     {
@@ -4372,9 +5023,212 @@ async fn advance_base<R: RemoteOps>(
     Ok(())
 }
 
-/// Marks a locally published file in-sync only when the live file is still
-/// exactly the captured generation. A newer local edit stays dirty and
-/// publishes on its own; superseded uploads never clear newer edits.
+/// The per-capture content proof a converged closure and marking require.
+/// The planner's `Converged` verdict describes the item's final merged state,
+/// not one capture: when a peer commits content equal to an older parked
+/// capture A while a newer capture B is ready, both read converged although
+/// only one payload is the committed one. `capture_item` is the item that
+/// **owns the capture** (a preserved conflict copy for a losing content
+/// edit), never assumed from the entry's original item. A capture may adopt
+/// the selected committed content only when its own bound payload is exactly
+/// that content (the same proof [`settle_committed_group`] already requires
+/// on recovery); a capture that won its own operation publishes exactly its
+/// own payload and needs no comparison, and a capture without content
+/// (moves, deletes) claims none. Anything else is never stamped with another
+/// version's identity and never closes onto it.
+fn capture_content_proven(
+    entry: &OutboxEntry,
+    capture_item: Option<ItemId>,
+    committed: &CatalogView,
+    committed_ops: &[hfdrive_core::reconcile::RemoteOp],
+) -> bool {
+    let Some(object) = entry.object_ref.as_ref() else {
+        return true;
+    };
+    let Some(item) = capture_item else {
+        return false;
+    };
+    // A capture that won its own operation publishes exactly its own payload.
+    let own_version = parse_intent(entry).ok().and_then(|intent| {
+        intent
+            .pending_content()
+            .and_then(|content| hfdrive_core::ids::VersionId::from_uuid(content.version_id).ok())
+    });
+    if committed_ops.iter().any(|op| op.record.item_id == item) {
+        // The batch changes this item: the capture that owns the selected
+        // record adopts it — the same record decides both the content proof
+        // and the stamped identity. A capture whose own payload is exactly the
+        // selected namespace's content also proves: size and digest against
+        // that namespace's own facts (an equal-byte peer edit supplying the
+        // selected version while a local rename won the location), never the
+        // version id alone.
+        if own_version.is_some_and(|version| {
+            committed_ops.iter().any(|op| {
+                op.record.item_id == item && op.record.content_version_id == Some(version)
+            })
+        }) {
+            return true;
+        }
+        if committed.get(item).is_some_and(|state| {
+            committed_ops
+                .iter()
+                .rev()
+                .find(|op| op.record.item_id == item)
+                .is_some_and(|op| state.content_version_id == op.record.content_version_id)
+                && state.content_sha256 == Some(object.sha256)
+                && state.content_size == Some(object.size)
+        }) {
+            return true;
+        }
+        // The batch may re-bind this item's already-settled bytes under a new
+        // version identity (an ordinary adoption of content this workspace
+        // itself proved). The batch then does not touch the item's content:
+        // the capture's equal bytes are proven against the settled HEAD's own
+        // facts, exactly as when the batch carries no operation for the item,
+        // and that settled record — never the re-binding — decides the stamped
+        // identity below.
+    }
+    match committed.get(item) {
+        // A final tombstone closes as bookkeeping without any content claim.
+        Some(state) if state.deleted => true,
+        Some(state) => {
+            state.content_sha256 == Some(object.sha256) && state.content_size == Some(object.size)
+        }
+        None => false,
+    }
+}
+
+/// Resolves the committed item that **owns** one capture's exact payload —
+/// the same owner [`settle_committed_group`]'s `selected_captures` map names,
+/// never assumed from the entry's original item. A losing content edit's
+/// capture is preserved as the conflict copy; a winning capture stays on the
+/// contested item; equal bytes under a converged peer version stay on the
+/// original. Only candidates that prove [`capture_content_proven`] are
+/// eligible, so resolution and the marking gate can never disagree, and an
+/// unproven or ambiguous ownership resolves to `None`: the caller keeps the
+/// capture pending and stamps nothing.
+fn capture_owner_item(
+    entry: &OutboxEntry,
+    item: ItemId,
+    planned: &ReconcilePlan,
+    committed: &CatalogView,
+    committed_ops: &[hfdrive_core::reconcile::RemoteOp],
+) -> Option<ItemId> {
+    entry.object_ref.as_ref()?;
+    let mut candidates = vec![item];
+    if let Some(preserved) = planned
+        .conflicts
+        .iter()
+        .find(|conflict| conflict.item_id == item)
+        .and_then(|conflict| conflict.preserved_item_id)
+        && preserved != item
+    {
+        candidates.push(preserved);
+    }
+    let proven: Vec<ItemId> = candidates
+        .into_iter()
+        .filter(|candidate| {
+            capture_content_proven(entry, Some(*candidate), committed, committed_ops)
+        })
+        .collect();
+    if proven.len() == 1 {
+        return Some(proven[0]);
+    }
+    if proven.is_empty() {
+        return None;
+    }
+    // A shared equal payload preserved on both sides: the physical capture is
+    // the side whose location one of this item's own observed operations won —
+    // the entry's own claim or a separate observed move. That applied
+    // relocation receipt decides the physical owner before any planner rename
+    // match can, consistently in fresh settlement and in recovery. Anything
+    // still ambiguous resolves to `None`: never indexed into and never
+    // stamped.
+    let location_operation = |candidate: &ItemId| {
+        committed_ops
+            .iter()
+            .rev()
+            .find(|op| op.record.item_id == *candidate)
+            .map(|op| op.record.location_operation)
+            .or_else(|| {
+                committed
+                    .get(*candidate)
+                    .map(|state| state.location_operation)
+            })
+    };
+    let claimed: Vec<ItemId> = proven
+        .iter()
+        .copied()
+        .filter(|candidate| {
+            location_operation(candidate).is_some_and(|location_operation| {
+                location_operation == entry.operation_id
+                    || planned.intents.iter().any(|outcome| {
+                        outcome.item_id == item && outcome.operation_id == location_operation
+                    })
+            })
+        })
+        .collect();
+    if let [owner] = claimed.as_slice() {
+        return Some(*owner);
+    }
+    let located: Vec<ItemId> = proven
+        .into_iter()
+        .filter(|candidate| {
+            let Some(location_operation) = location_operation(candidate) else {
+                return false;
+            };
+            location_operation == entry.operation_id
+                || planned.intents.iter().any(|outcome| {
+                    outcome.item_id == item && outcome.operation_id == location_operation
+                })
+                || planned.local_actions.iter().any(|action| {
+                    action.item_id == *candidate
+                        && action.action == hfdrive_core::reconcile::LocalActionKind::Rename
+                })
+        })
+        .collect();
+    match located.as_slice() {
+        [owner] => Some(*owner),
+        _ => None,
+    }
+}
+
+/// True when a capture of the same item with a strictly higher observed
+/// generation is proven against the selected committed content: the older
+/// capture is then **superseded** and settles as bookkeeping without any
+/// stamping. The newer capture is proven at its **selected owner** (the
+/// preserved conflict copy when the peer winner took the original), never
+/// only at the original item holding the winner's content. An unproven
+/// mismatch that is not superseded is retained and re-planned in generation
+/// order — never published over the proven one.
+fn superseded_by_proven_capture(
+    entry: &OutboxEntry,
+    entries: &[OutboxEntry],
+    committed: &CatalogView,
+    owner: Option<ItemId>,
+) -> bool {
+    let Some(item) = entry.item_id else {
+        return false;
+    };
+    let proven_at = owner.unwrap_or(item);
+    entries.iter().any(|other| {
+        other.operation_id != entry.operation_id
+            && other.item_id == Some(item)
+            && other.observed_generation > entry.observed_generation
+            // Supersession requires a later **bound payload** proven against
+            // the selected committed content: a later metadata-only move (no
+            // payload) never retires a capture whose bytes were never
+            // published, and deletions are proved separately.
+            && other.object_ref.is_some()
+            && (capture_content_proven(other, Some(proven_at), committed, &[])
+                || capture_content_proven(other, Some(item), committed, &[]))
+    })
+}
+
+/// Marks a locally published — or converged, already-agreed — file in-sync
+/// only when the live file is still exactly the captured generation. A newer
+/// local edit stays dirty and publishes on its own; superseded uploads never
+/// clear newer edits.
 /// An applied rename's journal supplies the target, not the still-old registry.
 /// Its changed USN is rebound only after a coherent digest check of those bytes.
 async fn mark_entry_in_sync<R: RemoteOps>(
@@ -4383,11 +5237,24 @@ async fn mark_entry_in_sync<R: RemoteOps>(
     planned: &ReconcilePlan,
     committed: &CatalogView,
     committed_ops: &[hfdrive_core::reconcile::RemoteOp],
-) -> Result<(), PublishError> {
+) -> Result<bool, PublishError> {
     let item = parse_intent(entry)
         .map_err(|_| PublishError::UnsupportedFormat)?
         .item_id();
-    mark_capture_in_sync(ctx, entry, item, planned, committed, committed_ops).await
+    // The capture is proven and marked on the item that actually owns its
+    // payload — the preserved conflict copy for a losing content edit, the
+    // contested item for a winner — never assumed from the intent's original
+    // item. An unresolved owner for a bound capture stays pending: it is
+    // never indexed into and never falls back to the original item's
+    // identity. The original item still supplies the generation guard inside
+    // `mark_capture_in_sync`.
+    match capture_owner_item(entry, item, planned, committed, committed_ops) {
+        Some(capture_item) => {
+            mark_capture_in_sync(ctx, entry, capture_item, planned, committed, committed_ops).await
+        }
+        None if entry.object_ref.is_some() => Ok(false),
+        None => mark_capture_in_sync(ctx, entry, item, planned, committed, committed_ops).await,
+    }
 }
 
 /// Proves the crash window after `CfConvertToPlaceholder`/`CfUpdatePlaceholder`
@@ -4427,7 +5294,301 @@ async fn completed_conversion_usn<R: RemoteOps>(
     {
         return Ok(None);
     }
+    // The replay shortcut additionally requires the live placeholder to be
+    // actually in-sync: identity+digest+size+mtime alone would accept an
+    // edited-back file that was explicitly stamped not-in-sync after its USN
+    // advanced, and the shortcut would then clear the cursor over real local
+    // edits.
+    if !live_placeholder_in_sync(&live) {
+        return Ok(None);
+    }
     Ok(live.usn)
+}
+
+/// True only when the live object is this provider's placeholder that is
+/// actually in-sync. Tests modeling an already-converted placeholder
+/// substitute this on the native read boundary.
+fn live_placeholder_in_sync(live: &hfdrive_windows::filesystem::volume::FileState) -> bool {
+    #[cfg(test)]
+    {
+        if let Some(in_sync) = tests::converted_placeholder_in_sync() {
+            return in_sync;
+        }
+    }
+    let placeholder = hfdrive_windows::filesystem::volume::placeholder_state(
+        live.identity.attributes,
+        live.identity.reparse_tag,
+    );
+    placeholder.is_placeholder() && placeholder.is_in_sync()
+}
+
+/// Retires every older capture of `item` as superseded bookkeeping before
+/// its proven newer capture closes: the closure chain runs exactly as for a
+/// bookkeeping close and nothing is ever stamped — the proven newer capture
+/// owns the item's state, and a stale parked generation can then never be
+/// re-published over the content that capture settled. Rows in `deferred`
+/// still owe their own disposition to the calling closure loop and are never
+/// transitioned from under it.
+async fn retire_older_captures<R: RemoteOps>(
+    ctx: &RoundContext<'_, R>,
+    item: ItemId,
+    generation: u64,
+    head: &RemoteHead,
+    deferred: &std::collections::HashSet<hfdrive_core::ids::OperationId>,
+) -> Result<Vec<hfdrive_core::ids::OperationId>, PublishError> {
+    let active = ctx
+        .state
+        .list_active_outbox(ctx.connection, u32::MAX)
+        .await?;
+    let mut retired = Vec::new();
+    for entry in active {
+        if entry.item_id != Some(item)
+            || entry.observed_generation >= generation
+            || deferred.contains(&entry.operation_id)
+        {
+            continue;
+        }
+        match entry.state {
+            OutboxState::Observed | OutboxState::SnapshotReady | OutboxState::PayloadReady => {
+                let evidence = head_evidence(ctx, head).await?;
+                ctx.state
+                    .transition_outbox(
+                        ctx.connection,
+                        entry.operation_id,
+                        OutboxTransition::MetadataReady {
+                            candidate_commit: head.head.commit_id,
+                            candidate_head_json: evidence,
+                            expected_etag: head
+                                .etag
+                                .as_ref()
+                                .map(|etag| etag.as_str().to_owned())
+                                .unwrap_or_default(),
+                        },
+                    )
+                    .await?;
+                ctx.state
+                    .transition_outbox(
+                        ctx.connection,
+                        entry.operation_id,
+                        OutboxTransition::Published,
+                    )
+                    .await?;
+                ctx.state
+                    .transition_outbox(
+                        ctx.connection,
+                        entry.operation_id,
+                        OutboxTransition::LocalApplyPending,
+                    )
+                    .await?;
+            }
+            OutboxState::MetadataReady => {
+                ctx.state
+                    .transition_outbox(
+                        ctx.connection,
+                        entry.operation_id,
+                        OutboxTransition::Published,
+                    )
+                    .await?;
+                ctx.state
+                    .transition_outbox(
+                        ctx.connection,
+                        entry.operation_id,
+                        OutboxTransition::LocalApplyPending,
+                    )
+                    .await?;
+            }
+            OutboxState::Published => {
+                ctx.state
+                    .transition_outbox(
+                        ctx.connection,
+                        entry.operation_id,
+                        OutboxTransition::LocalApplyPending,
+                    )
+                    .await?;
+            }
+            OutboxState::LocalApplyPending => {}
+            OutboxState::PublishUnknown => {
+                // Never retired blindly: the row's **own** candidate
+                // resolution decides. Its operation proven in the committed
+                // ancestry shows the publication landed, so the settled newer
+                // generation really supersedes committed bytes. Its exact
+                // dispatched candidate proven **absent** shows the dispatch
+                // never landed: the stale capture retires as superseded
+                // bookkeeping against the proven newer generation — through
+                // this closure chain only, never claiming this row published
+                // or stamping anything. An unresolved candidate keeps the row
+                // pending and re-planned. The exact candidate resolves first:
+                // its own known parent bounds that walk conclusively, unlike
+                // the operation-ID lookup whose fixed commit bound can stop
+                // before that parent and leave its miss inconclusive.
+                // The exact candidate's own known parent bounds its walk
+                // conclusively: a proven absence decides immediately, without
+                // the operation-ID lookup whose fixed commit bound can return
+                // inconclusive misses and block every retry.
+                let ancestry = parked_candidate_in_ancestry(ctx, &entry, head).await?;
+                let landed = ancestry == Some(true);
+                let absent = ancestry == Some(false);
+                if landed {
+                    // The exact immutable candidate is already established.
+                    // Its own operation list is the membership proof; do not
+                    // fall through to the bounded, resumable operation search
+                    // whose incomplete window would otherwise block every
+                    // retry for an old landed capture.
+                    let bundle: CandidateBundle = serde_json::from_value(
+                        entry
+                            .candidate_head_json
+                            .clone()
+                            .ok_or(PublishError::UnsupportedFormat)?,
+                    )
+                    .map_err(|_| PublishError::UnsupportedFormat)?;
+                    if !bundle
+                        .commit_v1()?
+                        .operation_ids
+                        .contains(&entry.operation_id)
+                    {
+                        continue;
+                    }
+                }
+                if !landed
+                    && !absent
+                    && !ctx
+                        .remote
+                        .find_committed_operation(
+                            head.head.commit_id,
+                            entry.operation_id,
+                            ctx.cancel,
+                        )
+                        .await?
+                        .is_some()
+                {
+                    continue;
+                }
+                if absent {
+                    // An absent candidate can never satisfy a resumed local
+                    // apply: re-bind the retirement to the proven settled
+                    // commit first (the same durable closure the undispatched
+                    // arms use), so an interrupted retirement resumes against
+                    // committed state — never erroring every restart on a
+                    // candidate that cannot exist.
+                    let evidence = head_evidence(ctx, head).await?;
+                    ctx.state
+                        .transition_outbox(
+                            ctx.connection,
+                            entry.operation_id,
+                            OutboxTransition::MetadataReady {
+                                candidate_commit: head.head.commit_id,
+                                candidate_head_json: evidence,
+                                expected_etag: head
+                                    .etag
+                                    .as_ref()
+                                    .map(|etag| etag.as_str().to_owned())
+                                    .unwrap_or_default(),
+                            },
+                        )
+                        .await?;
+                }
+                ctx.state
+                    .transition_outbox(
+                        ctx.connection,
+                        entry.operation_id,
+                        OutboxTransition::Published,
+                    )
+                    .await?;
+                ctx.state
+                    .transition_outbox(
+                        ctx.connection,
+                        entry.operation_id,
+                        OutboxTransition::LocalApplyPending,
+                    )
+                    .await?;
+            }
+            OutboxState::Complete => continue,
+        }
+        apply::complete_publication(ctx.state, ctx.connection, entry.operation_id).await?;
+        retired.push(entry.operation_id);
+    }
+    Ok(retired)
+}
+
+/// True while the same item still has an unproven content capture: a
+/// metadata-only move's completion would clear the dirty flag those bytes
+/// need, so the move waits for the capture's own mark (or a newer capture's
+/// proven ownership).
+async fn dependent_capture_pending<R: RemoteOps>(
+    ctx: &RoundContext<'_, R>,
+    entry: &OutboxEntry,
+    item: ItemId,
+) -> Result<bool, PublishError> {
+    for row in ctx
+        .state
+        .list_active_outbox(ctx.connection, u32::MAX)
+        .await?
+    {
+        if row.operation_id == entry.operation_id
+            || row.item_id != Some(item)
+            || row.object_ref.is_none()
+        {
+            continue;
+        }
+        if parse_intent(&row)
+            .map_err(|_| PublishError::UnsupportedFormat)?
+            .has_content()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// True when a distinct capture's durable content observation owns the moved
+/// file's replacement bytes: a **later** content generation whose bound
+/// payload is exactly the live read (size and coherent digest) and whose
+/// journaled capture evidence is exactly the live file. That capture
+/// publishes those bytes on its own, so the checked one may close as
+/// unstamped bookkeeping. A generation that advanced under a metadata-only
+/// rename is never such proof, and an older capture — itself superseded —
+/// never authorizes the close.
+async fn distinct_capture_owns_replacement<R: RemoteOps>(
+    ctx: &RoundContext<'_, R>,
+    entry: &OutboxEntry,
+    live: &hfdrive_windows::filesystem::volume::FileState,
+    digest: [u8; 32],
+    size: u64,
+) -> Result<bool, PublishError> {
+    for row in ctx
+        .state
+        .list_active_outbox(ctx.connection, u32::MAX)
+        .await?
+    {
+        if row.operation_id == entry.operation_id
+            || row.item_id != entry.item_id
+            || row.observed_generation <= entry.observed_generation
+        {
+            continue;
+        }
+        let Some(object) = row.object_ref.as_ref() else {
+            continue;
+        };
+        if object.size != size || *object.sha256.as_bytes() != digest {
+            continue;
+        }
+        if !parse_intent(&row)
+            .map_err(|_| PublishError::UnsupportedFormat)?
+            .has_content()
+        {
+            continue;
+        }
+        let journal = load_journal(ctx.state, ctx.connection, row.operation_id).await?;
+        if let Some(capture) = journal.capture.as_ref()
+            && capture.volume_serial_number == live.identity.volume_serial_number
+            && capture.file_id == live.identity.file_id
+            && capture.size == live.size
+            && capture.last_write_time_100ns == live.last_write_time_100ns
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Marks the committed item that owns the capture. For a losing content edit
@@ -4440,7 +5601,7 @@ async fn mark_capture_in_sync<R: RemoteOps>(
     planned: &ReconcilePlan,
     committed: &CatalogView,
     committed_ops: &[hfdrive_core::reconcile::RemoteOp],
-) -> Result<(), PublishError> {
+) -> Result<bool, PublishError> {
     let intent = parse_intent(entry).map_err(|_| PublishError::UnsupportedFormat)?;
     let observation_item = intent.item_id();
     let final_deleted = committed_ops
@@ -4451,10 +5612,21 @@ async fn mark_capture_in_sync<R: RemoteOps>(
         .or_else(|| committed.get(item_id).map(|state| state.deleted))
         .unwrap_or(false);
     if !intent.has_content() || entry.object_ref.is_none() || final_deleted {
-        // A deletion needs no local content conversion, and an older
-        // uncaptured generation has no capture evidence to mark. Both close
-        // only as bookkeeping for their proven superseding outcome.
-        return Ok(());
+        // A metadata-only move never clears dirty while the same item's
+        // content capture is still unproven: the dirty bytes it guards are
+        // exactly that capture's to publish, and the applied base must wait
+        // for the mark to succeed or a newer capture to prove ownership.
+        if !intent.has_content() && dependent_capture_pending(ctx, entry, observation_item).await? {
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+    // Never stamp a capture whose own payload is not the selected committed
+    // content (the per-capture proof of a converged adoption). `item_id` is
+    // the item that owns this capture (a preserved conflict copy for a losing
+    // content edit); the generation guard stays on the original item.
+    if !capture_content_proven(entry, Some(item_id), committed, committed_ops) {
+        return Ok(false);
     }
     let journal = load_journal(ctx.state, ctx.connection, entry.operation_id).await?;
     let mut evidence = journal.capture.ok_or(PublishError::LocalApply(
@@ -4483,31 +5655,92 @@ async fn mark_capture_in_sync<R: RemoteOps>(
             ))?);
         }
     }
-    let renamed = applied_target.is_some();
+    let mut renamed = applied_target.is_some();
+    let registry_path = match &applied_target {
+        Some(path) => Some(path.clone()),
+        None => item_path(ctx, item_id).await,
+    };
+    // The capture's own declared location (a create's original name) is where
+    // its evidence was taken; the selected namespace's location is where the
+    // file lives now — a separately observed move after a captured create
+    // resolves through it exactly like an edit's move, so the capture is
+    // proven at the path it actually occupies instead of returning success
+    // without a mark while the move clears dirty under the old identity.
+    let declared_location = match &intent {
+        SyncIntent::Create {
+            parent_id, name, ..
+        }
+        | SyncIntent::MoveAndContent {
+            parent_id, name, ..
+        } => {
+            let parent =
+                ItemId::from_uuid(*parent_id).map_err(|_| PublishError::UnsupportedFormat)?;
+            Some((Some(parent), name.clone()))
+        }
+        _ => None,
+    };
     let path = match applied_target {
         Some(path) => path,
-        None => match &intent {
-            SyncIntent::Create {
-                parent_id, name, ..
-            }
-            | SyncIntent::MoveAndContent {
-                parent_id, name, ..
-            } => {
-                let parent =
-                    ItemId::from_uuid(*parent_id).map_err(|_| PublishError::UnsupportedFormat)?;
-                item_path(ctx, parent)
-                    .await
-                    .ok_or(PublishError::LocalApply(
-                        "the published target parent is unknown",
-                    ))?
-                    .join(name)
-            }
-            _ => item_path(ctx, item_id)
-                .await
-                .ok_or(PublishError::LocalApply(
-                    "the published source path is unknown",
+        None => {
+            // An Explorer move is already performed: the selected
+            // namespace's location is its observed move target, never the
+            // still-old registry path.
+            let selected_location = committed_ops
+                .iter()
+                .rev()
+                .find(|op| op.record.item_id == item_id)
+                .map(|op| (op.record.parent_id, op.record.name.clone()))
+                .or_else(|| {
+                    committed
+                        .get(item_id)
+                        .map(|state| (state.parent_id, state.name.clone()))
+                });
+            let declared_path = match &declared_location {
+                Some((parent, name)) => {
+                    let parent = parent.ok_or(PublishError::UnsupportedFormat)?;
+                    Some(
+                        item_path(ctx, parent)
+                            .await
+                            .ok_or(PublishError::LocalApply(
+                                "the published target parent is unknown",
+                            ))?
+                            .join(name),
+                    )
+                }
+                None => registry_path.clone(),
+            };
+            let resolved = match selected_location {
+                Some((parent, name)) => match parent {
+                    Some(parent) => item_path(ctx, parent)
+                        .await
+                        .ok_or(PublishError::LocalApply(
+                            "the published target parent is unknown",
+                        ))?
+                        .join(name),
+                    None => std::path::PathBuf::from(name),
+                },
+                None => declared_path.clone().ok_or(PublishError::LocalApply(
+                    if declared_location.is_some() {
+                        "the published target parent is unknown"
+                    } else {
+                        "the published source path is unknown"
+                    },
                 ))?,
-        },
+            };
+            if registry_path
+                .as_ref()
+                .is_some_and(|registry| *registry != resolved)
+                || declared_path
+                    .as_ref()
+                    .is_some_and(|declared| *declared != resolved)
+            {
+                // The capture predates the observed move: its USN guard
+                // cannot match the moved object's, so the mark is the
+                // coherent rebind at the move's target.
+                renamed = true;
+            }
+            resolved
+        }
     };
     let observation = ctx
         .state
@@ -4516,8 +5749,8 @@ async fn mark_capture_in_sync<R: RemoteOps>(
     let generation = observation
         .map(|o| o.generation)
         .unwrap_or(entry.observed_generation);
-    if generation != entry.observed_generation {
-        return Ok(());
+    if generation != entry.observed_generation && !renamed {
+        return Ok(true);
     }
     if renamed {
         // A rename changes the USN. Same identity/size/mtime alone cannot prove
@@ -4540,6 +5773,18 @@ async fn mark_capture_in_sync<R: RemoteOps>(
             || size != object.size
             || digest != *object.sha256.as_bytes()
         {
+            if generation != entry.observed_generation {
+                // The generation advanced — but a separately observed rename
+                // advances it without capturing any bytes. Only a distinct
+                // durable content observation that owns the replacement (a
+                // capture whose journaled evidence is exactly the live file)
+                // lets this capture close as unstamped bookkeeping: that
+                // capture publishes those bytes on its own, never marked
+                // here, never errored. Otherwise the work stays dirty: a
+                // metadata-only move must never clear dirty with neither a
+                // mark nor a receipt for the live bytes.
+                return distinct_capture_owns_replacement(ctx, entry, &live, digest, size).await;
+            }
             return Err(PublishError::LocalApply(
                 "the renamed publication no longer matches its capture",
             ));
@@ -4548,19 +5793,38 @@ async fn mark_capture_in_sync<R: RemoteOps>(
         evidence.usn = live.usn;
     }
     // A converged intent's local version was deliberately omitted from the
-    // commit. Mark against the version in the actual selected catalog (or the
-    // newly committed record for a real publication), never the intent's now
-    // nonexistent version record.
+    // commit. The same record that proved this capture's content decides its
+    // stamped identity: a capture that won its own publication adopts its
+    // newly committed record, while a capture proven equal to the settled
+    // HEAD's own facts adopts that settled version — a batch re-binding of
+    // identical bytes never restamps them under another identity. Anything
+    // else marks against the version in the actual selected catalog, never
+    // the intent's now nonexistent version record.
     let selected_record = committed_ops
         .iter()
         .rev()
         .find(|op| op.record.item_id == item_id)
         .map(|op| &op.record);
-    let version = match selected_record {
-        Some(record) => record.content_version_id,
-        None => committed
-            .get(item_id)
-            .and_then(|state| state.content_version_id),
+    let settled = committed.get(item_id);
+    let capture_won = intent
+        .pending_content()
+        .and_then(|content| hfdrive_core::ids::VersionId::from_uuid(content.version_id).ok())
+        .is_some_and(|own| {
+            selected_record.is_some_and(|record| record.content_version_id == Some(own))
+        });
+    let settled_adopts = !capture_won
+        && entry.object_ref.as_ref().is_some_and(|object| {
+            settled.is_some_and(|state| {
+                state.content_sha256 == Some(object.sha256)
+                    && state.content_size == Some(object.size)
+            })
+        });
+    let version = if settled_adopts {
+        settled.and_then(|state| state.content_version_id)
+    } else {
+        selected_record
+            .and_then(|record| record.content_version_id)
+            .or_else(|| settled.and_then(|state| state.content_version_id))
     }
     .ok_or(PublishError::UnsupportedFormat)?;
     let identity = hfdrive_windows::cfapi::identity::PlaceholderIdentity::file(
@@ -4577,12 +5841,24 @@ async fn mark_capture_in_sync<R: RemoteOps>(
         &identity,
         &evidence,
         generation,
-        entry.observed_generation,
+        // A rename-explained newer generation binds the guarded mark to the
+        // moved object's **current** generation (the coherent digest above
+        // proved no newer edit); every other path keeps the superseded-upload
+        // guard exactly as planned.
+        if renamed {
+            generation
+        } else {
+            entry.observed_generation
+        },
     )
     .map_err(PublishError::LocalApply)?;
     let marked = match marked {
         Some(usn) => Some(usn),
-        None if generation == entry.observed_generation => {
+        None if generation == entry.observed_generation || renamed => {
+            // A moved capture's strict USN guard can never match again: the
+            // coherent replay proof — the exact identity plus a coherent
+            // digest of the published bytes and the live in-sync state — is
+            // what finishes the cursor rebind at the move's target.
             let object = entry
                 .object_ref
                 .as_ref()
@@ -4596,20 +5872,23 @@ async fn mark_capture_in_sync<R: RemoteOps>(
             && let Ok(usn) = u64::try_from(usn)
         {
             ctx.state
-                .update_observed_usn(
-                    ctx.connection,
-                    observation_item,
-                    entry.observed_generation,
-                    usn,
-                )
+                .update_observed_usn(ctx.connection, observation_item, generation, usn)
                 .await?;
         }
     } else if generation == entry.observed_generation {
         return Err(PublishError::LocalApply(
             "the published source no longer matches its capture",
         ));
+    } else if renamed {
+        // The newer generation is attributed to the observed move, but
+        // neither the guarded mark nor a verified conversion receipt proved
+        // the capture at the move target: a metadata-only move must not clear
+        // dirty while the placeholder is unproven.
+        return Err(PublishError::LocalApply(
+            "the moved publication was never proven in-sync",
+        ));
     }
-    Ok(())
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -4672,8 +5951,9 @@ async fn deferred_create_paths<R: RemoteOps>(
 
 /// Executes pending local actions with durable `InProgress` coverage before
 /// any filesystem effect, then hands successful actions to the observer's
-/// echo table. Execution failures return to `Pending`; a changed guard keeps
-/// the original common base and source path until its replacement completes.
+/// echo table. First-attempt failures return to `Pending`, while an attempted
+/// retry of a refused action returns to `Requeued`; a changed guard keeps the
+/// original common base and source path until its replacement completes.
 pub async fn execute_pending_actions<R: RemoteOps>(
     ctx: &RoundContext<'_, R>,
 ) -> Result<LocalActionOutcome, PublishError> {
@@ -4697,7 +5977,34 @@ pub async fn execute_pending_actions<R: RemoteOps>(
         .await?;
     let mut deferred_paths = deferred_create_paths(ctx, &requeued).await?;
     pending.extend(requeued);
+    // The winner's create at the path a conflict-copy rename must vacate is
+    // dependent work: the resident loser holds that path until the guarded
+    // move runs, and a create dispatched alone only collides and requeues,
+    // recording another local creation at the still-occupied path. The
+    // dependency is durable in the rename's journal row and its exact source
+    // path; the create stays pending until that rename applied or recovered.
+    let mut vacating_renames: HashMap<std::path::PathBuf, Vec<LocalAction>> = HashMap::new();
+    if pending
+        .iter()
+        .any(|row| row.kind == StateActionKind::CreatePlaceholder)
+    {
+        // Only this pass's unfinished renames can hold a path a pending create
+        // needs. Completed history is irrelevant, and an idle pass with no
+        // create does not even need this index.
+        for row in pending
+            .iter()
+            .filter(|row| row.kind == StateActionKind::Rename)
+        {
+            if let Some(source) = row.source_path.clone() {
+                vacating_renames
+                    .entry(source)
+                    .or_default()
+                    .push(row.clone());
+            }
+        }
+    }
     let mut outcome = LocalActionOutcome::default();
+    let mut applied_renames = HashSet::new();
     while let Some(row) = pending.pop_front() {
         // A refused directory create leaves its descendants pending for the
         // next plan. Running them now would create a mixed tree inside the
@@ -4706,13 +6013,60 @@ pub async fn execute_pending_actions<R: RemoteOps>(
         if deferred_action(&row, &deferred_paths) {
             continue;
         }
+        if row.kind == StateActionKind::CreatePlaceholder
+            && let Some(target) = row.target_path.as_ref()
+            && let Some(renames) = vacating_renames.get(target)
+        {
+            let mut waiting = false;
+            for rename in renames {
+                if applied_renames.contains(&rename.action_id)
+                    || matches!(
+                        rename.state,
+                        LocalActionState::Applied | LocalActionState::Recovered
+                    )
+                {
+                    continue;
+                }
+                // The dependency is tied to a **live** vacating rename only.
+                // A refused rename deliberately remains Requeued after its
+                // replacement settled; that retired row no longer holds the
+                // source path and must never keep an unrelated create at the
+                // now-empty path pending forever.
+                let operation = OperationId::from_uuid(*rename.action_id.as_uuid())
+                    .map_err(|_| PublishError::UnsupportedFormat)?;
+                let replaced = ctx
+                    .state
+                    .outbox_entry(ctx.connection, operation)
+                    .await?
+                    .is_some_and(|entry| entry.state == OutboxState::Complete);
+                if replaced {
+                    continue;
+                }
+                waiting = true;
+                break;
+            }
+            if waiting {
+                // A pending create is ordered before the requeued rename it
+                // depends on. Defer it behind that queued rename once; if the
+                // rename already refused, leave the create pending instead of
+                // spinning or colliding with the still-resident loser.
+                if pending.iter().any(|queued| {
+                    renames
+                        .iter()
+                        .any(|rename| rename.action_id == queued.action_id)
+                }) {
+                    pending.push_back(row);
+                }
+                continue;
+            }
+        }
+        let mut retry_refused = false;
         if row.state == LocalActionState::Requeued {
             let operation = OperationId::from_uuid(*row.action_id.as_uuid())
                 .map_err(|_| PublishError::UnsupportedFormat)?;
-            if ctx
-                .state
-                .outbox_entry(ctx.connection, operation)
-                .await?
+            let replacement = ctx.state.outbox_entry(ctx.connection, operation).await?;
+            if replacement
+                .as_ref()
                 .is_some_and(|entry| entry.state == OutboxState::Complete)
             {
                 // The replacement carried this intent; the refused action
@@ -4723,8 +6077,18 @@ pub async fn execute_pending_actions<R: RemoteOps>(
                 apply::retire_replaced_action(ctx.state, &row).await?;
                 continue;
             }
+            // A refused transfer whose replacement never came (its planning
+            // was cleared) retries its guarded move once the destination is
+            // free again — its guard still refuses a re-occupied destination —
+            // so the dependent winner create can never wait forever.
+            retry_refused = replacement.is_none()
+                && row.kind == StateActionKind::Rename
+                && row.target_path.as_ref().is_some_and(|target| {
+                    std::fs::symlink_metadata(ctx.root.join(target))
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                });
         }
-        let result = if row.state == LocalActionState::Requeued {
+        let result = if row.state == LocalActionState::Requeued && !retry_refused {
             Ok(false)
         } else {
             ctx.state
@@ -4750,9 +6114,15 @@ pub async fn execute_pending_actions<R: RemoteOps>(
         match result {
             Ok(true) => {
                 outcome.applied += 1;
+                if row.kind == StateActionKind::Rename {
+                    applied_renames.insert(row.action_id);
+                }
                 if row.kind == StateActionKind::Rename
                     && row.new_version.is_some()
                     && row.old_version != row.new_version
+                    && plan::capture_transfer_identity(ctx.state, ctx.connection, &row)
+                        .await?
+                        .is_none()
                 {
                     let update_id = plan::post_rename_update_id(row.action_id)?;
                     if let Some(update) = ctx.state.local_action(ctx.connection, update_id).await?
@@ -4767,7 +6137,11 @@ pub async fn execute_pending_actions<R: RemoteOps>(
                 }
             }
             Ok(false) => {
-                if row.state != LocalActionState::Requeued {
+                if row.state != LocalActionState::Requeued || retry_refused {
+                    // An attempted retry was durably InProgress. A destination
+                    // reoccupation race (or any other guard refusal) must put
+                    // it back to Requeued; leaving it InProgress makes every
+                    // later executor pass skip the transfer and its winner.
                     ctx.state
                         .set_local_action_state(
                             ctx.connection,
@@ -4808,12 +6182,16 @@ pub async fn execute_pending_actions<R: RemoteOps>(
                 }
             }
             Err(error) => {
+                // An attempted retry of a refused action must remain eligible
+                // for the same guarded retry path even when the OS reports
+                // the reoccupation as an error rather than a guard refusal.
+                let failure_state = if row.state == LocalActionState::Requeued && retry_refused {
+                    LocalActionState::Requeued
+                } else {
+                    LocalActionState::Pending
+                };
                 ctx.state
-                    .set_local_action_state(
-                        ctx.connection,
-                        row.action_id,
-                        LocalActionState::Pending,
-                    )
+                    .set_local_action_state(ctx.connection, row.action_id, failure_state)
                     .await?;
                 // The failure is recorded after the attempt so the persisted
                 // error always describes the most recent actual failure
@@ -4875,6 +6253,20 @@ async fn record_requeued_intent<R: RemoteOps>(
 ) -> Result<bool, PublishError> {
     let operation = OperationId::from_uuid(*row.action_id.as_uuid())
         .map_err(|_| PublishError::UnsupportedFormat)?;
+    if row.kind == StateActionKind::Rename
+        && row
+            .source_path
+            .as_ref()
+            .is_some_and(|source| std::fs::symlink_metadata(ctx.root.join(source)).is_ok())
+        && expected_guard_state(ctx, row).await?.is_some()
+    {
+        // A source-proven transfer stays the same guarded move whether its
+        // destination is currently occupied or has already been freed. The
+        // executor's own destination guard decides between retry and refusal;
+        // creating replacement content here would suppress that retry and
+        // strand the dependent winner create.
+        return Ok(false);
+    }
     if let Some(entry) = ctx.state.outbox_entry(ctx.connection, operation).await? {
         return Ok(entry.state != OutboxState::Complete);
     }
@@ -4904,145 +6296,144 @@ async fn record_requeued_intent<R: RemoteOps>(
         }
     }
     let mut created: Option<hfdrive_state::ItemRecord> = None;
-    let intent = match std::fs::symlink_metadata(ctx.root.join(path)) {
-        Ok(metadata) if metadata.is_file() => {
-            save_capture_source(ctx.state, ctx.connection, operation, path).await?;
-            // An interrupted create never succeeded locally, so a present
-            // file is this item's content only when it is the item's exact
-            // placeholder. Every other occupant is a local creation of its
-            // own and keeps its own identity and payload.
-            let occupied_create = row.kind == StateActionKind::CreatePlaceholder && {
-                let (identity, _, _) = placeholder_identity(ctx, row).await?;
-                !matches!(
-                    apply::occupant_at(&ctx.root.join(path), ctx.workspace, &identity),
-                    apply::Occupant::Owned
-                )
-            };
-            if occupied_create {
+    let intent =
+        match std::fs::symlink_metadata(ctx.root.join(path)) {
+            Ok(metadata) if metadata.is_file() => {
+                save_capture_source(ctx.state, ctx.connection, operation, path).await?;
+                // An interrupted create never succeeded locally, so a present
+                // file is this item's content only when it is the item's exact
+                // placeholder. Every other occupant is a local creation of its
+                // own and keeps its own identity and payload.
+                let occupied_create = row.kind == StateActionKind::CreatePlaceholder && {
+                    let (identity, _, _) = placeholder_identity(ctx, row).await?;
+                    !matches!(
+                        apply::occupant_at(&ctx.root.join(path), ctx.workspace, &identity),
+                        apply::Occupant::Owned
+                    )
+                };
+                if occupied_create {
+                    let item = ctx.state.item(ctx.connection, item_id).await?.ok_or(
+                        PublishError::LocalApply("requeued create target is not registered"),
+                    )?;
+                    let parent_id = item
+                        .parent_id
+                        .ok_or(PublishError::LocalApply("the sync root cannot be requeued"))?;
+                    let modified_at = display_timestamp(now_100ns());
+                    let live =
+                        hfdrive_windows::filesystem::volume::query_file_state(&ctx.root.join(path))
+                            .map_err(|_| {
+                                PublishError::LocalApply(
+                                    "the requeued file identity could not be read",
+                                )
+                            })?;
+                    let creation = hfdrive_state::ItemRecord {
+                        connection_id: ctx.connection,
+                        item_id: ItemId::new(),
+                        parent_id: Some(parent_id),
+                        name: item.name.clone(),
+                        name_key: String::from_utf8(hfdrive_core::names::collision_key(&item.name))
+                            .expect("collision keys are UTF-8"),
+                        kind: hfdrive_state::ItemKind::File,
+                        revision: operation,
+                        content_version_id: None,
+                        deleted: false,
+                        metadata_json: serde_json::json!({
+                            "size": metadata.len(),
+                            "modified_at": modified_at,
+                            "file_id": hex::encode(live.identity.file_id),
+                        }),
+                    };
+                    let intent = SyncIntent::Create {
+                        item_id: *creation.item_id.as_uuid(),
+                        parent_id: *parent_id.as_uuid(),
+                        name: item.name,
+                        kind: IntentKind::File,
+                        content: Some(PendingContent {
+                            upload_id: *UploadId::new().as_uuid(),
+                            version_id: *VersionId::new().as_uuid(),
+                            modified_at,
+                        }),
+                    };
+                    created = Some(creation);
+                    intent
+                } else {
+                    SyncIntent::Content {
+                        item_id: *item_id.as_uuid(),
+                        content: PendingContent {
+                            upload_id: *UploadId::new().as_uuid(),
+                            version_id: *VersionId::new().as_uuid(),
+                            modified_at: display_timestamp(now_100ns()),
+                        },
+                    }
+                }
+            }
+            Ok(metadata) if metadata.is_dir() => {
                 let item = ctx.state.item(ctx.connection, item_id).await?.ok_or(
-                    PublishError::LocalApply("requeued create target is not registered"),
+                    PublishError::LocalApply("requeued directory is not registered"),
                 )?;
                 let parent_id = item
                     .parent_id
                     .ok_or(PublishError::LocalApply("the sync root cannot be requeued"))?;
-                let modified_at = display_timestamp(now_100ns());
-                let live =
-                    hfdrive_windows::filesystem::volume::query_file_state(&ctx.root.join(path))
-                        .map_err(|_| {
-                            PublishError::LocalApply("the requeued file identity could not be read")
-                        })?;
-                let creation = hfdrive_state::ItemRecord {
-                    connection_id: ctx.connection,
-                    item_id: ItemId::new(),
-                    parent_id: Some(parent_id),
-                    name: item.name.clone(),
-                    name_key: String::from_utf8(hfdrive_core::names::collision_key(&item.name))
-                        .expect("collision keys are UTF-8"),
-                    kind: hfdrive_state::ItemKind::File,
-                    revision: operation,
-                    content_version_id: None,
-                    deleted: false,
-                    metadata_json: serde_json::json!({
-                        "size": metadata.len(),
-                        "modified_at": modified_at,
-                        "file_id": hex::encode(live.identity.file_id),
-                    }),
+                let occupied_create = row.kind == StateActionKind::CreatePlaceholder && {
+                    let (identity, _, _) = placeholder_identity(ctx, row).await?;
+                    !matches!(
+                        apply::occupant_at(&ctx.root.join(path), ctx.workspace, &identity),
+                        apply::Occupant::Owned
+                    )
                 };
-                let intent = SyncIntent::Create {
-                    item_id: *creation.item_id.as_uuid(),
-                    parent_id: *parent_id.as_uuid(),
-                    name: item.name,
-                    kind: IntentKind::File,
-                    content: Some(PendingContent {
-                        upload_id: *UploadId::new().as_uuid(),
-                        version_id: *VersionId::new().as_uuid(),
-                        modified_at,
-                    }),
-                };
-                created = Some(creation);
-                intent
-            } else {
-                SyncIntent::Content {
-                    item_id: *item_id.as_uuid(),
-                    content: PendingContent {
-                        upload_id: *UploadId::new().as_uuid(),
-                        version_id: *VersionId::new().as_uuid(),
-                        modified_at: display_timestamp(now_100ns()),
-                    },
+                if occupied_create {
+                    let modified_at = display_timestamp(now_100ns());
+                    let live =
+                        hfdrive_windows::filesystem::volume::query_file_state(&ctx.root.join(path))
+                            .map_err(|_| {
+                                PublishError::LocalApply(
+                                    "the requeued directory identity could not be read",
+                                )
+                            })?;
+                    let creation = hfdrive_state::ItemRecord {
+                        connection_id: ctx.connection,
+                        item_id: ItemId::new(),
+                        parent_id: Some(parent_id),
+                        name: item.name.clone(),
+                        name_key: String::from_utf8(hfdrive_core::names::collision_key(&item.name))
+                            .expect("collision keys are UTF-8"),
+                        kind: hfdrive_state::ItemKind::Directory,
+                        revision: operation,
+                        content_version_id: None,
+                        deleted: false,
+                        metadata_json: serde_json::json!({
+                            "modified_at": modified_at,
+                            "file_id": hex::encode(live.identity.file_id),
+                        }),
+                    };
+                    let intent = SyncIntent::Create {
+                        item_id: *creation.item_id.as_uuid(),
+                        parent_id: *parent_id.as_uuid(),
+                        name: item.name,
+                        kind: IntentKind::Directory,
+                        content: None,
+                    };
+                    created = Some(creation);
+                    intent
+                } else {
+                    SyncIntent::Move {
+                        item_id: *item_id.as_uuid(),
+                        parent_id: *parent_id.as_uuid(),
+                        name: item.name,
+                    }
                 }
             }
-        }
-        Ok(metadata) if metadata.is_dir() => {
-            let item =
-                ctx.state
-                    .item(ctx.connection, item_id)
-                    .await?
-                    .ok_or(PublishError::LocalApply(
-                        "requeued directory is not registered",
-                    ))?;
-            let parent_id = item
-                .parent_id
-                .ok_or(PublishError::LocalApply("the sync root cannot be requeued"))?;
-            let occupied_create = row.kind == StateActionKind::CreatePlaceholder && {
-                let (identity, _, _) = placeholder_identity(ctx, row).await?;
-                !matches!(
-                    apply::occupant_at(&ctx.root.join(path), ctx.workspace, &identity),
-                    apply::Occupant::Owned
-                )
-            };
-            if occupied_create {
-                let modified_at = display_timestamp(now_100ns());
-                let live =
-                    hfdrive_windows::filesystem::volume::query_file_state(&ctx.root.join(path))
-                        .map_err(|_| {
-                            PublishError::LocalApply(
-                                "the requeued directory identity could not be read",
-                            )
-                        })?;
-                let creation = hfdrive_state::ItemRecord {
-                    connection_id: ctx.connection,
-                    item_id: ItemId::new(),
-                    parent_id: Some(parent_id),
-                    name: item.name.clone(),
-                    name_key: String::from_utf8(hfdrive_core::names::collision_key(&item.name))
-                        .expect("collision keys are UTF-8"),
-                    kind: hfdrive_state::ItemKind::Directory,
-                    revision: operation,
-                    content_version_id: None,
-                    deleted: false,
-                    metadata_json: serde_json::json!({
-                        "modified_at": modified_at,
-                        "file_id": hex::encode(live.identity.file_id),
-                    }),
-                };
-                let intent = SyncIntent::Create {
-                    item_id: *creation.item_id.as_uuid(),
-                    parent_id: *parent_id.as_uuid(),
-                    name: item.name,
-                    kind: IntentKind::Directory,
-                    content: None,
-                };
-                created = Some(creation);
-                intent
-            } else {
-                SyncIntent::Move {
-                    item_id: *item_id.as_uuid(),
-                    parent_id: *parent_id.as_uuid(),
-                    name: item.name,
-                }
+            Ok(_) => {
+                return Err(PublishError::LocalApply(
+                    "requeued path is not an ordinary file or directory",
+                ));
             }
-        }
-        Ok(_) => {
-            return Err(PublishError::LocalApply(
-                "requeued path is not an ordinary file or directory",
-            ));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if matches!(
-                row.kind,
-                StateActionKind::UpdatePlaceholder | StateActionKind::Rename
-            ) {
-                if let Some(target) = row.target_path.as_ref().filter(|target| *target != path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if matches!(
+                    row.kind,
+                    StateActionKind::UpdatePlaceholder | StateActionKind::Rename
+                ) && let Some(target) = row.target_path.as_ref().filter(|target| *target != path)
+                {
                     // A landed rename or relocated child is not a local
                     // deletion. Preserve the target without adopting an
                     // unproven occupant as this item's replacement content.
@@ -5052,17 +6443,16 @@ async fn record_requeued_intent<R: RemoteOps>(
                         ));
                     }
                 }
+                SyncIntent::Delete {
+                    item_id: *item_id.as_uuid(),
+                }
             }
-            SyncIntent::Delete {
-                item_id: *item_id.as_uuid(),
+            Err(_) => {
+                return Err(PublishError::LocalApply(
+                    "requeued local metadata could not be read",
+                ));
             }
-        }
-        Err(_) => {
-            return Err(PublishError::LocalApply(
-                "requeued local metadata could not be read",
-            ));
-        }
-    };
+        };
     let base = ctx.state.baseline(ctx.connection).await?.applied_commit;
     match created {
         // A fresh local creation has no sealed base record: its base is the
@@ -5217,7 +6607,16 @@ async fn execute_one_action<R: RemoteOps>(
                 apply::RenameOutcome::Applied { post_rename, .. } => Some(post_rename.clone()),
                 apply::RenameOutcome::AlreadyMoved { .. } => None,
             };
-            if row.new_version.is_some() && row.old_version != row.new_version {
+            // A capture transfer already moves the captured bytes to their
+            // copy owner; its later publication mark performs the identity
+            // conversion. It is not a combined rename/content update whose
+            // post-move bytes must still match the old version.
+            let combined_rename = row.new_version.is_some()
+                && row.old_version != row.new_version
+                && plan::capture_transfer_identity(ctx.state, ctx.connection, row)
+                    .await?
+                    .is_none();
+            if combined_rename {
                 let update_id = plan::post_rename_update_id(row.action_id)?;
                 if let Some(update) = ctx.state.local_action(ctx.connection, update_id).await? {
                     if update.item_id != row.item_id
@@ -5556,6 +6955,7 @@ pub fn parse_hex_file_id(value: &str) -> Option<[u8; 16]> {
 /// view plus the plan's target operations) — never an earlier base location,
 /// so a rename whose parent also moved and a case-only rename both get their
 /// distinct, correct paths. The target honours a deterministic local alias.
+#[cfg(test)]
 async fn bind_action_facts<R: RemoteOps>(
     ctx: &RoundContext<'_, R>,
     planned: &ReconcilePlan,
@@ -5608,18 +7008,17 @@ async fn bind_action_facts_for_round<R: RemoteOps>(
             .get(&action.item_id)
             .copied()
             .unwrap_or(action.item_id);
-        if let Some(path) = &expected_path {
-            if let Ok(live) =
+        if let Some(path) = &expected_path
+            && let Ok(live) =
                 hfdrive_windows::filesystem::volume::query_file_state(&ctx.root.join(path))
-            {
-                fact.expected_file_id = Some(hex_file_id(&live.identity.file_id));
-                fact.expected_usn = live.usn.and_then(|value| u64::try_from(value).ok());
-                fact.expected_generation = ctx
-                    .state
-                    .observation(ctx.connection, observation_item)
-                    .await?
-                    .map(|observation| observation.generation);
-            }
+        {
+            fact.expected_file_id = Some(hex_file_id(&live.identity.file_id));
+            fact.expected_usn = live.usn.and_then(|value| u64::try_from(value).ok());
+            fact.expected_generation = ctx
+                .state
+                .observation(ctx.connection, observation_item)
+                .await?
+                .map(|observation| observation.generation);
         }
         if expected_path.is_none() {
             fact.expected_generation = ctx
@@ -5713,6 +7112,56 @@ fn hex_file_id(file_id: &[u8; 16]) -> String {
 // ---------------------------------------------------------------------------
 // Payload upload (capture -> Xet checkpoints -> bound object)
 // ---------------------------------------------------------------------------
+
+/// Bounded durable-write cadence for in-flight upload progress: the first
+/// observed advance lands durably at once and later ones in >=4 MiB steps,
+/// so a large upload shows real movement without one journal write per
+/// observed chunk. Every persisted value is the transport's own observed
+/// processing count — never an extrapolation, never a checkpoint size and
+/// never durable completion.
+const PROGRESS_PERSIST_STEP: u64 = 4 * 1024 * 1024;
+
+/// The persist decision for one observed processing sample of one stage.
+/// The stage's first observed sample lands at once — a fresh session reports
+/// its `0` start (the durable reset of any stale count for the payload) and
+/// a reused session re-reports the preserved count it continues from — and
+/// later samples land on `PROGRESS_PERSIST_STEP` advances or on a backwards
+/// move (a restarted session's fresh count replaces the dead session's).
+/// Repeated or forward sub-step samples never rewrite the journal.
+fn observe_sample(persisted: &mut Option<u64>, sample: u64) -> bool {
+    match *persisted {
+        None => {
+            *persisted = Some(sample);
+            true
+        }
+        Some(previous) => {
+            if sample < previous || sample - previous >= PROGRESS_PERSIST_STEP {
+                *persisted = Some(sample);
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// The stage's final observed sample always lands: its notification can race
+/// the stage's completion in one poll, and a tail advance smaller than
+/// [`PROGRESS_PERSIST_STEP`] is still real movement. Sample presence is
+/// tracked independently of the value — an observed `0` (a fresh session's
+/// start, or an immediate failure's last count) lands, while a stage that
+/// never observed anything writes nothing and an absent observation stays
+/// absent.
+fn land_final_sample(persisted: &mut Option<u64>, sample: u64, reported: bool) -> bool {
+    if !reported {
+        return false;
+    }
+    if *persisted != Some(sample) {
+        *persisted = Some(sample);
+        return true;
+    }
+    false
+}
 
 /// Drives one content entry through capture and the three native Xet
 /// checkpoints, persisting each durable boundary before the next external
@@ -5812,13 +7261,12 @@ async fn upload_entry_inner<R: RemoteOps>(
                 let snapshots = ctx.state.list_snapshots(ctx.connection).await?;
                 snapshots
                     .into_iter()
-                    .filter(|snapshot| {
+                    .rfind(|snapshot| {
                         snapshot.operation_id == Some(entry.operation_id)
                             && snapshot.status == hfdrive_state::SnapshotStatus::Capturing
                             && snapshot.size.is_none()
                             && snapshot.sha256.is_none()
                     })
-                    .last()
                     .map(|snapshot| snapshot.snapshot_id)
                     .unwrap_or_else(SnapshotId::new)
             };
@@ -5850,7 +7298,10 @@ async fn upload_entry_inner<R: RemoteOps>(
                     });
                 }
             };
-            // Durable capture evidence before any network effect.
+            // Durable capture evidence before any network effect. This
+            // capture's payload upload starts over: none of its bytes have
+            // moved yet, so the send/processing estimate checkpoint resets —
+            // the capture's size is the plan, never observed movement.
             journal.capture = Some(CaptureEvidence {
                 volume_serial_number: captured.evidence.volume_serial_number,
                 file_id: captured.evidence.file_id,
@@ -5858,6 +7309,7 @@ async fn upload_entry_inner<R: RemoteOps>(
                 last_write_time_100ns: captured.evidence.last_write_time_100ns,
                 usn: captured.evidence.usn,
             });
+            journal.completed_bytes = None;
             save_journal(
                 ctx.state,
                 ctx.connection,
@@ -5912,27 +7364,187 @@ async fn upload_entry_inner<R: RemoteOps>(
 
     // Resume at the first missing durable boundary. Re-ingesting after CAS
     // commitment wastes sessions and cannot add evidence for the key binding.
+    //
+    // One meter carries the transport's observed processing count through
+    // every remaining stage: ingestion and the CAS interval (the SDK flushes
+    // its final buffered block(s) inside `commit()`) are one continuous
+    // movement of one payload.
+    let progress = crate::sync::remote::UploadProgress::new();
     if journal.ingested.is_none() && journal.cas_committed.is_none() {
-        journal.ingested = Some(ctx.remote.ingest_payload(&snapshot, ctx.cancel).await?);
-        save_journal(
+        // A per-stage cancellation: a failed journal write cancels the live
+        // stage and waits for it to drain — its block uploads stop before
+        // this call returns, so the upload permit is never released while
+        // SDK upload work still runs.
+        let stage_cancel = ctx.cancel.child_token();
+        let ingest = ctx
+            .remote
+            .ingest_payload_progress(&snapshot, &progress, &stage_cancel);
+        tokio::pin!(ingest);
+        // The count is persisted only from real observations (see
+        // `observe_sample`/`land_final_sample`): no in-memory-only reset that
+        // a crash could turn back into a stale count, and no stale count that
+        // a reused session's silence could erase.
+        let mut persisted: Option<u64> = None;
+        let mut journal_failed: Option<PublishError> = None;
+        let outcome = loop {
+            tokio::select! {
+                result = &mut ingest => break result,
+                () = progress.advanced() => {
+                    let completed = progress.completed();
+                    if observe_sample(&mut persisted, completed) {
+                        journal.completed_bytes = Some(completed);
+                        if let Err(error) = save_journal(
+                            ctx.state,
+                            ctx.connection,
+                            entry.operation_id,
+                            &journal,
+                            TransferState::InProgress,
+                        )
+                        .await
+                        {
+                            journal_failed = Some(error);
+                            break Err(RemoteError::Cancelled);
+                        }
+                    }
+                }
+            }
+        };
+        // The stage's final observed sample lands whatever its outcome: its
+        // notification can race the completion in one poll or be lost to a
+        // wake race, and a tail advance smaller than the persist step is
+        // still real movement. A failed stage's reset and observations land
+        // too — a retry must see this attempt's count, never a stale
+        // predecessor's.
+        let landed_final =
+            land_final_sample(&mut persisted, progress.completed(), progress.reported());
+        if landed_final {
+            journal.completed_bytes = Some(progress.completed());
+        }
+        if let Some(error) = journal_failed {
+            // The journal write failed while the stage was live: cancel it
+            // and wait for its block uploads to stop before this failure
+            // unwinds. A stage that still completed `Ok` crossed its boundary
+            // before seeing the cancel and left a live SDK session parked in
+            // the remote's pending-ingested cache: settle it explicitly.
+            stage_cancel.cancel();
+            if ingest.await.is_ok() {
+                let _ = ctx.remote.settle_parked_ingest(&snapshot).await;
+            }
+            return Err(error);
+        }
+        let ingested = match outcome {
+            Ok(ingested) => ingested,
+            Err(error) => {
+                if landed_final {
+                    // Best effort: the stage's own failure stays the
+                    // reported outcome even if this last write also fails.
+                    let _ = save_journal(
+                        ctx.state,
+                        ctx.connection,
+                        entry.operation_id,
+                        &journal,
+                        TransferState::InProgress,
+                    )
+                    .await;
+                }
+                return Err(error.into());
+            }
+        };
+        journal.ingested = Some(ingested);
+        // The ingestion boundary is persisted as checkpoint evidence before
+        // the CAS dispatch. Its verified size is never written as progress:
+        // ingestion proves the bytes were read, chunked and verified, not
+        // that they durably uploaded — the durable boundary is the CAS
+        // commit below — and the journal's progress checkpoint stays the
+        // transport's own observed processing count.
+        if let Err(error) = save_journal(
             ctx.state,
             ctx.connection,
             entry.operation_id,
             &journal,
             TransferState::InProgress,
         )
-        .await?;
+        .await
+        {
+            // The stage already handed its live session to the park: settle
+            // it — aborting (and draining) unless it is quiescent — so a
+            // failed handoff never leaves live SDK upload work behind.
+            let _ = ctx.remote.settle_parked_ingest(&snapshot).await;
+            return Err(error);
+        }
     }
     if journal.cas_committed.is_none() {
         let ingested = journal
             .ingested
-            .as_ref()
+            .clone()
             .ok_or(PublishError::UnsupportedFormat)?;
-        journal.cas_committed = Some(
+        // The CAS interval is real processing time — the final buffered
+        // block(s) move there — so the same meter keeps sampling it and its
+        // samples persist on the same cadence. A failed journal write
+        // cancels the live commit and waits for its block uploads to stop
+        // before this call returns.
+        let stage_cancel = ctx.cancel.child_token();
+        let commit =
             ctx.remote
-                .commit_payload_cas(&snapshot, ingested, ctx.cancel)
-                .await?,
-        );
+                .commit_payload_cas_progress(&snapshot, &ingested, &progress, &stage_cancel);
+        tokio::pin!(commit);
+        let mut persisted: Option<u64> = None;
+        let mut journal_failed: Option<PublishError> = None;
+        let outcome = loop {
+            tokio::select! {
+                result = &mut commit => break result,
+                () = progress.advanced() => {
+                    let completed = progress.completed();
+                    if observe_sample(&mut persisted, completed) {
+                        journal.completed_bytes = Some(completed);
+                        if let Err(error) = save_journal(
+                            ctx.state,
+                            ctx.connection,
+                            entry.operation_id,
+                            &journal,
+                            TransferState::InProgress,
+                        )
+                        .await
+                        {
+                            journal_failed = Some(error);
+                            break Err(RemoteError::Cancelled);
+                        }
+                    }
+                }
+            }
+        };
+        let landed_final =
+            land_final_sample(&mut persisted, progress.completed(), progress.reported());
+        if landed_final {
+            journal.completed_bytes = Some(progress.completed());
+        }
+        if let Some(error) = journal_failed {
+            stage_cancel.cancel();
+            // Same shape as the ingest stage: a CAS stage that completed `Ok`
+            // before seeing the cancel parked a live SDK session that must be
+            // settled before this failure unwinds.
+            if commit.await.is_ok() {
+                let _ = ctx.remote.settle_parked_ingest(&snapshot).await;
+            }
+            return Err(error);
+        }
+        let committed = match outcome {
+            Ok(committed) => committed,
+            Err(error) => {
+                if landed_final {
+                    let _ = save_journal(
+                        ctx.state,
+                        ctx.connection,
+                        entry.operation_id,
+                        &journal,
+                        TransferState::InProgress,
+                    )
+                    .await;
+                }
+                return Err(error.into());
+            }
+        };
+        journal.cas_committed = Some(committed);
         save_journal(
             ctx.state,
             ctx.connection,
@@ -5977,27 +7589,21 @@ const CAPTURE_SNAPSHOT_ID: &str = "capture_snapshot_id";
 const CAPTURE_SHA256: &str = "capture_sha256";
 const CAPTURE_SOURCE_PATH: &str = "capture_source_path";
 
-/// Loads the durable payload journal and, when the capture stopped between
-/// evidence persistence and Ready, the exact snapshot registration it flushed.
-async fn load_journal_with_capture(
-    state: &hfdrive_state::AccountStore,
-    connection: ConnectionId,
-    operation: OperationId,
-) -> Result<
-    (
-        PayloadCheckpoints,
-        Option<SnapshotId>,
-        Option<Sha256Digest>,
-        Option<std::path::PathBuf>,
-    ),
-    PublishError,
-> {
-    let row = state
-        .transfer(connection, transfer_id_for(operation))
-        .await?;
-    let Some(mut value) = row.and_then(|row| row.sdk_resume_json) else {
-        return Ok((PayloadCheckpoints::default(), None, None, None));
-    };
+type JournalDocument = (
+    PayloadCheckpoints,
+    Option<SnapshotId>,
+    Option<Sha256Digest>,
+    Option<std::path::PathBuf>,
+);
+
+/// Parses one durable journal document (`transfers.sdk_resume_json`): the
+/// payload checkpoints plus the capture-evidence companion keys, which are
+/// evidence, not checkpoints. The payload journal's progress checkpoint is
+/// the upload path's own completed-bytes count; an unreadable document proves
+/// nothing and is never treated as progress.
+pub(crate) fn parse_journal_document(
+    mut value: serde_json::Value,
+) -> Result<JournalDocument, PublishError> {
     let object = value
         .as_object_mut()
         .ok_or(PublishError::UnsupportedFormat)?;
@@ -6034,6 +7640,30 @@ async fn load_journal_with_capture(
         captured_sha256,
         source_path,
     ))
+}
+
+/// Loads the durable payload journal and, when the capture stopped between
+/// evidence persistence and Ready, the exact snapshot registration it flushed.
+async fn load_journal_with_capture(
+    state: &hfdrive_state::AccountStore,
+    connection: ConnectionId,
+    operation: OperationId,
+) -> Result<
+    (
+        PayloadCheckpoints,
+        Option<SnapshotId>,
+        Option<Sha256Digest>,
+        Option<std::path::PathBuf>,
+    ),
+    PublishError,
+> {
+    let row = state
+        .transfer(connection, transfer_id_for(operation))
+        .await?;
+    let Some(value) = row.and_then(|row| row.sdk_resume_json) else {
+        return Ok((PayloadCheckpoints::default(), None, None, None));
+    };
+    parse_journal_document(value)
 }
 
 /// Loads the durable payload journal of one operation.
@@ -6332,7 +7962,13 @@ pub(crate) async fn initialize_workspace<R: RemoteOps>(
             location_operation: init_operation,
             deletion_operation: None,
         };
-        record_common_bases(ctx.state, ctx.connection, commit_id, &[root_record.clone()]).await?;
+        record_common_bases(
+            ctx.state,
+            ctx.connection,
+            commit_id,
+            std::slice::from_ref(&root_record),
+        )
+        .await?;
         ctx.state
             .upsert_item(registry_item(
                 ctx.connection,
@@ -6500,7 +8136,7 @@ async fn preserved_claims<R: RemoteOps>(
             .await?;
         let end = page.len() < 200;
         for row in page {
-            after = Some(row.row.path_hash.clone());
+            after = Some(row.row.path_hash);
             let work = ordinary_agreement::decode_work(&row)?;
             // An unchanged old name awaiting manual rename cleanup is not a
             // current catalog claim. Moving the same item ID back would undo
@@ -6667,9 +8303,24 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
+    use crate::sync::ordinary_remote::{
+        OrdinaryCursor, OrdinaryGuard, OrdinaryListing, OrdinaryObject, OrdinaryWriteOutcome,
+        SyncRecord,
+    };
+    use crate::sync::remote::{RemoteError, RemoteHead, RemoteOps};
     use crate::sync::test_support::{
         HeadOnlyRemote, MemoryRemote, committed_catalog, connection_fixture,
         version_content_metadata,
+    };
+    use bytes::Bytes;
+    use hfdrive_core::storage::{
+        ByteRange, ObjectRef, OrdinaryPath, PayloadKey, StableSnapshot, XetFileId,
+    };
+    use hfdrive_hf::{CasCommitCheckpoint, IngestionCheckpoint, RangeCache};
+    use hfdrive_publication::MetadataRecord;
+    use hfdrive_publication::ancestry::AncestryCursor;
+    use hfdrive_publication::coordinator::{
+        InitOutcome, PublicationCandidate, PublishResult, UncertainResolution,
     };
 
     type PublicationMarker = fn(
@@ -6720,9 +8371,20 @@ mod tests {
         static MARK_TARGET: std::cell::RefCell<Option<(
             std::path::PathBuf, hfdrive_windows::cfapi::identity::PlaceholderIdentity,
         )>> = const { std::cell::RefCell::new(None) };
+        /// An armed mark whose exact version identity is discovered from the
+        /// round's own selected namespace: the path, workspace and item are
+        /// checked exactly and the stamped version is recorded for the test's
+        /// post-round assertion.
+        static MARK_TARGET_ITEM: std::cell::RefCell<Option<(
+            std::path::PathBuf, hfdrive_windows::cfapi::identity::PlaceholderIdentity,
+        )>> = const { std::cell::RefCell::new(None) };
+        static MARKED_VERSION: std::cell::Cell<Option<hfdrive_core::ids::VersionId>> =
+            const { std::cell::Cell::new(None) };
         static CONVERTED_TARGET: std::cell::RefCell<Option<(
             std::path::PathBuf, hfdrive_windows::cfapi::identity::PlaceholderIdentity,
         )>> = const { std::cell::RefCell::new(None) };
+        static CONVERTED_IN_SYNC: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
         static FAIL_PUBLICATION_MARK: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
         static UPDATE_TARGET: std::cell::RefCell<Option<(
@@ -6748,6 +8410,8 @@ mod tests {
             Option<Box<dyn FnOnce()>>,
         > = const { std::cell::RefCell::new(None) };
         static INTERRUPT_AFTER_RECOVERY: std::cell::RefCell<Option<OperationId>> =
+            const { std::cell::RefCell::new(None) };
+        static INTERRUPT_AFTER_BOOKKEEPING: std::cell::RefCell<Option<OperationId>> =
             const { std::cell::RefCell::new(None) };
         static AFTER_POST_RENAME_EVIDENCE: std::cell::RefCell<
             Option<Box<dyn FnOnce()>>,
@@ -6790,6 +8454,23 @@ mod tests {
         }
     }
 
+    pub(super) fn after_bookkeeping_entry(operation: OperationId) -> Result<(), PublishError> {
+        let interrupted = INTERRUPT_AFTER_BOOKKEEPING.with(|slot| {
+            let matches = { slot.borrow().as_ref() == Some(&operation) };
+            if matches {
+                let _ = slot.borrow_mut().take();
+            }
+            matches
+        });
+        if interrupted {
+            Err(PublishError::LocalApply(
+                "the bookkeeping close was interrupted",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     /// One-shot deterministic Hub mutation after inventory and before the
     /// ordinary publish/cleanup pass. Production has no hook or filesystem
     /// side effect here; the test owns the exact racing removal.
@@ -6807,6 +8488,8 @@ mod tests {
             already_converted_publication_marker
         } else if MARK_TARGET.with(|target| target.borrow().is_some()) {
             checked_publication_marker
+        } else if MARK_TARGET_ITEM.with(|target| target.borrow().is_some()) {
+            item_matched_publication_marker
         } else {
             native
         }
@@ -6818,6 +8501,22 @@ mod tests {
         } else {
             native
         }
+    }
+
+    /// The simulated live in-sync state of the modeled already-converted
+    /// placeholder (`None` outside that model: production always reads the
+    /// real placeholder state).
+    pub(super) fn converted_placeholder_in_sync() -> Option<bool> {
+        if CONVERTED_TARGET.with(|target| target.borrow().is_some()) {
+            Some(CONVERTED_IN_SYNC.with(|cell| cell.get()).unwrap_or(true))
+        } else {
+            None
+        }
+    }
+
+    /// Models the live in-sync state of the already-converted placeholder.
+    pub(super) fn set_converted_placeholder_in_sync(in_sync: Option<bool>) {
+        CONVERTED_IN_SYNC.with(|cell| cell.set(in_sync));
     }
 
     fn already_converted_publication_marker(
@@ -7056,6 +8755,39 @@ mod tests {
         ))
     }
 
+    /// The checked mark for a re-binding whose stamped version identity the
+    /// round's own selected namespace decides: the path, workspace and item
+    /// match exactly and the stamped version is recorded for the test's
+    /// post-round assertion against that namespace.
+    fn item_matched_publication_marker(
+        path: &std::path::Path,
+        identity: &hfdrive_windows::cfapi::identity::PlaceholderIdentity,
+        evidence: &CaptureEvidence,
+        generation: u64,
+        expected_generation: u64,
+    ) -> Result<Option<i64>, &'static str> {
+        let (target, expected) =
+            MARK_TARGET_ITEM.with(|target| target.borrow_mut().take().unwrap());
+        assert_eq!(path, target);
+        assert_eq!(identity.workspace, expected.workspace);
+        assert_eq!(identity.item, expected.item);
+        MARKED_VERSION.with(|version| assert!(version.replace(identity.version).is_none()));
+        assert_eq!(generation, expected_generation);
+        let live = hfdrive_windows::filesystem::volume::query_file_state(path).unwrap();
+        assert_eq!(
+            evidence.volume_serial_number,
+            live.identity.volume_serial_number
+        );
+        assert_eq!(evidence.file_id, live.identity.file_id);
+        assert_eq!(evidence.size, live.size);
+        assert_eq!(evidence.last_write_time_100ns, live.last_write_time_100ns);
+        assert_eq!(evidence.usn, live.usn);
+        Ok(Some(
+            live.usn
+                .expect("the strict native mark needs a known target USN"),
+        ))
+    }
+
     fn item_record(
         item_id: ItemId,
         parent_id: Option<ItemId>,
@@ -7233,6 +8965,37 @@ mod tests {
         actual
     }
 
+    /// The exact namespace of the dispatched candidate, without requiring the
+    /// round to have sealed it: an ambiguous publication proves its candidate
+    /// by identity and seals nothing.
+    async fn candidate_view<R: RemoteOps>(
+        ctx: &RoundContext<'_, R>,
+        candidate: &PublicationCandidate,
+    ) -> Arc<CatalogView> {
+        let head = RemoteHead {
+            head: candidate.head.clone(),
+            etag: None,
+        };
+        let catalog_root = catalog_root_of(ctx, &head).await.unwrap();
+        let cache = PlanCache::default();
+        let (_, actual) = cache
+            .load(
+                ctx.state,
+                ctx.remote,
+                RemoteViewKey {
+                    connection: ctx.connection,
+                    workspace: ctx.workspace,
+                    commit: candidate.commit.commit_id,
+                    catalog_root,
+                },
+                None,
+                ctx.cancel,
+            )
+            .await
+            .unwrap();
+        actual
+    }
+
     /// Seeds one excluded subtree of ordinary additions. This supplies real
     /// commit-boundary filler without executing hundreds of unrelated local
     /// placeholders; the contested root file remains fully materializable.
@@ -7361,15 +9124,17 @@ mod tests {
             Initialization::Established
         ));
 
-        let candidates = remote.initialization_candidates.lock().unwrap();
-        assert_eq!(candidates.len(), 2);
-        assert_eq!(candidates[0].head, candidates[1].head);
-        assert_eq!(candidates[0].commit.device_id, author);
-        assert_eq!(candidates[1].commit.device_id, author);
-        assert_eq!(
-            format::to_commit_bytes(&candidates[0].commit).unwrap(),
-            format::to_commit_bytes(&candidates[1].commit).unwrap()
-        );
+        {
+            let candidates = remote.initialization_candidates.lock().unwrap();
+            assert_eq!(candidates.len(), 2);
+            assert_eq!(candidates[0].head, candidates[1].head);
+            assert_eq!(candidates[0].commit.device_id, author);
+            assert_eq!(candidates[1].commit.device_id, author);
+            assert_eq!(
+                format::to_commit_bytes(&candidates[0].commit).unwrap(),
+                format::to_commit_bytes(&candidates[1].commit).unwrap()
+            );
+        }
         assert_eq!(
             fixture
                 .account
@@ -7379,8 +9144,6 @@ mod tests {
                 .applied_commit,
             Some(ids.commit().unwrap())
         );
-        drop(candidates);
-        drop(context);
         fixture.state.close().await.unwrap();
     }
 
@@ -7409,7 +9172,6 @@ mod tests {
                 .applied_commit
                 .is_none()
         );
-        drop(context);
         fixture.state.close().await.unwrap();
     }
 
@@ -7447,7 +9209,6 @@ mod tests {
                 .applied_commit
                 .is_none()
         );
-        drop(context);
         fixture.state.close().await.unwrap();
     }
 
@@ -7478,7 +9239,6 @@ mod tests {
                 .applied_commit
                 .is_none()
         );
-        drop(context);
         fixture.state.close().await.unwrap();
     }
 
@@ -7695,7 +9455,6 @@ mod tests {
                 .len(),
             1
         );
-        drop(context);
         fixture.state.close().await.unwrap();
     }
 
@@ -7950,9 +9709,12 @@ mod tests {
             &[],
             &planned,
             &verified,
+            &ordinary_work::apply_ops(&verified, &batch.remote_ops, &planned.plan.versions)
+                .unwrap(),
             &head,
             &batch,
             committed,
+            &RecoveredMarks::default(),
             &mut outcome,
         )
         .await
@@ -8062,14 +9824,14 @@ mod tests {
                 .unwrap();
             let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
             let context = RoundContext {
-                state: &account,
+                state: account,
                 remote: &remote,
                 connection,
                 workspace,
                 root_item_id: root_item,
                 device_id: DeviceId::new(),
                 mode,
-                root: &root,
+                root,
                 staging_dir: directory.path(),
                 recovery_dir: directory.path(),
                 scheduler: &scheduler,
@@ -8300,7 +10062,829 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(ready.state, OutboxState::PayloadReady);
+        // The payload journal carries the upload path's real progress: the
+        // crossed CAS boundary's verified size is durable completion, never
+        // the planned capture size and never the ingestion size before it.
+        let journal = load_journal(&fixture.account, fixture.connection, operation)
+            .await
+            .unwrap();
+        assert_eq!(journal.durable_completed_bytes(), bytes.len() as u64);
         (item, operation, version)
+    }
+
+    /// One local content change recorded exactly as the create observation
+    /// does (item row + intent), ready for a test-driven `upload_entry`.
+    async fn record_content_entry(
+        fixture: &crate::sync::test_support::TestConnection,
+        name: &str,
+        bytes: &[u8],
+    ) -> OutboxEntry {
+        let item = ItemId::new();
+        let operation = OperationId::new();
+        let version = VersionId::new();
+        let upload = UploadId::new();
+        std::fs::write(fixture.root.join(name), bytes).unwrap();
+        let modified_at = "2026-12-04T00:00:00Z";
+        let entry = intent_entry(
+            fixture.connection,
+            operation,
+            Some(item),
+            Some(CommitId::new()),
+            None,
+            1,
+            &SyncIntent::Create {
+                item_id: *item.as_uuid(),
+                parent_id: *fixture.root_item.as_uuid(),
+                name: name.to_owned(),
+                kind: crate::sync::outbox::IntentKind::File,
+                content: Some(PendingContent {
+                    upload_id: *upload.as_uuid(),
+                    version_id: *version.as_uuid(),
+                    modified_at: modified_at.to_owned(),
+                }),
+            },
+        )
+        .unwrap();
+        let source_row = hfdrive_state::ItemRecord {
+            connection_id: fixture.connection,
+            item_id: item,
+            parent_id: Some(fixture.root_item),
+            name: name.to_owned(),
+            name_key: String::from_utf8(hfdrive_core::names::collision_key(name))
+                .expect("collision keys are UTF-8"),
+            kind: hfdrive_state::ItemKind::File,
+            revision: operation,
+            content_version_id: None,
+            deleted: false,
+            metadata_json: serde_json::json!({ "size": bytes.len(), "modified_at": modified_at }),
+        };
+        fixture
+            .account
+            .record_observed_work(Some(source_row), entry, None)
+            .await
+            .unwrap();
+        fixture
+            .account
+            .outbox_entry(fixture.connection, operation)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// A payload remote whose processing observations are scripted, for the
+    /// journal-persistence contract: the ingest stage reports its script in
+    /// order (a fresh session's script starts at its `0`), optionally yields
+    /// before finishing (or reports and finishes in one poll), fails, or
+    /// parks until its cancellation, draining its block upload before it
+    /// returns. Each stage also carries a real **block upload** task
+    /// (the SDK spawns those independently of the file task): a stage
+    /// cancels and joins it before returning on a cancellation, and a
+    /// dropped stage aborts it, so tests prove block-task cancellation and
+    /// quiescence rather than an outer-future drop. The CAS stage reports
+    /// its own script the same way. The optional `dispatched`/`resume`
+    /// handshake choreographs failures that must land between the dispatch
+    /// and the first report.
+    struct ScriptedUploadRemote {
+        ingest_script: Vec<u64>,
+        cas_script: Vec<u64>,
+        settle_before_finish: bool,
+        fail_ingestion: bool,
+        park_ingest: bool,
+        park_cas: bool,
+        /// The ingest stage leaves its block upload running past its return
+        /// (the parked session still writes when the handoff fails).
+        retain_block_past_ingest: bool,
+        /// The block upload left behind by a parked stage, settled later.
+        block_task: std::sync::Mutex<Option<BlockUpload>>,
+        /// What [`RemoteOps::settle_parked_ingest`] did: `Some("aborted")`
+        /// when the parked block upload was still writing, `Some("quiescent")`
+        /// when it was retained for reuse.
+        settled: std::sync::Mutex<Option<&'static str>>,
+        dispatched: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+        resume: Option<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<()>>>,
+    }
+
+    impl ScriptedUploadRemote {
+        fn new(ingest_script: Vec<u64>) -> Self {
+            Self {
+                ingest_script,
+                cas_script: Vec::new(),
+                settle_before_finish: true,
+                fail_ingestion: false,
+                park_ingest: false,
+                park_cas: false,
+                retain_block_past_ingest: false,
+                block_task: std::sync::Mutex::new(None),
+                settled: std::sync::Mutex::new(None),
+                dispatched: None,
+                resume: None,
+            }
+        }
+
+        fn block_inflight(&self) -> bool {
+            self.block_task
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|block| block.inflight())
+        }
+    }
+
+    /// One independently spawned block (xorb) upload: a real task that keeps
+    /// writing until the stage cancels and **joins** it — or the stage is
+    /// dropped, which aborts it (the vendored session patch's `Drop` does
+    /// the same) without waiting.
+    struct BlockUpload {
+        handle: Option<tokio::task::JoinHandle<()>>,
+        running: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl BlockUpload {
+        fn spawn() -> Self {
+            let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let flag = running.clone();
+            let handle = tokio::spawn(async move {
+                while flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            });
+            Self {
+                handle: Some(handle),
+                running,
+            }
+        }
+
+        fn inflight(&self) -> bool {
+            self.running.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        /// Cancel the task and **wait** for it to stop.
+        async fn abort_and_drain(mut self) {
+            self.running
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+    }
+
+    impl Drop for BlockUpload {
+        fn drop(&mut self) {
+            self.running
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    impl crate::sync::remote::RemoteOps for ScriptedUploadRemote {
+        type Reader = crate::sync::test_support::UnusedReader;
+        type Events = crate::sync::test_support::UnusedEvents;
+        type OrdinaryReader = crate::sync::test_support::UnusedOrdinaryRead;
+
+        fn event_source(&self) -> Result<Self::Events, RemoteError> {
+            panic!("unexpected event source in a scripted upload scenario")
+        }
+
+        async fn read_head(
+            &self,
+            _: &CancellationToken,
+        ) -> Result<Option<RemoteHead>, RemoteError> {
+            panic!("unexpected HEAD read in a scripted upload scenario")
+        }
+
+        async fn initialize(
+            &self,
+            _: PublicationCandidate,
+            _: &CancellationToken,
+        ) -> Result<InitOutcome, RemoteError> {
+            panic!("unexpected initialization in a scripted upload scenario")
+        }
+
+        async fn publish(
+            &self,
+            _: &RemoteHead,
+            _: PublicationCandidate,
+            _: &CancellationToken,
+        ) -> Result<PublishResult, RemoteError> {
+            panic!("unexpected publication in a scripted upload scenario")
+        }
+
+        async fn resolve_uncertain(
+            &self,
+            _: &PublicationCandidate,
+            _: Option<AncestryCursor>,
+            _: &CancellationToken,
+        ) -> Result<UncertainResolution, RemoteError> {
+            panic!("unexpected ancestry resolution in a scripted upload scenario")
+        }
+
+        async fn find_committed_operation(
+            &self,
+            _: CommitId,
+            _: OperationId,
+            _: &CancellationToken,
+        ) -> Result<Option<CommitId>, RemoteError> {
+            panic!("unexpected operation search in a scripted upload scenario")
+        }
+
+        async fn read_metadata(
+            &self,
+            _: MetadataRecord,
+            _: &CancellationToken,
+        ) -> Result<Bytes, RemoteError> {
+            panic!("unexpected metadata read in a scripted upload scenario")
+        }
+
+        async fn ingest_payload(
+            &self,
+            _: &StableSnapshot,
+            _: &CancellationToken,
+        ) -> Result<IngestionCheckpoint, RemoteError> {
+            panic!("this scenario drives the progress-carrying ingestion")
+        }
+
+        async fn ingest_payload_progress(
+            &self,
+            snapshot: &StableSnapshot,
+            progress: &crate::sync::remote::UploadProgress,
+            cancel: &CancellationToken,
+        ) -> Result<IngestionCheckpoint, RemoteError> {
+            // The stage carries a real block upload, spawned independently
+            // of this future exactly like the SDK's xorb tasks; tests watch
+            // it through `block_inflight`.
+            *self.block_task.lock().unwrap() = Some(BlockUpload::spawn());
+            if let Some(dispatched) = self.dispatched.as_ref() {
+                dispatched.send(()).expect("the test is listening");
+            }
+            if let Some(resume) = self.resume.as_ref() {
+                let _ = resume.lock().await.recv().await;
+            }
+            for sample in self.ingest_script.iter().copied() {
+                progress.acknowledge(sample);
+            }
+            if self.park_ingest {
+                // The stage runs until its cancellation, then cancels and
+                // JOINS its block upload before returning — the contract the
+                // failure path awaits before releasing the upload permit.
+                cancel.cancelled().await;
+                let block = self
+                    .block_task
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("the stage's block upload");
+                block.abort_and_drain().await;
+                return Err(RemoteError::Cancelled);
+            }
+            if self.settle_before_finish {
+                tokio::task::yield_now().await;
+            }
+            let block = self
+                .block_task
+                .lock()
+                .unwrap()
+                .take()
+                .expect("the stage's block upload");
+            if self.retain_block_past_ingest {
+                // A parked session whose block upload keeps writing past the
+                // handoff; the settle hook reaps it later.
+                *self.block_task.lock().unwrap() = Some(block);
+            } else {
+                block.abort_and_drain().await;
+            }
+            if self.fail_ingestion {
+                return Err(RemoteError::Transport);
+            }
+            Ok(IngestionCheckpoint {
+                target_key: format!("objects/{}", snapshot.upload_id),
+                xet_file_id: XetFileId::new(snapshot.sha256.to_string())
+                    .map_err(|_| RemoteError::InvalidResponse)?,
+                size: snapshot.size,
+                sha256: snapshot.sha256,
+                sdk_task_id: 1,
+            })
+        }
+
+        async fn settle_parked_ingest(&self, _: &StableSnapshot) {
+            // The trait contract: retain a parked session for reuse only
+            // when it is quiescent; a session still writing block uploads is
+            // aborted (and drained) instead.
+            let (outcome, stalled) = {
+                let mut parked = self.block_task.lock().unwrap();
+                match parked.as_ref() {
+                    Some(block) if block.inflight() => ("aborted", parked.take()),
+                    _ => ("quiescent", None),
+                }
+            };
+            if let Some(block) = stalled {
+                block.abort_and_drain().await;
+            }
+            *self.settled.lock().unwrap() = Some(outcome);
+        }
+
+        async fn commit_payload_cas(
+            &self,
+            snapshot: &StableSnapshot,
+            ingested: &IngestionCheckpoint,
+            cancel: &CancellationToken,
+        ) -> Result<CasCommitCheckpoint, RemoteError> {
+            self.commit_payload_cas_progress(snapshot, ingested, &Default::default(), cancel)
+                .await
+        }
+
+        async fn commit_payload_cas_progress(
+            &self,
+            _: &StableSnapshot,
+            ingested: &IngestionCheckpoint,
+            progress: &crate::sync::remote::UploadProgress,
+            cancel: &CancellationToken,
+        ) -> Result<CasCommitCheckpoint, RemoteError> {
+            for sample in self.cas_script.iter().copied() {
+                progress.acknowledge(sample);
+            }
+            if self.park_cas {
+                // The CAS stage runs until its cancellation and returns only
+                // after it — the failure path awaits that return.
+                cancel.cancelled().await;
+                return Err(RemoteError::Cancelled);
+            }
+            if self.settle_before_finish {
+                tokio::task::yield_now().await;
+            }
+            Ok(CasCommitCheckpoint {
+                target_key: ingested.target_key.clone(),
+                xet_file_id: ingested.xet_file_id.clone(),
+                size: ingested.size,
+                sha256: ingested.sha256,
+                sdk_task_id: ingested.sdk_task_id,
+            })
+        }
+
+        async fn bind_payload(
+            &self,
+            snapshot: &StableSnapshot,
+            committed: &CasCommitCheckpoint,
+            _: &CancellationToken,
+        ) -> Result<ObjectRef, RemoteError> {
+            Ok(ObjectRef {
+                key: PayloadKey::new(snapshot.upload_id),
+                sha256: snapshot.sha256,
+                size: snapshot.size,
+                xet_file_id: committed.xet_file_id.clone(),
+            })
+        }
+
+        async fn open_range(
+            &self,
+            _: &ObjectRef,
+            _: ByteRange,
+            _: &RangeCache,
+            _: &CancellationToken,
+        ) -> Result<Self::Reader, RemoteError> {
+            panic!("unexpected range open in a scripted upload scenario")
+        }
+
+        async fn probe_read(&self, _: &CancellationToken) -> Result<(), RemoteError> {
+            panic!("unexpected read probe in a scripted upload scenario")
+        }
+
+        async fn probe_write(&self, _: &CancellationToken) -> Result<(), RemoteError> {
+            panic!("unexpected write probe in a scripted upload scenario")
+        }
+
+        async fn list_ordinary(
+            &self,
+            _: Option<OrdinaryCursor>,
+            _: &CancellationToken,
+        ) -> Result<OrdinaryListing, RemoteError> {
+            panic!("unexpected ordinary listing in a scripted upload scenario")
+        }
+
+        async fn observe_ordinary(
+            &self,
+            _: &OrdinaryPath,
+            _: &CancellationToken,
+        ) -> Result<Option<OrdinaryObject>, RemoteError> {
+            panic!("unexpected ordinary observation in a scripted upload scenario")
+        }
+
+        async fn open_ordinary(
+            &self,
+            _: &OrdinaryPath,
+            _: &CancellationToken,
+        ) -> Result<Self::OrdinaryReader, RemoteError> {
+            panic!("unexpected ordinary read in a scripted upload scenario")
+        }
+
+        async fn write_ordinary(
+            &self,
+            _: &OrdinaryPath,
+            _: OrdinaryGuard,
+            _: &StableSnapshot,
+            _: &CancellationToken,
+        ) -> Result<OrdinaryWriteOutcome, RemoteError> {
+            panic!("unexpected ordinary write in a scripted upload scenario")
+        }
+
+        async fn read_sync_record(
+            &self,
+            _: &OrdinaryPath,
+            _: &CancellationToken,
+        ) -> Result<Option<SyncRecord>, RemoteError> {
+            panic!("unexpected sync-record read in a scripted upload scenario")
+        }
+
+        async fn write_sync_record(
+            &self,
+            _: &OrdinaryPath,
+            _: OrdinaryGuard,
+            _: Bytes,
+            _: &CancellationToken,
+        ) -> Result<OrdinaryWriteOutcome, RemoteError> {
+            panic!("unexpected sync-record write in a scripted upload scenario")
+        }
+    }
+
+    /// The bounded persist cadence: the first observation lands at once (the
+    /// durable reset), later ones only on step advances or a session
+    /// restart's backwards move, and the stage's final sample always lands
+    /// while unobserved silence stays absent.
+    #[test]
+    fn progress_samples_land_on_the_bounded_cadence() {
+        let mut persisted = None;
+        assert!(observe_sample(&mut persisted, 0), "the session start lands");
+        assert_eq!(persisted, Some(0));
+        assert!(
+            !observe_sample(&mut persisted, 2 * 1024 * 1024),
+            "a sub-step advance waits"
+        );
+        assert!(
+            observe_sample(&mut persisted, 8 * 1024 * 1024),
+            "a step advance lands"
+        );
+        assert!(
+            !observe_sample(&mut persisted, 8 * 1024 * 1024),
+            "no rewrite"
+        );
+        assert_eq!(persisted, Some(8 * 1024 * 1024));
+        assert!(
+            observe_sample(&mut persisted, 0),
+            "a restarted session's fresh count replaces the dead session's"
+        );
+        assert_eq!(persisted, Some(0));
+
+        assert!(
+            land_final_sample(&mut persisted, 10 * 1024 * 1024, true),
+            "the sub-step tail of the stage lands"
+        );
+        assert_eq!(persisted, Some(10 * 1024 * 1024));
+        assert!(
+            !land_final_sample(&mut persisted, 10 * 1024 * 1024, true),
+            "an already-landed final sample changes nothing"
+        );
+
+        // Sample presence is tracked independently of the value: an observed
+        // zero lands even when it races an immediate failure, and silence
+        // never turns into a zero.
+        let mut none = None;
+        assert!(!land_final_sample(&mut none, 0, false));
+        assert_eq!(none, None);
+        assert!(
+            land_final_sample(&mut none, 0, true),
+            "an observed zero lands"
+        );
+        assert_eq!(none, Some(0));
+    }
+
+    /// A failed journal write must cancel the live stage and **wait** for
+    /// its block uploads to stop before the failure unwinds: the state goes
+    /// down after the ingest dispatches and before its first report, the
+    /// persist fails, and the test proves the stage's real block-upload task
+    /// was cancelled and joined before the failure surfaced — never an
+    /// outer-future drop with SDK work left running.
+    #[tokio::test]
+    async fn a_failed_journal_write_cancels_and_drains_the_live_block_uploads() {
+        let fixture = connection_fixture().await;
+        let bytes = vec![7u8; 64 * 1024];
+        let entry = record_content_entry(&fixture, "abort.bin", &bytes).await;
+        let (dispatched_tx, mut dispatched_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resume_tx, resume_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut remote = ScriptedUploadRemote::new(vec![4 * 1024 * 1024]);
+        remote.park_ingest = true;
+        remote.dispatched = Some(dispatched_tx);
+        remote.resume = Some(tokio::sync::Mutex::new(resume_rx));
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let account = fixture.account.clone();
+        let root = fixture.root.clone();
+        let staging = fixture.directory.path().to_path_buf();
+        let plan_cache = crate::sync::plan::PlanCache::default();
+        let ctx = RoundContext {
+            state: &account,
+            remote: &remote,
+            connection: fixture.connection,
+            workspace: fixture.workspace,
+            root_item_id: fixture.root_item,
+            device_id: DeviceId::new(),
+            mode: ReconcileMode::Writable,
+            root: &root,
+            staging_dir: &staging,
+            recovery_dir: &staging,
+            scheduler: &scheduler,
+            echo: &echo,
+            plan_cache: &plan_cache,
+            cancel: &cancel,
+        };
+
+        let drive = async {
+            // The ingest is dispatched with its block upload already
+            // writing; the state goes down before its first report so the
+            // very first journal write of the stage fails.
+            assert_eq!(dispatched_rx.recv().await, Some(()));
+            assert!(
+                remote.block_inflight(),
+                "the stage's block upload is live at dispatch"
+            );
+            fixture.state.close().await.unwrap();
+            resume_tx.send(()).unwrap();
+        };
+        let upload = upload_entry(&ctx, &entry);
+        tokio::pin!(upload);
+        tokio::pin!(drive);
+        let outcome = tokio::select! {
+            biased;
+            result = &mut upload => Some(result),
+            _ = &mut drive => None,
+        };
+        let result = match outcome {
+            Some(result) => result,
+            None => upload.await,
+        };
+        assert!(
+            matches!(result, Err(PublishError::State(_))),
+            "the journal write fails the attempt: {result:?}"
+        );
+        assert!(
+            !remote.block_inflight(),
+            "the stage's block upload was cancelled AND joined before the failure returned"
+        );
+    }
+
+    /// The final observed sample of a stage always lands, even when it is
+    /// smaller than the persist step and its notification raced the stage's
+    /// completion in one poll.
+    #[tokio::test]
+    async fn the_final_observed_sample_lands_even_below_the_persist_step() {
+        let fixture = connection_fixture().await;
+        let bytes = vec![7u8; 64 * 1024];
+        let entry = record_content_entry(&fixture, "tail.bin", &bytes).await;
+        // The stage reports and completes in one poll (no settle): the
+        // notification can be missed entirely, and the tail is 16 KiB — far
+        // below the 4 MiB persist step.
+        let mut remote = ScriptedUploadRemote::new(vec![16 * 1024]);
+        remote.settle_before_finish = false;
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let ctx = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        upload_entry(&ctx, &entry).await.unwrap();
+        let journal = load_journal(&fixture.account, fixture.connection, entry.operation_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            journal.send_progress_bytes(),
+            Some(16 * 1024),
+            "the sub-step tail of the ingestion stage lands"
+        );
+        assert_eq!(journal.durable_completed_bytes(), bytes.len() as u64);
+        fixture.state.close().await.unwrap();
+    }
+
+    /// The CAS interval is real processing time: its observed samples land
+    /// durably while the commit is still in flight, and durable completion
+    /// stays zero until the commit returns.
+    #[tokio::test]
+    async fn cas_interval_movement_persists_while_durable_completion_waits() {
+        let fixture = connection_fixture().await;
+        let bytes = vec![7u8; 8 * 1024 * 1024];
+        let entry = record_content_entry(&fixture, "cas.bin", &bytes).await;
+        let mut remote = ScriptedUploadRemote::new(vec![2 * 1024 * 1024]);
+        remote.cas_script = vec![8 * 1024 * 1024];
+        remote.park_cas = true;
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let ctx = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+
+        let observe = async {
+            // While the CAS commit is parked in flight, its movement is
+            // already durable journal progress — and nothing is completed.
+            for _ in 0..2_000 {
+                let journal =
+                    load_journal(&fixture.account, fixture.connection, entry.operation_id)
+                        .await
+                        .unwrap();
+                if journal.send_progress_bytes() == Some(8 * 1024 * 1024) {
+                    assert_eq!(
+                        journal.durable_completed_bytes(),
+                        0,
+                        "the CAS boundary alone completes the payload durably"
+                    );
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            panic!("the CAS interval's observed sample never landed");
+        };
+        let upload = upload_entry(&ctx, &entry);
+        tokio::pin!(upload);
+        tokio::pin!(observe);
+        let outcome = tokio::select! {
+            biased;
+            result = &mut upload => Some(result),
+            _ = &mut observe => None,
+        };
+        assert!(
+            outcome.is_none(),
+            "the upload stays in its CAS interval while the progress is observed"
+        );
+    }
+
+    /// Retry estimate semantics: a genuinely new attempt persists its reset
+    /// (a stale count from a dead attempt cannot survive it, even while the
+    /// new attempt stalls), and a silent reused session preserves the count
+    /// instead of erasing it.
+    #[tokio::test]
+    async fn a_fresh_attempt_persists_its_reset_and_reuse_preserves_the_count() {
+        let fixture = connection_fixture().await;
+        let bytes = vec![7u8; 64 * 1024];
+        let recorded = record_content_entry(&fixture, "retry.bin", &bytes).await;
+        // Every retry drives the durable entry as it stands after the
+        // previous attempt, never a stale snapshot of it.
+        let entry = || async {
+            fixture
+                .account
+                .outbox_entry(fixture.connection, recorded.operation_id)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+
+        // Attempt one observes movement and dies before its ingestion
+        // boundary: the journal keeps the observed count.
+        let mut first = ScriptedUploadRemote::new(vec![48 * 1024]);
+        first.fail_ingestion = true;
+        let ctx = round_context(&fixture, &first, &scheduler, &cancel, &echo);
+        assert!(upload_entry(&ctx, &entry().await).await.is_err());
+        let journal = load_journal(&fixture.account, fixture.connection, recorded.operation_id)
+            .await
+            .unwrap();
+        assert_eq!(journal.send_progress_bytes(), Some(48 * 1024));
+
+        // A genuinely new attempt starts its session at `0`: that reset
+        // lands durably before the attempt stalls, so a restart can never
+        // resurrect the dead attempt's count.
+        let mut second = ScriptedUploadRemote::new(vec![0]);
+        second.park_ingest = true;
+        let ctx = round_context(&fixture, &second, &scheduler, &cancel, &echo);
+        let observe = async {
+            for _ in 0..2_000 {
+                let journal =
+                    load_journal(&fixture.account, fixture.connection, recorded.operation_id)
+                        .await
+                        .unwrap();
+                if journal.send_progress_bytes() == Some(0) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            panic!("the fresh attempt's reset never landed durably");
+        };
+        let stalled_entry = entry().await;
+        let upload = upload_entry(&ctx, &stalled_entry);
+        tokio::pin!(upload);
+        tokio::pin!(observe);
+        let outcome = tokio::select! {
+            biased;
+            result = &mut upload => Some(result),
+            _ = &mut observe => None,
+        };
+        assert!(
+            outcome.is_none(),
+            "the new attempt is still stalled when its reset is observed"
+        );
+
+        // Re-seed a preserved count the same way, then a reused session —
+        // one that reports nothing because the movement was the earlier
+        // session's — completes the payload without erasing the count.
+        let mut reseed = ScriptedUploadRemote::new(vec![48 * 1024]);
+        reseed.fail_ingestion = true;
+        let ctx = round_context(&fixture, &reseed, &scheduler, &cancel, &echo);
+        assert!(upload_entry(&ctx, &entry().await).await.is_err());
+        let journal = load_journal(&fixture.account, fixture.connection, recorded.operation_id)
+            .await
+            .unwrap();
+        assert_eq!(journal.send_progress_bytes(), Some(48 * 1024));
+        let reused = ScriptedUploadRemote::new(Vec::new());
+        let ctx = round_context(&fixture, &reused, &scheduler, &cancel, &echo);
+        upload_entry(&ctx, &entry().await).await.unwrap();
+        let journal = load_journal(&fixture.account, fixture.connection, recorded.operation_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            journal.send_progress_bytes(),
+            Some(48 * 1024),
+            "a silent reused session preserves the observed count instead of erasing it"
+        );
+        assert_eq!(journal.durable_completed_bytes(), bytes.len() as u64);
+    }
+
+    /// A failed checkpoint handoff settles the parked session: one still
+    /// writing block uploads is aborted (and drained) instead of being
+    /// retained, and only a quiescent one — nothing of it still writing —
+    /// stays parked for reuse.
+    #[tokio::test]
+    async fn a_failed_checkpoint_handoff_settles_the_parked_session() {
+        for retain_block in [true, false] {
+            let fixture = connection_fixture().await;
+            let bytes = vec![7u8; 64 * 1024];
+            let entry = record_content_entry(&fixture, "settle.bin", &bytes).await;
+            // A silent ingest (it observes nothing) leaves exactly one
+            // journal write to fail: the checkpoint handoff itself.
+            let mut remote = ScriptedUploadRemote::new(Vec::new());
+            remote.retain_block_past_ingest = retain_block;
+            let (dispatched_tx, mut dispatched_rx) = tokio::sync::mpsc::unbounded_channel();
+            remote.dispatched = Some(dispatched_tx);
+            let scheduler = crate::scheduler::Scheduler::new(Default::default());
+            let cancel = CancellationToken::new();
+            let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+            let account = fixture.account.clone();
+            let root = fixture.root.clone();
+            let staging = fixture.directory.path().to_path_buf();
+            let plan_cache = crate::sync::plan::PlanCache::default();
+            let ctx = RoundContext {
+                state: &account,
+                remote: &remote,
+                connection: fixture.connection,
+                workspace: fixture.workspace,
+                root_item_id: fixture.root_item,
+                device_id: DeviceId::new(),
+                mode: ReconcileMode::Writable,
+                root: &root,
+                staging_dir: &staging,
+                recovery_dir: &staging,
+                scheduler: &scheduler,
+                echo: &echo,
+                plan_cache: &plan_cache,
+                cancel: &cancel,
+            };
+            let drive = async {
+                // The state goes down after the stage dispatches and before
+                // its checkpoint is saved.
+                assert_eq!(dispatched_rx.recv().await, Some(()));
+                fixture.state.close().await.unwrap();
+            };
+            let upload = upload_entry(&ctx, &entry);
+            tokio::pin!(upload);
+            tokio::pin!(drive);
+            let outcome = tokio::select! {
+                biased;
+                result = &mut upload => Some(result),
+                _ = &mut drive => None,
+            };
+            let result = match outcome {
+                Some(result) => result,
+                None => upload.await,
+            };
+            assert!(
+                matches!(result, Err(PublishError::State(_))),
+                "the checkpoint handoff fails the attempt: {result:?}"
+            );
+            if retain_block {
+                assert_eq!(
+                    *remote.settled.lock().unwrap(),
+                    Some("aborted"),
+                    "a parked session still writing block uploads is not retained"
+                );
+                assert!(
+                    !remote.block_inflight(),
+                    "the parked block upload was cancelled and joined by the settle"
+                );
+            } else {
+                assert_eq!(
+                    *remote.settled.lock().unwrap(),
+                    Some("quiescent"),
+                    "a quiescent parked session is retained for reuse"
+                );
+            }
+        }
     }
 
     /// Captures a newer edit of an already observed item through the same
@@ -9569,16 +12153,18 @@ mod tests {
         // names the unchanged head a seal would have to target.
         finish_remote_application(
             &context,
-            &[],
-            &retry,
-            &sources.remote,
-            RemoteViewKey {
-                connection: fixture.connection,
-                workspace: fixture.workspace,
-                commit: head.head.commit_id,
-                catalog_root: CatalogRoot::from_digest(Sha256Digest::of(b"never-sealed")),
+            RemoteApplication {
+                entries: &[],
+                planned: &retry,
+                committed: &sources.remote,
+                key: RemoteViewKey {
+                    connection: fixture.connection,
+                    workspace: fixture.workspace,
+                    commit: head.head.commit_id,
+                    catalog_root: CatalogRoot::from_digest(Sha256Digest::of(b"never-sealed")),
+                },
+                head: &head,
             },
-            &head,
             &mut outcome,
             &std::collections::BTreeMap::new(),
         )
@@ -9929,9 +12515,16 @@ mod tests {
             &[published_entry],
             &second,
             &second_sources.remote,
+            &ordinary_work::apply_ops(
+                &second_sources.remote,
+                &batch.remote_ops,
+                &second.plan.versions,
+            )
+            .unwrap(),
             &head,
             &batch,
             committed,
+            &RecoveredMarks::default(),
             &mut second_outcome,
         )
         .await
@@ -10694,7 +13287,7 @@ mod tests {
             OperationId::new(),
         );
         let (metadata, _catalog_root, mut head) =
-            committed_catalog(fixture.workspace, initial, &[root.clone()]).await;
+            committed_catalog(fixture.workspace, initial, std::slice::from_ref(&root)).await;
         head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
         remote.serve_catalog(head, metadata);
         record_common_bases(&fixture.account, fixture.connection, initial, &[root])
@@ -10967,7 +13560,6 @@ mod tests {
         // Reopen with a cold plan cache. The only active row is now
         // LocalApplyPending, and it must still reconstruct the candidate's
         // peer-content action before the applied base can advance.
-        drop(context);
         let account_key = fixture.account.account_key();
         fixture.state.close().await.unwrap();
         fixture.state = hfdrive_state::StateStore::open(hfdrive_state::StatePaths::new(
@@ -11424,7 +14016,7 @@ mod tests {
             OperationId::new(),
         );
         let (metadata, _, mut head) =
-            committed_catalog(fixture.workspace, initial, &[root.clone()]).await;
+            committed_catalog(fixture.workspace, initial, std::slice::from_ref(&root)).await;
         head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
         remote.serve_catalog(head, metadata);
         record_common_bases(&fixture.account, fixture.connection, initial, &[root])
@@ -11484,7 +14076,6 @@ mod tests {
             .unwrap();
         let create_bundle = create_parked.candidate_head_json.clone().unwrap();
         let create_etag = create_parked.expected_etag.clone().unwrap();
-        drop(context);
         let account_key = fixture.account.account_key();
         fixture.state.close().await.unwrap();
         fixture.state = hfdrive_state::StateStore::open(hfdrive_state::StatePaths::new(
@@ -11560,7 +14151,6 @@ mod tests {
                 .state,
             OutboxState::PublishUnknown
         );
-        drop(context);
         let account_key = fixture.account.account_key();
         fixture.state.close().await.unwrap();
         fixture.state = hfdrive_state::StateStore::open(hfdrive_state::StatePaths::new(
@@ -11636,6 +14226,275 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capture_retired_by_newer_group_is_not_replayed_by_older_group() {
+        let fixture = connection_fixture().await;
+        let remote = MemoryRemote::new(16, 4);
+        let initial = CommitId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            OperationId::new(),
+        );
+        let (metadata, _, mut head) =
+            committed_catalog(fixture.workspace, initial, std::slice::from_ref(&root)).await;
+        head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+        remote.serve_catalog(head, metadata);
+        record_common_bases(&fixture.account, fixture.connection, initial, &[root])
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+            .await
+            .unwrap();
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        let (item, older_operation, older_version) =
+            stage_new_file(&fixture, &context, initial, "grouped.txt", b"older").await;
+        remote.script_landed_ambiguous_publication();
+        run_round(&context, true).await.unwrap();
+        let older_candidate = remote.published_candidates().remove(0);
+        let older_group = vec![
+            fixture
+                .account
+                .outbox_entry(fixture.connection, older_operation)
+                .await
+                .unwrap()
+                .unwrap(),
+        ];
+        assert_eq!(older_group[0].state, OutboxState::PublishUnknown);
+
+        let (newer_operation, newer_version) =
+            stage_content_edit(&fixture, &context, item, initial, "grouped.txt", b"newer").await;
+        let newer_entry = fixture
+            .account
+            .outbox_entry(fixture.connection, newer_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        let newer_record = ItemRecord {
+            item_id: item,
+            parent_id: Some(fixture.root_item),
+            name: "grouped.txt".to_owned(),
+            kind: ItemKind::File,
+            item_revision: newer_operation,
+            content_version_id: Some(newer_version),
+            deleted: false,
+            content_operation: newer_operation,
+            location_operation: older_operation,
+            deletion_operation: None,
+        };
+        let operation = hfdrive_core::reconcile::RemoteOp {
+            record: newer_record,
+            change: format::ChangeKind::Content,
+            old_revision: Some(older_operation),
+        };
+        let mut planned = planned_round(fixture.workspace, vec![operation]);
+        planned
+            .plan
+            .versions
+            .push(hfdrive_core::reconcile::PlannedVersion {
+                version_id: newer_version,
+                object: newer_entry.object_ref.clone().unwrap(),
+                display: hfdrive_core::format::DisplayMetadata {
+                    name: "grouped.txt".to_owned(),
+                    modified_at: "2026-12-07T00:00:00Z".to_owned(),
+                },
+            });
+        planned.plan.changes = vec![format::ItemChange {
+            item_id: item,
+            change: format::ChangeKind::Content,
+            old_revision: Some(older_operation),
+            new_revision: newer_operation,
+        }];
+        let (newer_candidate, newer_bundle) = build_candidate(
+            &context,
+            &RemoteHead {
+                head: older_candidate.head.clone(),
+                etag: None,
+            },
+            &planned.plan.remote_ops,
+            &planned.plan.changes,
+            &planned.plan,
+        )
+        .await
+        .unwrap();
+        remote.land_candidate(&newer_candidate);
+        for transition in [
+            OutboxTransition::MetadataReady {
+                candidate_commit: newer_candidate.commit.commit_id,
+                candidate_head_json: to_json(&newer_bundle).unwrap(),
+                expected_etag: "\"newer\"".to_owned(),
+            },
+            OutboxTransition::PublishUnknown {
+                retry_class: RetryClass::None,
+                next_attempt_at_ms: None,
+            },
+        ] {
+            fixture
+                .account
+                .transition_outbox(fixture.connection, newer_operation, transition)
+                .await
+                .unwrap();
+        }
+        let newer_group = vec![
+            fixture
+                .account
+                .outbox_entry(fixture.connection, newer_operation)
+                .await
+                .unwrap()
+                .unwrap(),
+        ];
+        MARK_TARGET.with(|expected| {
+            assert!(
+                expected
+                    .borrow_mut()
+                    .replace((
+                        fixture.root.join("grouped.txt"),
+                        apply::file_identity(fixture.workspace, item, newer_version),
+                    ))
+                    .is_none()
+            );
+        });
+        let mut outcome = RoundOutcome::default();
+        let mut recovered = HashMap::new();
+        let mut marks = RecoveredMarks::new();
+        let mut commands = Vec::new();
+        let mut replanned = Vec::new();
+        let mut retired_ops = std::collections::HashSet::new();
+        let mut recovery = RecoveryState {
+            recovered: &mut recovered,
+            recovered_marks: &mut marks,
+            recovered_commands: &mut commands,
+            retired_ops: &mut retired_ops,
+        };
+        // B's group settles first and retires A. The already-loaded A group is
+        // processed afterwards, exactly the cross-group crash/interleaving
+        // that used to attempt an illegal Complete -> Published transition.
+        settle_committed_group(
+            &context,
+            &newer_group,
+            newer_candidate.commit.commit_id,
+            &mut outcome,
+            &mut replanned,
+            &mut recovery,
+        )
+        .await
+        .unwrap();
+        assert!(recovery.retired_ops.contains(&older_operation));
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, older_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete
+        );
+        let published_before = outcome.published_operations.len();
+        settle_committed_group(
+            &context,
+            &older_group,
+            older_candidate.commit.commit_id,
+            &mut outcome,
+            &mut replanned,
+            &mut recovery,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.published_operations.len(), published_before);
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, older_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete,
+            "A stays retired when its stale group is loaded later"
+        );
+        assert!(
+            marks.contains_key(&newer_operation),
+            "B keeps its deferred conversion receipt while A stays retired"
+        );
+        assert_eq!(
+            recovered
+                .get(&item)
+                .and_then(|recovered| recovered.state.content_version_id),
+            Some(newer_version),
+            "the wholly retired A group never replaces B's reconstructed evidence"
+        );
+        let older_record = item_record(
+            item,
+            Some(fixture.root_item),
+            "grouped.txt",
+            ItemKind::File,
+            Some(older_version),
+            older_operation,
+        );
+        let older_state = hfdrive_core::reconcile::ItemState::from_record(
+            &older_record,
+            Some(hfdrive_core::storage::Sha256Digest::of(b"older")),
+            Some(5),
+        )
+        .unwrap();
+        let base_root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            OperationId::new(),
+        );
+        let base = Arc::new(CatalogView::new(vec![item_state(&base_root), older_state]).unwrap());
+        let reconstructed = plan::recovered_candidate_base(base, &recovered).unwrap();
+        assert_eq!(
+            reconstructed
+                .get(item)
+                .and_then(|state| state.content_version_id),
+            Some(newer_version),
+            "the temporary local base is B, never the retired A payload"
+        );
+        let remote_view = Arc::new(
+            committed_candidate_view(&context, &newer_group[0], newer_candidate.commit.commit_id)
+                .await
+                .unwrap(),
+        );
+        let intents = plan::build_local_intents(&replanned, &reconstructed, &remote_view);
+        let sources = plan::PlanSources {
+            base: reconstructed,
+            remote: remote_view,
+            intents,
+        };
+        let next = plan::plan_round(
+            &fixture.account,
+            fixture.connection,
+            fixture.workspace,
+            ReconcileMode::Writable,
+            &sources,
+        )
+        .await
+        .unwrap();
+        assert!(
+            next.plan.local_actions.is_empty(),
+            "no A-to-B placeholder update is scheduled against the current B content: {:?}",
+            next.plan.local_actions
+        );
+        MARK_TARGET.with(|expected| {
+            expected.borrow_mut().take();
+        });
+        assert_ne!(older_version, newer_version);
+        fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn landed_create_delete_reopen_closes_capture_without_materializing() {
         let mut fixture = connection_fixture().await;
         let remote = MemoryRemote::new(16, 4);
@@ -11649,7 +14508,7 @@ mod tests {
             OperationId::new(),
         );
         let (metadata, _, mut head) =
-            committed_catalog(fixture.workspace, initial, &[root.clone()]).await;
+            committed_catalog(fixture.workspace, initial, std::slice::from_ref(&root)).await;
         head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
         remote.serve_catalog(head, metadata);
         record_common_bases(&fixture.account, fixture.connection, initial, &[root])
@@ -11712,7 +14571,6 @@ mod tests {
             );
         }
 
-        drop(context);
         let account_key = fixture.account.account_key();
         fixture.state.close().await.unwrap();
         fixture.state = hfdrive_state::StateStore::open(hfdrive_state::StatePaths::new(
@@ -11791,7 +14649,7 @@ mod tests {
             OperationId::new(),
         );
         let (metadata, _, mut head) =
-            committed_catalog(fixture.workspace, initial, &[root.clone()]).await;
+            committed_catalog(fixture.workspace, initial, std::slice::from_ref(&root)).await;
         head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
         remote.serve_catalog(head, metadata);
         record_common_bases(&fixture.account, fixture.connection, initial, &[root])
@@ -12817,6 +15675,7 @@ mod tests {
                     item,
                     candidate,
                     deferred_conversion,
+                    mark_refused: false,
                 },
             )]);
             MARK_TARGET.with(|expected| {
@@ -12834,16 +15693,18 @@ mod tests {
 
             finish_remote_application(
                 &context,
-                &[],
-                &planned,
-                &committed,
-                RemoteViewKey {
-                    connection: fixture.connection,
-                    workspace: fixture.workspace,
-                    commit: current_commit,
-                    catalog_root,
+                RemoteApplication {
+                    entries: &[],
+                    planned: &planned,
+                    committed: &committed,
+                    key: RemoteViewKey {
+                        connection: fixture.connection,
+                        workspace: fixture.workspace,
+                        commit: current_commit,
+                        catalog_root,
+                    },
+                    head: &head,
                 },
-                &head,
                 &mut RoundOutcome::default(),
                 &marks,
             )
@@ -13318,6 +16179,7 @@ mod tests {
                 item: copy,
                 candidate: Arc::new(committed.clone()),
                 deferred_conversion: true,
+                mark_refused: false,
             },
         )]);
         let mut ids = Vec::new();
@@ -14511,7 +17373,7 @@ mod tests {
             OperationId::new(),
         );
         let (metadata, _, mut head) =
-            committed_catalog(fixture.workspace, initial, &[root.clone()]).await;
+            committed_catalog(fixture.workspace, initial, std::slice::from_ref(&root)).await;
         head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
         remote.serve_catalog(head, metadata);
         record_common_bases(&fixture.account, fixture.connection, initial, &[root])
@@ -14663,7 +17525,7 @@ mod tests {
             OperationId::new(),
         );
         let (metadata, _, mut head) =
-            committed_catalog(fixture.workspace, initial, &[root.clone()]).await;
+            committed_catalog(fixture.workspace, initial, std::slice::from_ref(&root)).await;
         head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
         remote.serve_catalog(head, metadata);
         record_common_bases(&fixture.account, fixture.connection, initial, &[root])
@@ -14677,7 +17539,6 @@ mod tests {
         let scheduler = crate::scheduler::Scheduler::new(Default::default());
         let cancel = CancellationToken::new();
         let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
-        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
         let item = ItemId::new();
         let operation = OperationId::new();
         let version = VersionId::new();
@@ -14805,7 +17666,6 @@ mod tests {
             .await
             .unwrap();
 
-        drop(context);
         let account_key = fixture.account.account_key();
         fixture.state.close().await.unwrap();
         fixture.state = hfdrive_state::StateStore::open(hfdrive_state::StatePaths::new(
@@ -15309,7 +18169,7 @@ mod tests {
             OperationId::new(),
         );
         let (metadata, _catalog_root, mut head) =
-            committed_catalog(fixture.workspace, initial, &[root.clone()]).await;
+            committed_catalog(fixture.workspace, initial, std::slice::from_ref(&root)).await;
         head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
         remote.serve_catalog(head, metadata);
         record_common_bases(&fixture.account, fixture.connection, initial, &[root])
@@ -15440,7 +18300,7 @@ mod tests {
             OperationId::new(),
         );
         let (metadata, _, mut head) =
-            committed_catalog(fixture.workspace, initial, &[root.clone()]).await;
+            committed_catalog(fixture.workspace, initial, std::slice::from_ref(&root)).await;
         head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
         remote.serve_catalog(head, metadata);
         record_common_bases(&fixture.account, fixture.connection, initial, &[root])
@@ -15928,7 +18788,7 @@ mod tests {
             OperationId::new(),
         );
         let (metadata, _catalog_root, mut head) =
-            committed_catalog(fixture.workspace, initial, &[root.clone()]).await;
+            committed_catalog(fixture.workspace, initial, std::slice::from_ref(&root)).await;
         head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
         remote.serve_catalog(head, metadata);
         record_common_bases(&fixture.account, fixture.connection, initial, &[root])
@@ -16029,6 +18889,5378 @@ mod tests {
         fixture.state.close().await.unwrap();
     }
 
+    /// A peer-committed content edit wins the race against a captured local
+    /// edit whose placeholder carries the pending not-in-sync stamp. Core's
+    /// in-place replacement can never pass its `VERIFY_IN_SYNC` guard on that
+    /// stamp, so the guarded move transfers the capture to its conflict-copy
+    /// identity **before** the peer winner is materialized at the vacated
+    /// path. Every user byte travels with the moved file, the moved
+    /// placeholder is marked in-sync under the copy owner, and the settled
+    /// work never loops.
+    #[tokio::test]
+    async fn pending_capture_moves_to_its_conflict_copy_before_the_peer_winner_materializes() {
+        for (interrupt_after_local_apply, rename_before_round) in
+            [(false, false), (true, false), (false, true)]
+        {
+            let fixture = connection_fixture().await;
+            let remote = MemoryRemote::new(16, 4);
+            let initial = CommitId::new();
+            let base_revision = OperationId::new();
+            let root = item_record(
+                fixture.root_item,
+                None,
+                "",
+                ItemKind::Directory,
+                None,
+                base_revision,
+            );
+            let base_version = VersionId::new();
+            let base_bytes = b"base";
+            let item = ItemId::new();
+            let file = item_record(
+                item,
+                Some(fixture.root_item),
+                "same.txt",
+                ItemKind::File,
+                Some(base_version),
+                base_revision,
+            );
+            let peer_commit = CommitId::new();
+            let peer_revision = OperationId::new();
+            let peer_version = VersionId::new();
+            let peer_bytes = b"peer-winner";
+            let peer_file = ItemRecord {
+                item_revision: peer_revision,
+                content_version_id: Some(peer_version),
+                content_operation: peer_revision,
+                ..file.clone()
+            };
+            let (mut metadata, _catalog_root, mut head) = committed_catalog(
+                fixture.workspace,
+                peer_commit,
+                &[root.clone(), peer_file.clone()],
+            )
+            .await;
+            metadata.push((
+                MetadataRecord::Version(base_version),
+                version_content_metadata(fixture.workspace, base_version, base_bytes),
+            ));
+            let peer_body = version_content_metadata(fixture.workspace, peer_version, peer_bytes);
+            let peer_object = format::from_version_bytes(&peer_body).unwrap().object_key;
+            for (record, body) in &mut metadata {
+                match record {
+                    MetadataRecord::Version(version) if *version == peer_version => {
+                        *body = peer_body.clone()
+                    }
+                    MetadataRecord::Commit(commit) if *commit == peer_commit => {
+                        let mut committed = format::from_commit_bytes(body).unwrap();
+                        committed.parent_commit_id = Some(initial);
+                        committed.operation_ids = vec![peer_revision];
+                        committed.changes = vec![format::ItemChange {
+                            item_id: item,
+                            change: format::ChangeKind::Content,
+                            old_revision: Some(base_revision),
+                            new_revision: peer_revision,
+                        }];
+                        *body = format::to_commit_bytes(&committed).unwrap().into();
+                    }
+                    _ => {}
+                }
+            }
+            remote.seed_payload(peer_object, peer_bytes);
+            remote.seed("same.txt", peer_bytes, Some("2026-12-04T00:00:00Z"));
+            head.etag =
+                Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+            remote.serve_catalog(head, metadata);
+            let stored_connection = fixture
+                .account
+                .get_connection(fixture.connection)
+                .await
+                .unwrap()
+                .unwrap();
+            let binding = ordinary_agreement::binding(
+                stored_connection.binding.bucket.owner_id,
+                stored_connection.binding.bucket.bucket_id,
+                fixture.workspace,
+                fixture.root_item,
+            );
+            remote.seed_present_agreement(
+                &hfdrive_core::storage::OrdinaryPath::new("same.txt".to_owned()).unwrap(),
+                binding,
+                item,
+                peer_version,
+                peer_revision,
+            );
+            record_common_bases(
+                &fixture.account,
+                fixture.connection,
+                initial,
+                &[root, file.clone()],
+            )
+            .await
+            .unwrap();
+            let base_state = hfdrive_core::reconcile::ItemState::from_record(
+                &file,
+                Some(hfdrive_core::storage::Sha256Digest::of(base_bytes)),
+                Some(base_bytes.len() as u64),
+            )
+            .unwrap();
+            fixture
+                .account
+                .upsert_item(plan::target_registry_item(
+                    fixture.connection,
+                    &base_state,
+                    &[],
+                ))
+                .await
+                .unwrap();
+            fixture
+                .account
+                .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+                .await
+                .unwrap();
+
+            // The captured local edit: its pending stamp left the placeholder
+            // not-in-sync, so an in-place replacement update could never pass.
+            let local_bytes = b"local-capture";
+            std::fs::write(fixture.root.join("same.txt"), local_bytes).unwrap();
+            let live = hfdrive_windows::filesystem::volume::query_file_state(
+                &fixture.root.join("same.txt"),
+            )
+            .unwrap();
+            let observation = fixture
+                .account
+                .bump_observation(
+                    fixture.connection,
+                    item,
+                    live.usn.and_then(|usn| u64::try_from(usn).ok()),
+                )
+                .await
+                .unwrap();
+            // A durable local operation sorts above every UUIDv4 ordinary
+            // operation, so the peer's content side deterministically wins.
+            let local_operation = OperationId::from_uuid(uuid::Uuid::from_u128(u128::MAX)).unwrap();
+            let local_version = VersionId::new();
+            let base_json = fixture
+                .account
+                .get_common_base(fixture.connection, item, initial)
+                .await
+                .unwrap()
+                .map(|row| row.item_json);
+            let entry = intent_entry(
+                fixture.connection,
+                local_operation,
+                Some(item),
+                Some(initial),
+                base_json,
+                observation.generation,
+                &SyncIntent::Content {
+                    item_id: *item.as_uuid(),
+                    content: PendingContent {
+                        upload_id: *UploadId::new().as_uuid(),
+                        version_id: *local_version.as_uuid(),
+                        modified_at: "2026-12-04T00:00:01Z".to_owned(),
+                    },
+                },
+            )
+            .unwrap();
+            fixture
+                .account
+                .record_observed_work(None, entry, None)
+                .await
+                .unwrap();
+
+            let scheduler = crate::scheduler::Scheduler::new(Default::default());
+            let cancel = CancellationToken::new();
+            let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+            let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+            let entry = fixture
+                .account
+                .outbox_entry(fixture.connection, local_operation)
+                .await
+                .unwrap()
+                .unwrap();
+            upload_entry(&context, &entry).await.unwrap();
+
+            let mut move_operation = None;
+            let mut moved_pre_transfer_usn = None;
+            if rename_before_round {
+                std::fs::rename(
+                    fixture.root.join("same.txt"),
+                    fixture.root.join("moved.txt"),
+                )
+                .unwrap();
+                let moved = hfdrive_windows::filesystem::volume::query_file_state(
+                    &fixture.root.join("moved.txt"),
+                )
+                .unwrap();
+                moved_pre_transfer_usn = moved.usn.and_then(|usn| u64::try_from(usn).ok());
+                let observation = fixture
+                    .account
+                    .bump_observation(fixture.connection, item, moved_pre_transfer_usn)
+                    .await
+                    .unwrap();
+                let operation =
+                    OperationId::from_uuid(uuid::Uuid::from_u128(u128::MAX - 1)).unwrap();
+                let base_json = fixture
+                    .account
+                    .get_common_base(fixture.connection, item, initial)
+                    .await
+                    .unwrap()
+                    .map(|row| row.item_json);
+                let entry = intent_entry(
+                    fixture.connection,
+                    operation,
+                    Some(item),
+                    Some(initial),
+                    base_json,
+                    observation.generation,
+                    &SyncIntent::Move {
+                        item_id: *item.as_uuid(),
+                        parent_id: *fixture.root_item.as_uuid(),
+                        name: "moved.txt".to_owned(),
+                    },
+                )
+                .unwrap();
+                fixture
+                    .account
+                    .record_observed_work(None, entry, None)
+                    .await
+                    .unwrap();
+                move_operation = Some(operation);
+            }
+            let contested_name = if rename_before_round {
+                "moved.txt"
+            } else {
+                "same.txt"
+            };
+
+            // The deterministic conflict identities name the preserved copy and
+            // its exact conflict name before the round runs.
+            let ident = hfdrive_core::reconcile::conflict_identity(
+                fixture.workspace,
+                hfdrive_core::reconcile::ConflictKind::ContentDivergence,
+                &[item],
+                &[local_operation, peer_revision],
+            );
+            let copy = ident.copy_item_id;
+            let conflict_name =
+                hfdrive_core::reconcile::conflict_name(contested_name, ident.conflict_id);
+            MARK_TARGET.with(|expected| {
+                assert!(
+                    expected
+                        .borrow_mut()
+                        .replace((
+                            fixture.root.join(&conflict_name),
+                            apply::file_identity(fixture.workspace, copy, local_version),
+                        ))
+                        .is_none()
+                );
+            });
+            CREATE_TARGET.with(|expectation| {
+                assert!(expectation.borrow_mut().is_empty());
+                expectation.borrow_mut().push(ExpectedCreation {
+                    base: fixture.root.clone(),
+                    workspace: fixture.workspace,
+                    size: peer_bytes.len() as u64,
+                    directory: false,
+                    identity: Some(apply::file_identity(fixture.workspace, item, peer_version)),
+                });
+            });
+            remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+
+            if interrupt_after_local_apply {
+                FAIL_PUBLICATION_MARK.with(|fail| fail.set(true));
+                let interrupted = run_round(&context, true).await;
+                assert!(
+                    matches!(
+                        interrupted,
+                        Err(PublishError::LocalApply(
+                            "the publication conversion was interrupted"
+                        ))
+                    ),
+                    "the crash follows the loser move and peer placeholder creation"
+                );
+                assert_eq!(
+                    std::fs::read(fixture.root.join(&conflict_name)).unwrap(),
+                    local_bytes
+                );
+                assert!(
+                    std::fs::read(fixture.root.join(contested_name))
+                        .unwrap()
+                        .is_empty(),
+                    "the peer placeholder already occupies the vacated source"
+                );
+                assert!(CREATED_PLACEHOLDERS.with(|created| {
+                    created.borrow().iter().any(|(name, identity)| {
+                        name == contested_name
+                            && *identity
+                                == apply::file_identity(fixture.workspace, item, peer_version)
+                    })
+                }));
+                let source_now = hfdrive_windows::filesystem::volume::query_file_state(
+                    &fixture.root.join(contested_name),
+                )
+                .unwrap();
+                assert_ne!(source_now.identity.file_id, live.identity.file_id);
+                let actions = fixture
+                    .account
+                    .list_local_actions(fixture.connection, None)
+                    .await
+                    .unwrap();
+                assert!(actions.iter().any(|action| {
+                    action.kind == StateActionKind::Rename
+                        && action.state == LocalActionState::Applied
+                }));
+                assert!(actions.iter().any(|action| {
+                    action.kind == StateActionKind::CreatePlaceholder
+                        && action.state == LocalActionState::Applied
+                }));
+                // Reopen with no live capture source. The Applied rename receipt
+                // and the moved destination are the binding evidence; recovery
+                // must retain that receipt and still mark the copy.
+                MARK_TARGET.with(|expected| {
+                    assert!(
+                        expected
+                            .borrow_mut()
+                            .replace((
+                                fixture.root.join(&conflict_name),
+                                apply::file_identity(fixture.workspace, copy, local_version),
+                            ))
+                            .is_none()
+                    );
+                });
+            }
+            let first = run_round(&context, true).await.unwrap();
+            if let Some(move_operation) = move_operation {
+                assert_eq!(first.published_operations.len(), 2);
+                assert!(first.published_operations.contains(&local_operation));
+                assert!(first.published_operations.contains(&move_operation));
+            } else {
+                assert_eq!(first.published_operations, vec![local_operation]);
+            }
+            assert_eq!(
+                first.applied_local_actions,
+                if interrupt_after_local_apply { 0 } else { 2 },
+                "the guarded copy move runs before the peer winner's placeholder creation"
+            );
+            assert!(
+                MARK_TARGET.with(|expected| expected.borrow().is_none()),
+                "the moved placeholder is marked under the copy owner identity"
+            );
+            assert!(CREATE_TARGET.with(|expectation| expectation.borrow().is_empty()));
+            let created =
+                CREATED_PLACEHOLDERS.with(|created| std::mem::take(&mut *created.borrow_mut()));
+            assert_eq!(created.len(), 1);
+            assert_eq!(created[0].0, contested_name);
+            assert_eq!(
+                created[0].1,
+                apply::file_identity(fixture.workspace, item, peer_version)
+            );
+            // Every user byte travels with the moved file; the peer winner's
+            // placeholder claims the vacated path.
+            assert_eq!(
+                std::fs::read(fixture.root.join(&conflict_name)).unwrap(),
+                local_bytes
+            );
+            assert!(fixture.root.join(contested_name).exists());
+            assert_eq!(
+                remote.bytes_of(&conflict_name).unwrap().as_ref(),
+                local_bytes
+            );
+            assert_eq!(
+                remote.bytes_of(contested_name).unwrap().as_ref(),
+                peer_bytes
+            );
+            let actions = fixture
+                .account
+                .list_local_actions(fixture.connection, None)
+                .await
+                .unwrap();
+            if let Some(expected_usn) = moved_pre_transfer_usn {
+                let transfer = actions
+                    .iter()
+                    .find(|action| {
+                        action.item_id == Some(copy) && action.kind == StateActionKind::Rename
+                    })
+                    .expect("the captured renamed loser has a durable transfer receipt");
+                assert_eq!(
+                    transfer.expected_usn,
+                    Some(expected_usn),
+                    "the transfer guard binds the moved file's current USN, not the pre-rename capture USN"
+                );
+            }
+            assert!(
+                !actions
+                    .iter()
+                    .any(|action| action.kind == StateActionKind::UpdatePlaceholder),
+                "the not-in-sync original is never replaced in place"
+            );
+            assert!(
+                fixture
+                    .account
+                    .pending_local_actions(fixture.connection)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            if interrupt_after_local_apply {
+                assert_eq!(
+                    fixture
+                        .account
+                        .outbox_entry(fixture.connection, local_operation)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .state,
+                    OutboxState::LocalApplyPending,
+                    "the copied capture is marked before its recovered closure finishes"
+                );
+            } else {
+                assert!(
+                    fixture
+                        .account
+                        .list_active_outbox(fixture.connection, u32::MAX)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            // The settled work never loops.
+            let second = run_round(&context, true).await.unwrap();
+            assert!(second.published_operations.is_empty());
+            assert_eq!(second.applied_local_actions, 0);
+            assert_eq!(remote.published_candidates().len(), 1);
+            let candidates = remote.published_candidates();
+            assert_eq!(candidates.len(), 1);
+            let sealed = if interrupt_after_local_apply || rename_before_round {
+                candidate_view(&context, &candidates[0]).await
+            } else {
+                sealed_matches_candidate(&context, &candidates[0]).await
+            };
+            assert_eq!(
+                sealed.get(copy).unwrap().content_sha256,
+                Some(hfdrive_core::storage::Sha256Digest::of(local_bytes))
+            );
+            assert_eq!(
+                sealed.get(item).unwrap().content_sha256,
+                Some(hfdrive_core::storage::Sha256Digest::of(peer_bytes))
+            );
+            if interrupt_after_local_apply {
+                apply::complete_publication(&fixture.account, fixture.connection, local_operation)
+                    .await
+                    .unwrap();
+            }
+            if interrupt_after_local_apply {
+                assert_eq!(
+                    fixture
+                        .account
+                        .outbox_entry(fixture.connection, local_operation)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .state,
+                    OutboxState::Complete
+                );
+            } else {
+                let active = fixture
+                    .account
+                    .list_active_outbox(fixture.connection, u32::MAX)
+                    .await
+                    .unwrap();
+                assert!(
+                    active.is_empty(),
+                    "renamed={rename_before_round}: {active:?}"
+                );
+            }
+            fixture.state.close().await.unwrap();
+        }
+    }
+
+    /// A mixed batch lists the stale capture of one item after the current
+    /// one. The observed generation, never the durable row order, decides
+    /// which payload publishes: the stale capture retires as unstamped
+    /// bookkeeping in the first round and neither round ever republishes it
+    /// over the newer content.
+    #[tokio::test]
+    async fn stale_capture_retires_in_the_mixed_batch_and_never_republishes_over_the_newer() {
+        let fixture = connection_fixture().await;
+        let remote = MemoryRemote::new(16, 4);
+        let initial = CommitId::new();
+        let base_revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            base_revision,
+        );
+        let base_version = VersionId::new();
+        let base_bytes = b"base";
+        let item = ItemId::new();
+        let file = item_record(
+            item,
+            Some(fixture.root_item),
+            "same.txt",
+            ItemKind::File,
+            Some(base_version),
+            base_revision,
+        );
+        let (mut metadata, _catalog_root, mut head) =
+            committed_catalog(fixture.workspace, initial, &[root.clone(), file.clone()]).await;
+        for (record, body) in &mut metadata {
+            if *record == MetadataRecord::Version(base_version) {
+                *body = version_content_metadata(fixture.workspace, base_version, base_bytes);
+            }
+        }
+        head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+        remote.serve_catalog(head, metadata);
+        remote.seed("same.txt", base_bytes, Some("2026-12-04T00:00:00Z"));
+        let stored_connection = fixture
+            .account
+            .get_connection(fixture.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        let binding = ordinary_agreement::binding(
+            stored_connection.binding.bucket.owner_id,
+            stored_connection.binding.bucket.bucket_id,
+            fixture.workspace,
+            fixture.root_item,
+        );
+        remote.seed_present_agreement(
+            &hfdrive_core::storage::OrdinaryPath::new("same.txt".to_owned()).unwrap(),
+            binding,
+            item,
+            base_version,
+            base_revision,
+        );
+        record_common_bases(
+            &fixture.account,
+            fixture.connection,
+            initial,
+            &[root, file.clone()],
+        )
+        .await
+        .unwrap();
+        let base_state = hfdrive_core::reconcile::ItemState::from_record(
+            &file,
+            Some(hfdrive_core::storage::Sha256Digest::of(base_bytes)),
+            Some(base_bytes.len() as u64),
+        )
+        .unwrap();
+        fixture
+            .account
+            .upsert_item(plan::target_registry_item(
+                fixture.connection,
+                &base_state,
+                &[],
+            ))
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+            .await
+            .unwrap();
+
+        // Two captured generations of one file with distinct payloads: the
+        // stale capture (generation 1) and the current one (generation 2)
+        // that supersedes it.
+        let stale_bytes = b"stale";
+        let stale_version = VersionId::new();
+        let stale_operation = OperationId::new();
+        let fresh_bytes = b"fresh";
+        let fresh_version = VersionId::new();
+        let fresh_operation = OperationId::new();
+        let base_json = fixture
+            .account
+            .get_common_base(fixture.connection, item, initial)
+            .await
+            .unwrap()
+            .map(|row| row.item_json);
+        let content = |operation: OperationId, version: VersionId| {
+            intent_entry(
+                fixture.connection,
+                operation,
+                Some(item),
+                Some(initial),
+                base_json.clone(),
+                1,
+                &SyncIntent::Content {
+                    item_id: *item.as_uuid(),
+                    content: PendingContent {
+                        upload_id: *UploadId::new().as_uuid(),
+                        version_id: *version.as_uuid(),
+                        modified_at: "2026-12-04T00:00:01Z".to_owned(),
+                    },
+                },
+            )
+            .unwrap()
+        };
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        std::fs::write(fixture.root.join("same.txt"), stale_bytes).unwrap();
+        fixture
+            .account
+            .record_observed_work(None, content(stale_operation, stale_version), None)
+            .await
+            .unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, stale_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+        std::fs::write(fixture.root.join("same.txt"), fresh_bytes).unwrap();
+        fixture
+            .account
+            .record_observed_work(None, content(fresh_operation, fresh_version), None)
+            .await
+            .unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, fresh_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+        let stale_entry = fixture
+            .account
+            .outbox_entry(fixture.connection, stale_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        let fresh_entry = fixture
+            .account
+            .outbox_entry(fixture.connection, fresh_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            fresh_entry.observed_generation > stale_entry.observed_generation,
+            "the current capture is the newer generation"
+        );
+        MARK_TARGET.with(|expected| {
+            assert!(
+                expected
+                    .borrow_mut()
+                    .replace((
+                        fixture.root.join("same.txt"),
+                        apply::file_identity(fixture.workspace, item, fresh_version),
+                    ))
+                    .is_none()
+            );
+        });
+        remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+
+        let first = run_round(&context, true).await.unwrap();
+        assert_eq!(first.published_operations, vec![fresh_operation]);
+        assert!(MARK_TARGET.with(|expected| expected.borrow().is_none()));
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, stale_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete,
+            "the stale capture retires as unstamped bookkeeping"
+        );
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, fresh_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete
+        );
+        assert_eq!(remote.published_candidates().len(), 1);
+        let sealed = sealed_matches_candidate(&context, &remote.published_candidates()[0]).await;
+        assert_eq!(
+            sealed.get(item).unwrap().content_version_id,
+            Some(fresh_version),
+            "the newer generation publishes; the stale one can never replace it"
+        );
+        assert_eq!(remote.bytes_of("same.txt").unwrap().as_ref(), fresh_bytes);
+
+        // A second round is quiet: the retired capture never republishes.
+        let second = run_round(&context, true).await.unwrap();
+        assert!(second.published_operations.is_empty());
+        assert_eq!(second.applied_local_actions, 0);
+        assert_eq!(remote.published_candidates().len(), 1);
+        assert!(
+            fixture
+                .account
+                .list_active_outbox(fixture.connection, u32::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        fixture.state.close().await.unwrap();
+    }
+
+    /// One coalesced content-edit-then-rename capture: the placeholder that
+    /// moved with the file closes in-sync only through the current-generation
+    /// coherent proof. The rename advanced the USN past the capture's, so the
+    /// strict stamp guard can never rebind it; only the exact identity plus a
+    /// coherent digest of the published bytes — and the live in-sync state —
+    /// replace that guard, and the rebound cursor proves the move was never
+    /// mistaken for fresh local work.
+    #[tokio::test]
+    async fn content_edit_then_rename_closes_on_the_current_generation_coherent_proof() {
+        let fixture = connection_fixture().await;
+        let remote = MemoryRemote::new(16, 4);
+        let initial = CommitId::new();
+        let base_revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            base_revision,
+        );
+        let base_version = VersionId::new();
+        let base_bytes = b"base";
+        let item = ItemId::new();
+        let file = item_record(
+            item,
+            Some(fixture.root_item),
+            "old.txt",
+            ItemKind::File,
+            Some(base_version),
+            base_revision,
+        );
+        let (mut metadata, _catalog_root, mut head) =
+            committed_catalog(fixture.workspace, initial, &[root.clone(), file.clone()]).await;
+        for (record, body) in &mut metadata {
+            if *record == MetadataRecord::Version(base_version) {
+                *body = version_content_metadata(fixture.workspace, base_version, base_bytes);
+            }
+        }
+        head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+        remote.serve_catalog(head, metadata);
+        remote.seed("old.txt", base_bytes, Some("2026-12-04T00:00:00Z"));
+        let stored_connection = fixture
+            .account
+            .get_connection(fixture.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        let binding = ordinary_agreement::binding(
+            stored_connection.binding.bucket.owner_id,
+            stored_connection.binding.bucket.bucket_id,
+            fixture.workspace,
+            fixture.root_item,
+        );
+        remote.seed_present_agreement(
+            &hfdrive_core::storage::OrdinaryPath::new("old.txt".to_owned()).unwrap(),
+            binding.clone(),
+            item,
+            base_version,
+            base_revision,
+        );
+        record_common_bases(
+            &fixture.account,
+            fixture.connection,
+            initial,
+            &[root, file.clone()],
+        )
+        .await
+        .unwrap();
+        let base_state = hfdrive_core::reconcile::ItemState::from_record(
+            &file,
+            Some(hfdrive_core::storage::Sha256Digest::of(base_bytes)),
+            Some(base_bytes.len() as u64),
+        )
+        .unwrap();
+        fixture
+            .account
+            .upsert_item(plan::target_registry_item(
+                fixture.connection,
+                &base_state,
+                &[],
+            ))
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+            .await
+            .unwrap();
+
+        // The content edit is captured first — at the original path — and the
+        // rename follows, so the capture evidence predates the moved file's
+        // USN.
+        let edited_bytes = b"edited";
+        std::fs::write(fixture.root.join("old.txt"), edited_bytes).unwrap();
+        let live =
+            hfdrive_windows::filesystem::volume::query_file_state(&fixture.root.join("old.txt"))
+                .unwrap();
+        let observation = fixture
+            .account
+            .bump_observation(
+                fixture.connection,
+                item,
+                live.usn.and_then(|usn| u64::try_from(usn).ok()),
+            )
+            .await
+            .unwrap();
+        let operation = OperationId::new();
+        let version = VersionId::new();
+        let base_json = fixture
+            .account
+            .get_common_base(fixture.connection, item, initial)
+            .await
+            .unwrap()
+            .map(|row| row.item_json);
+        let entry = intent_entry(
+            fixture.connection,
+            operation,
+            Some(item),
+            Some(initial),
+            base_json,
+            observation.generation,
+            &SyncIntent::MoveAndContent {
+                item_id: *item.as_uuid(),
+                parent_id: *fixture.root_item.as_uuid(),
+                name: "new.txt".to_owned(),
+                content: PendingContent {
+                    upload_id: *UploadId::new().as_uuid(),
+                    version_id: *version.as_uuid(),
+                    modified_at: "2026-12-04T00:00:01Z".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+        fixture
+            .account
+            .record_observed_work(None, entry, None)
+            .await
+            .unwrap();
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+        std::fs::rename(fixture.root.join("old.txt"), fixture.root.join("new.txt")).unwrap();
+
+        // The moved placeholder already carries the pending version identity;
+        // only the coherent replay proof may rebind its guard.
+        CONVERTED_TARGET.with(|target| {
+            assert!(
+                target
+                    .borrow_mut()
+                    .replace((
+                        fixture.root.join("new.txt"),
+                        apply::file_identity(fixture.workspace, item, version),
+                    ))
+                    .is_none()
+            );
+        });
+        remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+        let first = run_round(&context, true).await.unwrap();
+        assert_eq!(first.published_operations, vec![operation]);
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete,
+            "the renamed placeholder closes only on the current-generation coherent proof"
+        );
+        assert!(!fixture.root.join("old.txt").exists());
+        assert_eq!(
+            std::fs::read(fixture.root.join("new.txt")).unwrap(),
+            edited_bytes
+        );
+        assert_eq!(remote.bytes_of("new.txt").unwrap().as_ref(), edited_bytes);
+        let candidates = remote.published_candidates();
+        assert_eq!(candidates.len(), 1);
+        let sealed = sealed_matches_candidate(&context, &candidates[0]).await;
+        assert_eq!(sealed.get(item).unwrap().name, "new.txt");
+        assert_eq!(sealed.get(item).unwrap().content_version_id, Some(version));
+        // The observation cursor rebound to the moved file's live USN: the
+        // rename is never fresh local work and the stale capture USN is gone.
+        let observation = fixture
+            .account
+            .observation(fixture.connection, item)
+            .await
+            .unwrap()
+            .unwrap();
+        let live =
+            hfdrive_windows::filesystem::volume::query_file_state(&fixture.root.join("new.txt"))
+                .unwrap();
+        assert_eq!(
+            observation.observed_usn,
+            live.usn.and_then(|usn| u64::try_from(usn).ok())
+        );
+        // The unchanged old name keeps its exact bytes and carries its exact
+        // manual removal obligation; it is never re-imported while the user
+        // has not removed it at the Hub.
+        assert_eq!(remote.bytes_of("old.txt").unwrap().as_ref(), base_bytes);
+        let cleanup = ordinary_agreement::load(
+            &fixture.account,
+            &remote,
+            fixture.connection,
+            &binding,
+            &hfdrive_core::storage::OrdinaryPath::new("old.txt".to_owned()).unwrap(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert!(
+            cleanup
+                .and_then(|work| work.record.pending)
+                .is_some_and(|pending| {
+                    pending.kind == hfdrive_core::path_agreement::TransitionKind::RenameCleanup
+                }),
+            "the old name's manual removal is requested exactly once"
+        );
+
+        // A second round is quiet: the closed work never re-emits.
+        let second = run_round(&context, true).await.unwrap();
+        assert!(second.published_operations.is_empty());
+        assert_eq!(second.applied_local_actions, 0);
+        assert_eq!(remote.published_candidates().len(), 1);
+        fixture.state.close().await.unwrap();
+    }
+
+    /// A content capture followed by a **separate** Explorer rename (its own
+    /// observation and generation): the capture's mark must resolve the
+    /// observed move target and coherently prove and mark there — never
+    /// return success without marking while the move clears dirty under the
+    /// old identity.
+    #[tokio::test]
+    async fn separate_observation_move_marks_the_moved_target_with_the_coherent_proof() {
+        let fixture = connection_fixture().await;
+        let remote = MemoryRemote::new(16, 4);
+        let initial = CommitId::new();
+        let base_revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            base_revision,
+        );
+        let base_version = VersionId::new();
+        let base_bytes = b"base";
+        let item = ItemId::new();
+        let file = item_record(
+            item,
+            Some(fixture.root_item),
+            "old.txt",
+            ItemKind::File,
+            Some(base_version),
+            base_revision,
+        );
+        let (mut metadata, _catalog_root, mut head) =
+            committed_catalog(fixture.workspace, initial, &[root.clone(), file.clone()]).await;
+        for (record, body) in &mut metadata {
+            if *record == MetadataRecord::Version(base_version) {
+                *body = version_content_metadata(fixture.workspace, base_version, base_bytes);
+            }
+        }
+        head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+        remote.serve_catalog(head, metadata);
+        remote.seed("old.txt", base_bytes, Some("2026-12-04T00:00:00Z"));
+        let stored_connection = fixture
+            .account
+            .get_connection(fixture.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        let binding = ordinary_agreement::binding(
+            stored_connection.binding.bucket.owner_id,
+            stored_connection.binding.bucket.bucket_id,
+            fixture.workspace,
+            fixture.root_item,
+        );
+        remote.seed_present_agreement(
+            &hfdrive_core::storage::OrdinaryPath::new("old.txt".to_owned()).unwrap(),
+            binding,
+            item,
+            base_version,
+            base_revision,
+        );
+        record_common_bases(
+            &fixture.account,
+            fixture.connection,
+            initial,
+            &[root, file.clone()],
+        )
+        .await
+        .unwrap();
+        let base_state = hfdrive_core::reconcile::ItemState::from_record(
+            &file,
+            Some(hfdrive_core::storage::Sha256Digest::of(base_bytes)),
+            Some(base_bytes.len() as u64),
+        )
+        .unwrap();
+        fixture
+            .account
+            .upsert_item(plan::target_registry_item(
+                fixture.connection,
+                &base_state,
+                &[],
+            ))
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+            .await
+            .unwrap();
+
+        // The content edit is captured at the original path first.
+        let edited_bytes = b"edited";
+        std::fs::write(fixture.root.join("old.txt"), edited_bytes).unwrap();
+        let live =
+            hfdrive_windows::filesystem::volume::query_file_state(&fixture.root.join("old.txt"))
+                .unwrap();
+        let observation = fixture
+            .account
+            .bump_observation(
+                fixture.connection,
+                item,
+                live.usn.and_then(|usn| u64::try_from(usn).ok()),
+            )
+            .await
+            .unwrap();
+        let edit_operation = OperationId::new();
+        let version = VersionId::new();
+        let base_json = fixture
+            .account
+            .get_common_base(fixture.connection, item, initial)
+            .await
+            .unwrap()
+            .map(|row| row.item_json);
+        let entry = intent_entry(
+            fixture.connection,
+            edit_operation,
+            Some(item),
+            Some(initial),
+            base_json.clone(),
+            observation.generation,
+            &SyncIntent::Content {
+                item_id: *item.as_uuid(),
+                content: PendingContent {
+                    upload_id: *UploadId::new().as_uuid(),
+                    version_id: *version.as_uuid(),
+                    modified_at: "2026-12-04T00:00:01Z".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+        fixture
+            .account
+            .record_observed_work(None, entry, None)
+            .await
+            .unwrap();
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, edit_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+
+        // The Explorer rename is observed as its own operation and its own
+        // generation — not a coalesced MoveAndContent row.
+        std::fs::rename(fixture.root.join("old.txt"), fixture.root.join("new.txt")).unwrap();
+        let moved =
+            hfdrive_windows::filesystem::volume::query_file_state(&fixture.root.join("new.txt"))
+                .unwrap();
+        let move_observation = fixture
+            .account
+            .bump_observation(
+                fixture.connection,
+                item,
+                moved.usn.and_then(|usn| u64::try_from(usn).ok()),
+            )
+            .await
+            .unwrap();
+        assert!(move_observation.generation > observation.generation);
+        let move_operation = OperationId::new();
+        let entry = intent_entry(
+            fixture.connection,
+            move_operation,
+            Some(item),
+            Some(initial),
+            base_json,
+            move_observation.generation,
+            &SyncIntent::Move {
+                item_id: *item.as_uuid(),
+                parent_id: *fixture.root_item.as_uuid(),
+                name: "new.txt".to_owned(),
+            },
+        )
+        .unwrap();
+        fixture
+            .account
+            .record_observed_work(None, entry, None)
+            .await
+            .unwrap();
+
+        // The moved placeholder already carries the pending version identity;
+        // only the coherent replay proof at the observed move target may
+        // rebind its guard.
+        CONVERTED_TARGET.with(|target| {
+            assert!(
+                target
+                    .borrow_mut()
+                    .replace((
+                        fixture.root.join("new.txt"),
+                        apply::file_identity(fixture.workspace, item, version),
+                    ))
+                    .is_none()
+            );
+        });
+        remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+        let first = run_round(&context, true).await.unwrap();
+        assert!(first.published_operations.contains(&edit_operation));
+        assert!(first.published_operations.contains(&move_operation));
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, edit_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete,
+            "the capture marks at the observed move target instead of skipping its stale generation"
+        );
+        assert!(!fixture.root.join("old.txt").exists());
+        assert_eq!(
+            std::fs::read(fixture.root.join("new.txt")).unwrap(),
+            edited_bytes
+        );
+        assert_eq!(remote.bytes_of("new.txt").unwrap().as_ref(), edited_bytes);
+        let observation = fixture
+            .account
+            .observation(fixture.connection, item)
+            .await
+            .unwrap()
+            .unwrap();
+        let live =
+            hfdrive_windows::filesystem::volume::query_file_state(&fixture.root.join("new.txt"))
+                .unwrap();
+        assert_eq!(
+            observation.observed_usn,
+            live.usn.and_then(|usn| u64::try_from(usn).ok()),
+            "the move never clears dirty under the old identity"
+        );
+
+        let second = run_round(&context, true).await.unwrap();
+        assert!(second.published_operations.is_empty());
+        assert_eq!(remote.published_candidates().len(), 1);
+        fixture.state.close().await.unwrap();
+    }
+
+    /// A parked capture A (`PublishUnknown`) whose own candidate resolution
+    /// proves its publication landed, a newer capture B whose bytes equal the
+    /// HEAD, and an unrelated deletion committing in the same round: B's
+    /// settlement retires A — only ever with A's own resolution proof — and A
+    /// can never republish its stale generation afterwards.
+    #[tokio::test]
+    async fn publish_unknown_capture_retires_only_with_its_resolution_proof() {
+        let fixture = connection_fixture().await;
+        let remote = MemoryRemote::new(16, 4);
+        let initial = CommitId::new();
+        let revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            revision,
+        );
+        let base_version = VersionId::new();
+        let base_bytes = b"base";
+        let item = ItemId::new();
+        let file = item_record(
+            item,
+            Some(fixture.root_item),
+            "same.txt",
+            ItemKind::File,
+            Some(base_version),
+            revision,
+        );
+        let other = item_record(
+            ItemId::new(),
+            Some(fixture.root_item),
+            "other.txt",
+            ItemKind::File,
+            Some(VersionId::new()),
+            revision,
+        );
+        let (mut metadata, _catalog_root, mut head) = committed_catalog(
+            fixture.workspace,
+            initial,
+            &[root.clone(), file.clone(), other.clone()],
+        )
+        .await;
+        for (record, body) in &mut metadata {
+            match record {
+                MetadataRecord::Version(version) if *version == base_version => {
+                    *body = version_content_metadata(fixture.workspace, base_version, base_bytes)
+                }
+                MetadataRecord::Version(version)
+                    if *version == other.content_version_id.unwrap() =>
+                {
+                    *body = version_content_metadata(fixture.workspace, *version, b"other")
+                }
+                _ => {}
+            }
+        }
+        head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+        remote.serve_catalog(head, metadata);
+        record_common_bases(
+            &fixture.account,
+            fixture.connection,
+            initial,
+            &[root.clone(), file.clone(), other.clone()],
+        )
+        .await
+        .unwrap();
+        for (record, bytes) in [
+            (&file, base_bytes.as_slice()),
+            (&other, b"other".as_slice()),
+        ] {
+            let state = hfdrive_core::reconcile::ItemState::from_record(
+                record,
+                Some(hfdrive_core::storage::Sha256Digest::of(bytes)),
+                Some(bytes.len() as u64),
+            )
+            .unwrap();
+            fixture
+                .account
+                .upsert_item(plan::target_registry_item(fixture.connection, &state, &[]))
+                .await
+                .unwrap();
+        }
+        fixture
+            .account
+            .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+            .await
+            .unwrap();
+
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        let bytes = b"captured";
+        let base_json = fixture
+            .account
+            .get_common_base(fixture.connection, item, initial)
+            .await
+            .unwrap()
+            .map(|row| row.item_json);
+        let content = |item: ItemId,
+                       operation: OperationId,
+                       version: VersionId,
+                       generation: u64,
+                       bytes: &'static [u8]| {
+            std::fs::write(fixture.root.join("same.txt"), bytes).unwrap();
+            intent_entry(
+                fixture.connection,
+                operation,
+                Some(item),
+                Some(initial),
+                base_json.clone(),
+                generation,
+                &SyncIntent::Content {
+                    item_id: *item.as_uuid(),
+                    content: PendingContent {
+                        upload_id: *UploadId::new().as_uuid(),
+                        version_id: *version.as_uuid(),
+                        modified_at: "2026-12-04T00:00:01Z".to_owned(),
+                    },
+                },
+            )
+            .unwrap()
+        };
+        // Capture A lands ambiguously: parked, its candidate landed.
+        let stale_operation = OperationId::new();
+        let stale_version = VersionId::new();
+        let entry = content(item, stale_operation, stale_version, 1, bytes);
+        fixture
+            .account
+            .record_observed_work(None, entry, None)
+            .await
+            .unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, stale_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+        remote.script_landed_ambiguous_publication();
+        run_round(&context, true).await.unwrap();
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, stale_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::PublishUnknown
+        );
+
+        // B is newer and its bytes equal the committed HEAD; an unrelated
+        // deletion commits in the same round.
+        let fresh_operation = OperationId::new();
+        let fresh_version = VersionId::new();
+        let entry = content(item, fresh_operation, fresh_version, 1, bytes);
+        fixture
+            .account
+            .record_observed_work(None, entry, None)
+            .await
+            .unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, fresh_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+        let delete_operation = OperationId::new();
+        let entry = intent_entry(
+            fixture.connection,
+            delete_operation,
+            Some(other.item_id),
+            Some(initial),
+            None,
+            1,
+            &SyncIntent::Delete {
+                item_id: *other.item_id.as_uuid(),
+            },
+        )
+        .unwrap();
+        fixture
+            .account
+            .record_observed_work(None, entry, None)
+            .await
+            .unwrap();
+        // The parked candidate's own resolution settles A first — a
+        // recovery-only round that publishes nothing.
+        let recovered = run_round(&context, true).await.unwrap();
+        assert!(recovered.committed.is_empty());
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, stale_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::LocalApplyPending,
+            "the parked capture settles under its own landed resolution"
+        );
+        // The unrelated deletion commits and B's equal-byte convergence
+        // settles under the identity the batch's selected namespace records:
+        // a re-binding of the already-settled bytes stamps exactly the version
+        // `advance_base` records, never the older identity.
+        MARK_TARGET_ITEM.with(|expected| {
+            assert!(
+                expected
+                    .borrow_mut()
+                    .replace((
+                        fixture.root.join("same.txt"),
+                        apply::file_identity(fixture.workspace, item, stale_version),
+                    ))
+                    .is_none()
+            );
+        });
+        remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+        let second = run_round(&context, true).await.unwrap();
+        assert!(second.published_operations.contains(&delete_operation));
+        assert!(MARK_TARGET_ITEM.with(|expected| expected.borrow().is_none()));
+        let candidates = remote.published_candidates();
+        let sealed = sealed_matches_candidate(&context, candidates.last().unwrap()).await;
+        assert_eq!(
+            MARKED_VERSION.with(|version| version.take()),
+            sealed.get(item).unwrap().content_version_id,
+            "the equal-byte capture stamps the exact version the batch re-bound"
+        );
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, stale_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete,
+            "the parked capture retires only under its own landed resolution"
+        );
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, fresh_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete
+        );
+        // The stale generation can never republish over the settled content.
+        let third = run_round(&context, true).await.unwrap();
+        assert!(third.published_operations.is_empty());
+        assert!(
+            fixture
+                .account
+                .list_active_outbox(fixture.connection, u32::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        fixture.state.close().await.unwrap();
+    }
+
+    async fn assert_peer_edit_before_repair(
+        remote: &MemoryRemote,
+        context: &RoundContext<'_, MemoryRemote>,
+        item: ItemId,
+    ) {
+        remote.seed(
+            "same.txt",
+            b"peer-before-repair",
+            Some("2026-12-05T00:00:00Z"),
+        );
+        // The import's materialization updates the live placeholder. The
+        // ordinary suite runs on the unregistered-CFAPI boundary (a real
+        // `CfUpdatePlaceholder` only runs under a registered sync root), so
+        // the exact native update is captured against the stand-in file's
+        // real state and the peer bytes are applied to it.
+        let stand_in = context.root.join("same.txt");
+        UPDATE_CAPTURE_TARGET.with(|target| {
+            assert!(
+                target
+                    .borrow_mut()
+                    .replace((
+                        stand_in.clone(),
+                        hfdrive_windows::filesystem::volume::query_file_state(&stand_in).unwrap(),
+                    ))
+                    .is_none()
+            );
+        });
+        UPDATE_CAPTURE_BYTES.with(|bytes| {
+            assert!(
+                bytes
+                    .borrow_mut()
+                    .replace(b"peer-before-repair".to_vec())
+                    .is_none()
+            );
+        });
+        // Drive the ordinary import through the real publication pipeline.
+        // Synthetic collect_ordinary ops and hand-built catalog digests do not
+        // prove that the peer version actually commits at this crash boundary.
+        remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+        let outcome = run_round(context, true).await.unwrap();
+        assert!(
+            !outcome.committed.is_empty(),
+            "the foreign ordinary edit commits through production publication"
+        );
+        assert_eq!(
+            std::fs::read(&stand_in).unwrap(),
+            b"peer-before-repair",
+            "the peer bytes materialize at the contested item"
+        );
+        let candidate = remote
+            .published_candidates()
+            .last()
+            .expect("the peer edit has a real committed candidate")
+            .clone();
+        let sealed = sealed_matches_candidate(context, &candidate).await;
+        let peer = sealed
+            .get(item)
+            .expect("the peer edit remains on the contested item");
+        assert_eq!(
+            peer.content_sha256,
+            Some(hfdrive_core::storage::Sha256Digest::of(
+                b"peer-before-repair"
+            )),
+            "the committed catalog carries the actual peer bytes"
+        );
+        assert!(
+            candidate
+                .commit
+                .operation_ids
+                .contains(&peer.content_operation),
+            "the peer content operation is an immutable member of the commit"
+        );
+        assert_eq!(
+            remote.bytes_of("same.txt").unwrap().as_ref(),
+            b"peer-before-repair",
+            "the repair never overwrites the foreign bytes"
+        );
+    }
+
+    /// The distinct-byte PublishUnknown cases against one scenario. The
+    /// dispatched key write lands while its commit is conclusively **absent**:
+    /// the parked capture retires bound to the proven settled commit — never
+    /// keeping an absent candidate on a resumable chain — and the dead key
+    /// write is replaced by the settled content under the very validator that
+    /// proved it, then verified and settled. Key bytes different from that
+    /// dead write are a genuine peer edit and import normally.
+    fn run_dead_write_test(peer_before_repair: bool) {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(publish_unknown_absent_candidate_scenario(
+                        peer_before_repair,
+                    ));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn publish_unknown_absent_candidate_retires_and_the_dead_write_repairs() {
+        run_dead_write_test(false);
+    }
+
+    #[test]
+    fn peer_edit_imports_from_parked_resolved_but_unrepaired_state() {
+        run_dead_write_test(true);
+    }
+
+    async fn publish_unknown_absent_candidate_scenario(peer_before_repair: bool) {
+        let fixture = connection_fixture().await;
+        let remote = MemoryRemote::new(16, 4);
+        let initial = CommitId::new();
+        let revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            revision,
+        );
+        let base_version = VersionId::new();
+        let base_bytes = b"base";
+        let item = ItemId::new();
+        let file = item_record(
+            item,
+            Some(fixture.root_item),
+            "same.txt",
+            ItemKind::File,
+            Some(base_version),
+            revision,
+        );
+        let other = item_record(
+            ItemId::new(),
+            Some(fixture.root_item),
+            "other.txt",
+            ItemKind::File,
+            Some(VersionId::new()),
+            revision,
+        );
+        let (mut metadata, _catalog_root, mut head) = committed_catalog(
+            fixture.workspace,
+            initial,
+            &[root.clone(), file.clone(), other.clone()],
+        )
+        .await;
+        for (record, body) in &mut metadata {
+            match record {
+                MetadataRecord::Version(version) if *version == base_version => {
+                    *body = version_content_metadata(fixture.workspace, base_version, base_bytes)
+                }
+                MetadataRecord::Version(version)
+                    if *version == other.content_version_id.unwrap() =>
+                {
+                    *body = version_content_metadata(fixture.workspace, *version, b"other")
+                }
+                _ => {}
+            }
+        }
+        head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+        remote.serve_catalog(head, metadata);
+        record_common_bases(
+            &fixture.account,
+            fixture.connection,
+            initial,
+            &[root.clone(), file.clone(), other.clone()],
+        )
+        .await
+        .unwrap();
+        for (record, bytes) in [
+            (&file, base_bytes.as_slice()),
+            (&other, b"other".as_slice()),
+        ] {
+            let state = hfdrive_core::reconcile::ItemState::from_record(
+                record,
+                Some(hfdrive_core::storage::Sha256Digest::of(bytes)),
+                Some(bytes.len() as u64),
+            )
+            .unwrap();
+            fixture
+                .account
+                .upsert_item(plan::target_registry_item(fixture.connection, &state, &[]))
+                .await
+                .unwrap();
+        }
+        fixture
+            .account
+            .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+            .await
+            .unwrap();
+        let stored_connection = fixture
+            .account
+            .get_connection(fixture.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        let binding = ordinary_agreement::binding(
+            stored_connection.binding.bucket.owner_id,
+            stored_connection.binding.bucket.bucket_id,
+            fixture.workspace,
+            fixture.root_item,
+        );
+
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        let base_json = fixture
+            .account
+            .get_common_base(fixture.connection, item, initial)
+            .await
+            .unwrap()
+            .map(|row| row.item_json);
+        let content = |item: ItemId,
+                       operation: OperationId,
+                       version: VersionId,
+                       generation: u64,
+                       bytes: &'static [u8]| {
+            std::fs::write(fixture.root.join("same.txt"), bytes).unwrap();
+            intent_entry(
+                fixture.connection,
+                operation,
+                Some(item),
+                Some(initial),
+                base_json.clone(),
+                generation,
+                &SyncIntent::Content {
+                    item_id: *item.as_uuid(),
+                    content: PendingContent {
+                        upload_id: *UploadId::new().as_uuid(),
+                        version_id: *version.as_uuid(),
+                        modified_at: "2026-12-04T00:00:01Z".to_owned(),
+                    },
+                },
+            )
+            .unwrap()
+        };
+        // The Hub already serves the settled content at the ordinary key —
+        // the "HEAD B" state the device's own write later lands onto. Its
+        // retained payload is readable under the key the served version
+        // record names: the repair streams it back to the key.
+        let base_object = format::from_version_bytes(&version_content_metadata(
+            fixture.workspace,
+            base_version,
+            base_bytes,
+        ))
+        .unwrap()
+        .object_key;
+        remote.seed_payload(base_object, base_bytes);
+        remote.seed("same.txt", base_bytes, Some("2026-12-04T00:00:00Z"));
+        remote.seed_present_agreement(
+            &OrdinaryPath::new("same.txt".to_owned()).unwrap(),
+            binding.clone(),
+            item,
+            base_version,
+            revision,
+        );
+        // Capture A: distinct stale bytes. Its ordinary key write lands while
+        // its commit is lost without landing — the key holds exactly this
+        // device's dead write and the parked candidate is conclusively absent.
+        let stale_operation = OperationId::new();
+        let stale_version = VersionId::new();
+        let entry = content(item, stale_operation, stale_version, 1, b"stale-a");
+        fixture
+            .account
+            .record_observed_work(None, entry, None)
+            .await
+            .unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, stale_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+        remote.script_publication(hfdrive_publication::PublishOutcome::Ambiguous);
+        run_round(&context, true).await.unwrap();
+        let parked = fixture
+            .account
+            .outbox_entry(fixture.connection, stale_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parked.state, OutboxState::PublishUnknown);
+        let absent_candidate = parked.candidate_commit;
+        assert!(absent_candidate.is_some());
+        assert_eq!(
+            remote.bytes_of("same.txt").unwrap().as_ref(),
+            b"stale-a",
+            "the key write landed while its commit never did"
+        );
+
+        // Capture B's bytes equal the settled HEAD (distinct from A's); an
+        // unrelated deletion commits in the same round.
+        let fresh_operation = OperationId::new();
+        let fresh_version = VersionId::new();
+        let entry = content(item, fresh_operation, fresh_version, 1, base_bytes);
+        fixture
+            .account
+            .record_observed_work(None, entry, None)
+            .await
+            .unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, fresh_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+        let delete_operation = OperationId::new();
+        let entry = intent_entry(
+            fixture.connection,
+            delete_operation,
+            Some(other.item_id),
+            Some(initial),
+            None,
+            1,
+            &SyncIntent::Delete {
+                item_id: *other.item_id.as_uuid(),
+            },
+        )
+        .unwrap();
+        fixture
+            .account
+            .record_observed_work(None, entry, None)
+            .await
+            .unwrap();
+        MARK_TARGET_ITEM.with(|expected| {
+            assert!(
+                expected
+                    .borrow_mut()
+                    .replace((
+                        fixture.root.join("same.txt"),
+                        apply::file_identity(fixture.workspace, item, base_version),
+                    ))
+                    .is_none()
+            );
+        });
+        remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+        let second = run_round(&context, true).await.unwrap();
+        assert!(second.published_operations.contains(&delete_operation));
+        // Absent-candidate retirement: the row closes bound to the proven
+        // settled commit — never keeping a candidate that cannot exist on a
+        // resumable chain.
+        let settled = fixture
+            .account
+            .outbox_entry(fixture.connection, stale_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            settled.state,
+            OutboxState::Complete,
+            "the proven-absent capture retires as superseded bookkeeping"
+        );
+        assert_eq!(
+            settled.candidate_commit,
+            Some(initial),
+            "the retirement re-binds to the exact commit that proved the absence"
+        );
+        assert_ne!(
+            settled.candidate_commit, absent_candidate,
+            "the retirement never keeps the absent candidate on a resumable chain"
+        );
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, fresh_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete
+        );
+        assert!(MARK_TARGET_ITEM.with(|expected| expected.borrow().is_none()));
+
+        if peer_before_repair {
+            // Branch at the exact parked/resolved-but-unrepaired boundary:
+            // A's row has resolved and retired, while the key still holds its
+            // dead write. Foreign bytes are not that write and must import
+            // normally instead of being repaired over or held as drift.
+            assert_peer_edit_before_repair(&remote, &context, item).await;
+            fixture.state.close().await.unwrap();
+            return;
+        }
+
+        // Ordinary-key repair: the dead write is replaced by the settled
+        // content under the exact validator that proved it, then verified and
+        // settled — the Hub stops serving the dead bytes.
+        let third = run_round(&context, true).await.unwrap();
+        assert!(third.published_operations.is_empty());
+        assert_eq!(
+            remote.bytes_of("same.txt").unwrap().as_ref(),
+            base_bytes,
+            "the proven dead write is replaced by the settled content"
+        );
+        let agreement = ordinary_agreement::load(
+            &fixture.account,
+            &remote,
+            fixture.connection,
+            &binding,
+            &hfdrive_core::storage::OrdinaryPath::new("same.txt".to_owned()).unwrap(),
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            agreement.record.pending.is_none(),
+            "the repaired key settles its transition"
+        );
+        assert!(
+            matches!(&agreement.record.agreed, hfdrive_core::path_agreement::AgreedState::Present(content) if content.version_id == base_version),
+            "the record settles onto the settled version"
+        );
+        assert!(
+            fixture
+                .account
+                .list_active_outbox(fixture.connection, u32::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Observed bytes different from this device's write are a genuine
+        // peer edit: they import normally instead of being held or repaired
+        // as our own write.
+        remote.seed("same.txt", b"peer-edit", Some("2026-12-05T00:00:00Z"));
+        let committed_view =
+            hfdrive_core::reconcile::CatalogView::new(vec![item_state(&root), item_state(&file)])
+                .unwrap();
+        let ordinary = ordinary_work::collect_ordinary(
+            &ordinary_context(&context, true).await.unwrap(),
+            &committed_view,
+        )
+        .await
+        .unwrap();
+        assert!(
+            ordinary.versions.iter().any(|version| version.object.sha256
+                == hfdrive_core::storage::Sha256Digest::of(b"peer-edit")),
+            "peer-written bytes import instead of being adopted as our own write"
+        );
+        fixture.state.close().await.unwrap();
+    }
+
+    /// Two equal-byte captures of one file and one unrelated deletion are
+    /// prepared into the same committing round. Every prepared member settles
+    /// exactly once — each closure is its own single chain — and the
+    /// superseded-generation retirement runs only after every member's
+    /// disposition is computed, so a row that already closed is never
+    /// transitioned a second time (`Complete` is terminal: a
+    /// `Complete -> Published` replay would fail or corrupt the round).
+    #[tokio::test]
+    async fn each_prepared_member_settles_once_without_a_complete_republish() {
+        let fixture = connection_fixture().await;
+        let remote = MemoryRemote::new(16, 4);
+        let initial = CommitId::new();
+        let revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            revision,
+        );
+        let base_version = VersionId::new();
+        let item = ItemId::new();
+        let file = item_record(
+            item,
+            Some(fixture.root_item),
+            "same.txt",
+            ItemKind::File,
+            Some(base_version),
+            revision,
+        );
+        let other_version = VersionId::new();
+        let other = ItemId::new();
+        let extra = item_record(
+            other,
+            Some(fixture.root_item),
+            "extra.txt",
+            ItemKind::File,
+            Some(other_version),
+            revision,
+        );
+        let bytes = b"same";
+        let (mut metadata, _catalog_root, mut head) = committed_catalog(
+            fixture.workspace,
+            initial,
+            &[root.clone(), file.clone(), extra.clone()],
+        )
+        .await;
+        for (record, body) in &mut metadata {
+            match record {
+                MetadataRecord::Version(version) if *version == base_version => {
+                    *body = version_content_metadata(fixture.workspace, base_version, bytes)
+                }
+                MetadataRecord::Version(version) if *version == other_version => {
+                    *body = version_content_metadata(fixture.workspace, other_version, b"extra")
+                }
+                _ => {}
+            }
+        }
+        head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+        remote.serve_catalog(head, metadata);
+        // Both ordinary keys hold their committed bytes and are settled: the
+        // ordinary pass observes no drift and never re-binds equal bytes.
+        let stored_connection = fixture
+            .account
+            .get_connection(fixture.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        let binding = ordinary_agreement::binding(
+            stored_connection.binding.bucket.owner_id,
+            stored_connection.binding.bucket.bucket_id,
+            fixture.workspace,
+            fixture.root_item,
+        );
+        remote.seed("same.txt", bytes, Some("2026-12-04T00:00:00Z"));
+        remote.seed("extra.txt", b"extra", Some("2026-12-04T00:00:00Z"));
+        for (path, seeded_item, seeded_version) in [
+            ("same.txt", item, base_version),
+            ("extra.txt", other, other_version),
+        ] {
+            remote.seed_present_agreement(
+                &OrdinaryPath::new(path.to_owned()).unwrap(),
+                binding.clone(),
+                seeded_item,
+                seeded_version,
+                revision,
+            );
+        }
+        record_common_bases(
+            &fixture.account,
+            fixture.connection,
+            initial,
+            &[root, file.clone(), extra.clone()],
+        )
+        .await
+        .unwrap();
+        for (record, content_bytes) in [(&file, bytes.as_slice()), (&extra, b"extra".as_slice())] {
+            let state = hfdrive_core::reconcile::ItemState::from_record(
+                record,
+                Some(hfdrive_core::storage::Sha256Digest::of(content_bytes)),
+                Some(content_bytes.len() as u64),
+            )
+            .unwrap();
+            fixture
+                .account
+                .upsert_item(plan::target_registry_item(fixture.connection, &state, &[]))
+                .await
+                .unwrap();
+        }
+        fixture
+            .account
+            .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+            .await
+            .unwrap();
+
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        let base_json = fixture
+            .account
+            .get_common_base(fixture.connection, item, initial)
+            .await
+            .unwrap()
+            .map(|row| row.item_json);
+        let content = |operation: OperationId, version: VersionId, generation: u64| {
+            std::fs::write(fixture.root.join("same.txt"), bytes).unwrap();
+            intent_entry(
+                fixture.connection,
+                operation,
+                Some(item),
+                Some(initial),
+                base_json.clone(),
+                generation,
+                &SyncIntent::Content {
+                    item_id: *item.as_uuid(),
+                    content: PendingContent {
+                        upload_id: *UploadId::new().as_uuid(),
+                        version_id: *version.as_uuid(),
+                        modified_at: "2026-12-04T00:00:01Z".to_owned(),
+                    },
+                },
+            )
+            .unwrap()
+        };
+        // Two captured generations with one payload: the bytes equal the
+        // committed content, so both read converged although only the highest
+        // observed generation may claim the placeholder's guard. The
+        // generation order is set independently of the processing order: the
+        // newer member is recorded and uploaded first — the previously
+        // failing disposition order — while carrying the higher observed
+        // generation, so exactly-once settlement is proved for it. Both
+        // captures observe the file's final state, so the stamped capture's
+        // journaled evidence always describes the live bytes.
+        for _ in 0..2 {
+            fixture
+                .account
+                .bump_observation(fixture.connection, item, None)
+                .await
+                .unwrap();
+        }
+        let fresh_operation = OperationId::new();
+        let fresh_version = VersionId::new();
+        let stale_operation = OperationId::new();
+        let stale_version = VersionId::new();
+        let stale_entry = content(stale_operation, stale_version, 1);
+        let fresh_entry = content(fresh_operation, fresh_version, 2);
+        fixture.account.record_outbox(fresh_entry).await.unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, fresh_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+        fixture.account.record_outbox(stale_entry).await.unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, stale_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+        // Both generation bindings are established before any round runs.
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, fresh_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .observed_generation,
+            2
+        );
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, stale_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .observed_generation,
+            1,
+            "the generation order is independent of the insertion order"
+        );
+        // The unrelated deletion commits in the same round.
+        let delete_operation = OperationId::new();
+        let entry = intent_entry(
+            fixture.connection,
+            delete_operation,
+            Some(other),
+            Some(initial),
+            None,
+            1,
+            &SyncIntent::Delete {
+                item_id: *other.as_uuid(),
+            },
+        )
+        .unwrap();
+        fixture
+            .account
+            .record_observed_work(None, entry, None)
+            .await
+            .unwrap();
+
+        // The newest equal-byte capture stamps the settled HEAD version; the
+        // superseded one settles as bookkeeping and is never stamped.
+        MARK_TARGET.with(|expected| {
+            assert!(
+                expected
+                    .borrow_mut()
+                    .replace((
+                        fixture.root.join("same.txt"),
+                        apply::file_identity(fixture.workspace, item, base_version),
+                    ))
+                    .is_none()
+            );
+        });
+        remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+        let first = run_round(&context, true).await.unwrap();
+        assert!(
+            MARK_TARGET.with(|expected| expected.borrow().is_none()),
+            "the newest generation stamps the settled version exactly once"
+        );
+        for operation in [stale_operation, fresh_operation, delete_operation] {
+            assert_eq!(
+                first
+                    .published_operations
+                    .iter()
+                    .filter(|published| **published == operation)
+                    .count(),
+                1,
+                "each prepared member settles exactly once"
+            );
+            assert_eq!(
+                fixture
+                    .account
+                    .outbox_entry(fixture.connection, operation)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                OutboxState::Complete,
+                "a row that already closed is never transitioned again"
+            );
+        }
+        assert!(
+            fixture
+                .account
+                .list_active_outbox(fixture.connection, u32::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let second = run_round(&context, true).await.unwrap();
+        assert!(second.published_operations.is_empty());
+        assert_eq!(remote.published_candidates().len(), 1);
+        fixture.state.close().await.unwrap();
+    }
+
+    /// A landed candidate parks its published capture beside a bookkeeping
+    /// member whose own payload equals an unrelated committed item's content.
+    /// Recovery settles the group: the proven-equal capture runs the guarded
+    /// mark **first** — the adopted namespace's identity is a durable receipt
+    /// on the live placeholder — before its superseded closure clears the
+    /// current generation, while the parked capture keeps its deferred
+    /// conversion instead of being stamped blindly.
+    #[tokio::test]
+    async fn proven_equal_capture_in_candidate_recovery_gets_guarded_mark_and_receipt() {
+        let fixture = connection_fixture().await;
+        let remote = MemoryRemote::new(16, 4);
+        let initial = CommitId::new();
+        let revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            revision,
+        );
+        let base_f_version = VersionId::new();
+        let edited = ItemId::new();
+        let edited_file = item_record(
+            edited,
+            Some(fixture.root_item),
+            "f.txt",
+            ItemKind::File,
+            Some(base_f_version),
+            revision,
+        );
+        let base_g_version = VersionId::new();
+        let equal = ItemId::new();
+        let equal_file = item_record(
+            equal,
+            Some(fixture.root_item),
+            "g.txt",
+            ItemKind::File,
+            Some(base_g_version),
+            revision,
+        );
+        let equal_bytes = b"g-same";
+        let (mut metadata, _catalog_root, mut head) = committed_catalog(
+            fixture.workspace,
+            initial,
+            &[root.clone(), edited_file.clone(), equal_file.clone()],
+        )
+        .await;
+        for (record, body) in &mut metadata {
+            match record {
+                MetadataRecord::Version(version) if *version == base_f_version => {
+                    *body = version_content_metadata(fixture.workspace, base_f_version, b"f-base")
+                }
+                MetadataRecord::Version(version) if *version == base_g_version => {
+                    *body = version_content_metadata(fixture.workspace, base_g_version, equal_bytes)
+                }
+                _ => {}
+            }
+        }
+        head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+        remote.serve_catalog(head, metadata);
+        let stored_connection = fixture
+            .account
+            .get_connection(fixture.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        let binding = ordinary_agreement::binding(
+            stored_connection.binding.bucket.owner_id,
+            stored_connection.binding.bucket.bucket_id,
+            fixture.workspace,
+            fixture.root_item,
+        );
+        remote.seed("f.txt", b"f-base", Some("2026-12-04T00:00:00Z"));
+        remote.seed("g.txt", equal_bytes, Some("2026-12-04T00:00:00Z"));
+        for (path, seeded_item, seeded_version) in [
+            ("f.txt", edited, base_f_version),
+            ("g.txt", equal, base_g_version),
+        ] {
+            remote.seed_present_agreement(
+                &OrdinaryPath::new(path.to_owned()).unwrap(),
+                binding.clone(),
+                seeded_item,
+                seeded_version,
+                revision,
+            );
+        }
+        record_common_bases(
+            &fixture.account,
+            fixture.connection,
+            initial,
+            &[root, edited_file.clone(), equal_file.clone()],
+        )
+        .await
+        .unwrap();
+        for (record, content_bytes) in [
+            (&edited_file, b"f-base".as_slice()),
+            (&equal_file, equal_bytes.as_slice()),
+        ] {
+            let state = hfdrive_core::reconcile::ItemState::from_record(
+                record,
+                Some(hfdrive_core::storage::Sha256Digest::of(content_bytes)),
+                Some(content_bytes.len() as u64),
+            )
+            .unwrap();
+            fixture
+                .account
+                .upsert_item(plan::target_registry_item(fixture.connection, &state, &[]))
+                .await
+                .unwrap();
+        }
+        fixture
+            .account
+            .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+            .await
+            .unwrap();
+
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        let capture = |item: ItemId,
+                       file: &str,
+                       operation: OperationId,
+                       version: VersionId,
+                       base_json: Option<String>,
+                       write: &[u8]| {
+            std::fs::write(fixture.root.join(file), write).unwrap();
+            intent_entry(
+                fixture.connection,
+                operation,
+                Some(item),
+                Some(initial),
+                base_json,
+                1,
+                &SyncIntent::Content {
+                    item_id: *item.as_uuid(),
+                    content: PendingContent {
+                        upload_id: *UploadId::new().as_uuid(),
+                        version_id: *version.as_uuid(),
+                        modified_at: "2026-12-04T00:00:01Z".to_owned(),
+                    },
+                },
+            )
+            .unwrap()
+        };
+        let edited_base = fixture
+            .account
+            .get_common_base(fixture.connection, edited, initial)
+            .await
+            .unwrap()
+            .map(|row| row.item_json);
+        let equal_base = fixture
+            .account
+            .get_common_base(fixture.connection, equal, initial)
+            .await
+            .unwrap()
+            .map(|row| row.item_json);
+        // A publishes its edit of f.txt; B's payload equals the committed
+        // g.txt content and closes as bookkeeping in the same dispatched
+        // candidate — its own operation is never a member of that candidate.
+        let publish_operation = OperationId::new();
+        let publish_version = VersionId::new();
+        fixture
+            .account
+            .record_observed_work(
+                None,
+                capture(
+                    edited,
+                    "f.txt",
+                    publish_operation,
+                    publish_version,
+                    edited_base,
+                    b"f-new",
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, publish_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+        let equal_operation = OperationId::new();
+        let equal_version = VersionId::new();
+        fixture
+            .account
+            .record_observed_work(
+                None,
+                capture(
+                    equal,
+                    "g.txt",
+                    equal_operation,
+                    equal_version,
+                    equal_base,
+                    equal_bytes,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, equal_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+
+        // The candidate lands but its response is lost: every prepared member
+        // parks with the same candidate evidence.
+        remote.script_landed_ambiguous_publication();
+        let parked = run_round(&context, true).await.unwrap();
+        assert!(
+            parked.published_operations.is_empty(),
+            "an unknown publication result is never reported as published"
+        );
+        for operation in [publish_operation, equal_operation] {
+            assert_eq!(
+                fixture
+                    .account
+                    .outbox_entry(fixture.connection, operation)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                OutboxState::PublishUnknown
+            );
+        }
+
+        // A newer local edit owns f.txt now: the parked capture keeps its
+        // deferred conversion and is never stamped over that generation.
+        let live =
+            hfdrive_windows::filesystem::volume::query_file_state(&fixture.root.join("f.txt"))
+                .unwrap();
+        fixture
+            .account
+            .bump_observation(
+                fixture.connection,
+                edited,
+                live.usn.and_then(|usn| u64::try_from(usn).ok()),
+            )
+            .await
+            .unwrap();
+
+        // Recovery settles the landed candidate: the proven-equal capture's
+        // guarded mark lands the adopted namespace's identity as a durable
+        // receipt before its superseded closure.
+        MARK_TARGET.with(|expected| {
+            assert!(
+                expected
+                    .borrow_mut()
+                    .replace((
+                        fixture.root.join("g.txt"),
+                        apply::file_identity(fixture.workspace, equal, base_g_version),
+                    ))
+                    .is_none()
+            );
+        });
+        let recovered = run_round(&context, true).await.unwrap();
+        assert!(
+            MARK_TARGET.with(|expected| expected.borrow().is_none()),
+            "the proven-equal capture is marked under the adopted namespace identity"
+        );
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, equal_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete,
+            "the proven-equal capture closes only after its guarded mark"
+        );
+        let receipt = fixture
+            .account
+            .observation(fixture.connection, equal)
+            .await
+            .unwrap()
+            .unwrap();
+        let live =
+            hfdrive_windows::filesystem::volume::query_file_state(&fixture.root.join("g.txt"))
+                .unwrap();
+        assert_eq!(
+            receipt.observed_usn,
+            live.usn.and_then(|usn| u64::try_from(usn).ok()),
+            "the mark rebinds the observation cursor as its durable receipt"
+        );
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, publish_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::LocalApplyPending,
+            "the parked capture keeps its deferred conversion, never a blind stamp"
+        );
+        assert!(recovered.committed.is_empty());
+        fixture.state.close().await.unwrap();
+    }
+
+    /// The post-batch digest proof: a peer-committed equal-byte edit supplies
+    /// the selected version while the local rename won the location. The
+    /// capture's own omitted version record can never be stamped; the mark
+    /// adopts the selected version's identity at the rename's observed target
+    /// through the coherent replay proof — size and digest against the
+    /// namespace's own facts, never the version id alone.
+    #[tokio::test]
+    async fn post_batch_digest_proof_marks_the_equal_byte_peer_edit_at_the_renamed_path() {
+        let fixture = connection_fixture().await;
+        let remote = MemoryRemote::new(16, 4);
+        let initial = CommitId::new();
+        let base_revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            base_revision,
+        );
+        let base_version = VersionId::new();
+        let item = ItemId::new();
+        let file = item_record(
+            item,
+            Some(fixture.root_item),
+            "same.txt",
+            ItemKind::File,
+            Some(base_version),
+            base_revision,
+        );
+        // The peer commits an equal-byte content edit; its version supplies
+        // the selected identity.
+        let peer_commit = CommitId::new();
+        let peer_revision = OperationId::new();
+        let peer_version = VersionId::new();
+        let bytes = b"same";
+        let peer_file = ItemRecord {
+            item_revision: peer_revision,
+            content_version_id: Some(peer_version),
+            content_operation: peer_revision,
+            ..file.clone()
+        };
+        let (mut metadata, _catalog_root, mut head) = committed_catalog(
+            fixture.workspace,
+            peer_commit,
+            &[root.clone(), peer_file.clone()],
+        )
+        .await;
+        metadata.push((
+            MetadataRecord::Version(base_version),
+            version_content_metadata(fixture.workspace, base_version, b"base"),
+        ));
+        let peer_body = version_content_metadata(fixture.workspace, peer_version, bytes);
+        let peer_object = format::from_version_bytes(&peer_body).unwrap().object_key;
+        for (record, body) in &mut metadata {
+            match record {
+                MetadataRecord::Version(version) if *version == peer_version => {
+                    *body = peer_body.clone()
+                }
+                MetadataRecord::Commit(commit) if *commit == peer_commit => {
+                    let mut committed = format::from_commit_bytes(body).unwrap();
+                    committed.parent_commit_id = Some(initial);
+                    committed.operation_ids = vec![peer_revision];
+                    committed.changes = vec![format::ItemChange {
+                        item_id: item,
+                        change: format::ChangeKind::Content,
+                        old_revision: Some(base_revision),
+                        new_revision: peer_revision,
+                    }];
+                    *body = format::to_commit_bytes(&committed).unwrap().into();
+                }
+                _ => {}
+            }
+        }
+        remote.seed_payload(peer_object, bytes);
+        remote.seed("same.txt", bytes, Some("2026-12-04T00:00:00Z"));
+        head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+        remote.serve_catalog(head, metadata);
+        let stored_connection = fixture
+            .account
+            .get_connection(fixture.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        let binding = ordinary_agreement::binding(
+            stored_connection.binding.bucket.owner_id,
+            stored_connection.binding.bucket.bucket_id,
+            fixture.workspace,
+            fixture.root_item,
+        );
+        remote.seed_present_agreement(
+            &OrdinaryPath::new("same.txt".to_owned()).unwrap(),
+            binding,
+            item,
+            peer_version,
+            peer_revision,
+        );
+        record_common_bases(
+            &fixture.account,
+            fixture.connection,
+            initial,
+            &[root, file.clone()],
+        )
+        .await
+        .unwrap();
+        let base_state = hfdrive_core::reconcile::ItemState::from_record(
+            &file,
+            Some(hfdrive_core::storage::Sha256Digest::of(b"base")),
+            Some(4),
+        )
+        .unwrap();
+        fixture
+            .account
+            .upsert_item(plan::target_registry_item(
+                fixture.connection,
+                &base_state,
+                &[],
+            ))
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+            .await
+            .unwrap();
+
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        // The local capture holds exactly the peer's bytes; its own version
+        // record is deliberately omitted from every commit.
+        std::fs::write(fixture.root.join("same.txt"), bytes).unwrap();
+        let live =
+            hfdrive_windows::filesystem::volume::query_file_state(&fixture.root.join("same.txt"))
+                .unwrap();
+        let observation = fixture
+            .account
+            .bump_observation(
+                fixture.connection,
+                item,
+                live.usn.and_then(|usn| u64::try_from(usn).ok()),
+            )
+            .await
+            .unwrap();
+        let capture_operation = OperationId::new();
+        let capture_version = VersionId::new();
+        let base_json = fixture
+            .account
+            .get_common_base(fixture.connection, item, initial)
+            .await
+            .unwrap()
+            .map(|row| row.item_json);
+        let entry = intent_entry(
+            fixture.connection,
+            capture_operation,
+            Some(item),
+            Some(initial),
+            base_json.clone(),
+            observation.generation,
+            &SyncIntent::Content {
+                item_id: *item.as_uuid(),
+                content: PendingContent {
+                    upload_id: *UploadId::new().as_uuid(),
+                    version_id: *capture_version.as_uuid(),
+                    modified_at: "2026-12-04T00:00:01Z".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+        fixture
+            .account
+            .record_observed_work(None, entry, None)
+            .await
+            .unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, capture_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+        // The observed local rename wins the location.
+        std::fs::rename(
+            fixture.root.join("same.txt"),
+            fixture.root.join("moved.txt"),
+        )
+        .unwrap();
+        let moved =
+            hfdrive_windows::filesystem::volume::query_file_state(&fixture.root.join("moved.txt"))
+                .unwrap();
+        let move_observation = fixture
+            .account
+            .bump_observation(
+                fixture.connection,
+                item,
+                moved.usn.and_then(|usn| u64::try_from(usn).ok()),
+            )
+            .await
+            .unwrap();
+        let move_operation = OperationId::new();
+        let entry = intent_entry(
+            fixture.connection,
+            move_operation,
+            Some(item),
+            Some(initial),
+            base_json,
+            move_observation.generation,
+            &SyncIntent::Move {
+                item_id: *item.as_uuid(),
+                parent_id: *fixture.root_item.as_uuid(),
+                name: "moved.txt".to_owned(),
+            },
+        )
+        .unwrap();
+        fixture
+            .account
+            .record_observed_work(None, entry, None)
+            .await
+            .unwrap();
+
+        // The moved placeholder already carries the pending identity; only
+        // the coherent replay proof at the observed move target may rebind
+        // its guard — under the selected version's identity, never the
+        // capture's nonexistent version record.
+        CONVERTED_TARGET.with(|target| {
+            assert!(
+                target
+                    .borrow_mut()
+                    .replace((
+                        fixture.root.join("moved.txt"),
+                        apply::file_identity(fixture.workspace, item, peer_version),
+                    ))
+                    .is_none()
+            );
+        });
+        remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+        let first = run_round(&context, true).await.unwrap();
+        assert!(first.published_operations.contains(&capture_operation));
+        assert!(first.published_operations.contains(&move_operation));
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, capture_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete
+        );
+        assert_eq!(
+            std::fs::read(fixture.root.join("moved.txt")).unwrap(),
+            bytes
+        );
+        let candidates = remote.published_candidates();
+        assert_eq!(candidates.len(), 1);
+        let sealed = sealed_matches_candidate(&context, &candidates[0]).await;
+        assert_eq!(
+            sealed.get(item).unwrap().content_version_id,
+            Some(peer_version),
+            "the equal-byte peer edit supplies the selected version"
+        );
+        assert_eq!(
+            sealed.get(item).unwrap().name,
+            "moved.txt",
+            "the local rename won the location"
+        );
+        let observation = fixture
+            .account
+            .observation(fixture.connection, item)
+            .await
+            .unwrap()
+            .unwrap();
+        let live =
+            hfdrive_windows::filesystem::volume::query_file_state(&fixture.root.join("moved.txt"))
+                .unwrap();
+        assert_eq!(
+            observation.observed_usn,
+            live.usn.and_then(|usn| u64::try_from(usn).ok()),
+            "the coherent replay proof rebinds the cursor at the move target"
+        );
+        fixture.state.close().await.unwrap();
+    }
+
+    /// A peer content winner and two equal-payload local captures keep both:
+    /// the preserved conflict copy owns the newer capture's payload. The
+    /// parked candidate's recovery retires the older capture as unstamped
+    /// bookkeeping — its supersession proven at the newer capture's selected
+    /// copy owner — while the newer capture's guarded conversion marks
+    /// exactly that copy owner and never the contested path.
+    #[tokio::test]
+    async fn recovery_supersession_proves_at_the_newer_capture_selected_copy_owner() {
+        let fixture = connection_fixture().await;
+        let remote = MemoryRemote::new(16, 4);
+        let initial = CommitId::new();
+        let base_revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            base_revision,
+        );
+        let base_version = VersionId::new();
+        let base_bytes = b"base";
+        let item = ItemId::new();
+        let file = item_record(
+            item,
+            Some(fixture.root_item),
+            "same.txt",
+            ItemKind::File,
+            Some(base_version),
+            base_revision,
+        );
+        // The peer commits the winning content edit.
+        let peer_commit = CommitId::new();
+        let peer_revision = OperationId::new();
+        let peer_version = VersionId::new();
+        let peer_bytes = b"peer";
+        let peer_file = ItemRecord {
+            item_revision: peer_revision,
+            content_version_id: Some(peer_version),
+            content_operation: peer_revision,
+            ..file.clone()
+        };
+        let (mut metadata, _catalog_root, mut head) = committed_catalog(
+            fixture.workspace,
+            peer_commit,
+            &[root.clone(), peer_file.clone()],
+        )
+        .await;
+        metadata.push((
+            MetadataRecord::Version(base_version),
+            version_content_metadata(fixture.workspace, base_version, base_bytes),
+        ));
+        let peer_body = version_content_metadata(fixture.workspace, peer_version, peer_bytes);
+        let peer_object = format::from_version_bytes(&peer_body).unwrap().object_key;
+        for (record, body) in &mut metadata {
+            match record {
+                MetadataRecord::Version(version) if *version == peer_version => {
+                    *body = peer_body.clone()
+                }
+                MetadataRecord::Commit(commit) if *commit == peer_commit => {
+                    let mut committed = format::from_commit_bytes(body).unwrap();
+                    committed.parent_commit_id = Some(initial);
+                    committed.operation_ids = vec![peer_revision];
+                    committed.changes = vec![format::ItemChange {
+                        item_id: item,
+                        change: format::ChangeKind::Content,
+                        old_revision: Some(base_revision),
+                        new_revision: peer_revision,
+                    }];
+                    *body = format::to_commit_bytes(&committed).unwrap().into();
+                }
+                _ => {}
+            }
+        }
+        remote.seed_payload(peer_object, peer_bytes);
+        remote.seed("same.txt", peer_bytes, Some("2026-12-04T00:00:00Z"));
+        head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+        remote.serve_catalog(head, metadata);
+        let stored_connection = fixture
+            .account
+            .get_connection(fixture.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        let binding = ordinary_agreement::binding(
+            stored_connection.binding.bucket.owner_id,
+            stored_connection.binding.bucket.bucket_id,
+            fixture.workspace,
+            fixture.root_item,
+        );
+        remote.seed_present_agreement(
+            &OrdinaryPath::new("same.txt".to_owned()).unwrap(),
+            binding,
+            item,
+            peer_version,
+            peer_revision,
+        );
+        record_common_bases(
+            &fixture.account,
+            fixture.connection,
+            initial,
+            &[root, file.clone()],
+        )
+        .await
+        .unwrap();
+        let base_state = hfdrive_core::reconcile::ItemState::from_record(
+            &file,
+            Some(hfdrive_core::storage::Sha256Digest::of(base_bytes)),
+            Some(base_bytes.len() as u64),
+        )
+        .unwrap();
+        fixture
+            .account
+            .upsert_item(plan::target_registry_item(
+                fixture.connection,
+                &base_state,
+                &[],
+            ))
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+            .await
+            .unwrap();
+
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        // Two equal-payload local captures of the contested file.
+        let local_bytes = b"local";
+        let base_json = fixture
+            .account
+            .get_common_base(fixture.connection, item, initial)
+            .await
+            .unwrap()
+            .map(|row| row.item_json);
+        let capture = |operation: OperationId, version: VersionId| {
+            std::fs::write(fixture.root.join("same.txt"), local_bytes).unwrap();
+            intent_entry(
+                fixture.connection,
+                operation,
+                Some(item),
+                Some(initial),
+                base_json.clone(),
+                1,
+                &SyncIntent::Content {
+                    item_id: *item.as_uuid(),
+                    content: PendingContent {
+                        upload_id: *UploadId::new().as_uuid(),
+                        version_id: *version.as_uuid(),
+                        modified_at: "2026-12-04T00:00:01Z".to_owned(),
+                    },
+                },
+            )
+            .unwrap()
+        };
+        // Durable local operations sort above the peer's UUIDv4 revision, so
+        // the peer's content side deterministically wins the contested name
+        // and the local payload is preserved at the conflict copy.
+        let stale_operation = OperationId::from_uuid(uuid::Uuid::from_u128(u128::MAX - 1)).unwrap();
+        let stale_version = VersionId::new();
+        fixture
+            .account
+            .record_observed_work(None, capture(stale_operation, stale_version), None)
+            .await
+            .unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, stale_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+        let fresh_operation = OperationId::from_uuid(uuid::Uuid::from_u128(u128::MAX)).unwrap();
+        let fresh_version = VersionId::new();
+        fixture
+            .account
+            .record_observed_work(None, capture(fresh_operation, fresh_version), None)
+            .await
+            .unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, fresh_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+
+        // The keep-both resolution lands but its response is lost: both
+        // captures park with the same candidate evidence.
+        remote.script_landed_ambiguous_publication();
+        run_round(&context, true).await.unwrap();
+        for operation in [stale_operation, fresh_operation] {
+            assert_eq!(
+                fixture
+                    .account
+                    .outbox_entry(fixture.connection, operation)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                OutboxState::PublishUnknown
+            );
+        }
+        let candidates = remote.published_candidates();
+        assert_eq!(candidates.len(), 1);
+        let candidate = candidate_view(&context, &candidates[0]).await;
+        let copy = candidate
+            .iter()
+            .find(|state| state.name.contains("(conflict "))
+            .expect("the keep-both resolution preserves the local capture")
+            .clone();
+        assert_ne!(copy.item_id, item);
+        assert_eq!(
+            copy.content_sha256,
+            Some(hfdrive_core::storage::Sha256Digest::of(local_bytes))
+        );
+
+        // Recovery settles the parked group at the newer capture's selected
+        // copy owner: only that owner is stamped, and only for the newer
+        // capture's guarded conversion. The winner's placeholder then claims
+        // the path the copy's guarded rename vacated.
+        MARK_TARGET.with(|expected| {
+            assert!(
+                expected
+                    .borrow_mut()
+                    .replace((
+                        fixture.root.join(&copy.name),
+                        apply::file_identity(
+                            fixture.workspace,
+                            copy.item_id,
+                            copy.content_version_id.unwrap(),
+                        ),
+                    ))
+                    .is_none()
+            );
+        });
+        CREATE_TARGET.with(|expectation| {
+            assert!(expectation.borrow_mut().is_empty());
+            expectation.borrow_mut().push(ExpectedCreation {
+                base: fixture.root.clone(),
+                workspace: fixture.workspace,
+                size: peer_bytes.len() as u64,
+                directory: false,
+                identity: Some(apply::file_identity(fixture.workspace, item, peer_version)),
+            });
+        });
+        run_round(&context, true).await.unwrap();
+        assert!(
+            MARK_TARGET.with(|expected| expected.borrow().is_none()),
+            "the newer capture's conversion marks its selected copy owner"
+        );
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, stale_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete,
+            "the older capture is superseded at the copy owner as unstamped bookkeeping"
+        );
+        assert_eq!(
+            std::fs::read(fixture.root.join(&copy.name)).unwrap(),
+            local_bytes,
+            "the preserved payload lives at the copy owner"
+        );
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, fresh_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::LocalApplyPending
+        );
+        fixture.state.close().await.unwrap();
+    }
+
+    /// The keep-both transfer's guarded rename vacates the contested path for
+    /// the winner's create. The create is never dispatched alone into the
+    /// still-occupied path: it waits for the conflict-copy rename even as the
+    /// plan's remaining work crosses later commit batches, so nothing
+    /// collides and requeues.
+    #[tokio::test]
+    async fn winner_create_waits_for_the_conflict_copy_rename_across_commit_batches() {
+        let fixture = connection_fixture().await;
+        let remote = MemoryRemote::new(16, 3);
+        let initial = CommitId::new();
+        let base_revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            base_revision,
+        );
+        let base_version = VersionId::new();
+        let base_bytes = b"base";
+        let item = ItemId::new();
+        let file = item_record(
+            item,
+            Some(fixture.root_item),
+            "same.txt",
+            ItemKind::File,
+            Some(base_version),
+            base_revision,
+        );
+        let peer_commit = CommitId::new();
+        let peer_revision = OperationId::new();
+        let peer_version = VersionId::new();
+        let peer_bytes = b"peer-winner";
+        let peer_file = ItemRecord {
+            item_revision: peer_revision,
+            content_version_id: Some(peer_version),
+            content_operation: peer_revision,
+            ..file.clone()
+        };
+        let (mut metadata, _catalog_root, mut head) = committed_catalog(
+            fixture.workspace,
+            peer_commit,
+            &[root.clone(), peer_file.clone()],
+        )
+        .await;
+        metadata.push((
+            MetadataRecord::Version(base_version),
+            version_content_metadata(fixture.workspace, base_version, base_bytes),
+        ));
+        let peer_body = version_content_metadata(fixture.workspace, peer_version, peer_bytes);
+        let peer_object = format::from_version_bytes(&peer_body).unwrap().object_key;
+        for (record, body) in &mut metadata {
+            match record {
+                MetadataRecord::Version(version) if *version == peer_version => {
+                    *body = peer_body.clone()
+                }
+                MetadataRecord::Commit(commit) if *commit == peer_commit => {
+                    let mut committed = format::from_commit_bytes(body).unwrap();
+                    committed.parent_commit_id = Some(initial);
+                    committed.operation_ids = vec![peer_revision];
+                    committed.changes = vec![format::ItemChange {
+                        item_id: item,
+                        change: format::ChangeKind::Content,
+                        old_revision: Some(base_revision),
+                        new_revision: peer_revision,
+                    }];
+                    *body = format::to_commit_bytes(&committed).unwrap().into();
+                }
+                _ => {}
+            }
+        }
+        remote.seed_payload(peer_object, peer_bytes);
+        remote.seed("same.txt", peer_bytes, Some("2026-12-04T00:00:00Z"));
+        head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+        remote.serve_catalog(head, metadata);
+        let stored_connection = fixture
+            .account
+            .get_connection(fixture.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        let binding = ordinary_agreement::binding(
+            stored_connection.binding.bucket.owner_id,
+            stored_connection.binding.bucket.bucket_id,
+            fixture.workspace,
+            fixture.root_item,
+        );
+        remote.seed_present_agreement(
+            &OrdinaryPath::new("same.txt".to_owned()).unwrap(),
+            binding,
+            item,
+            peer_version,
+            peer_revision,
+        );
+        record_common_bases(
+            &fixture.account,
+            fixture.connection,
+            initial,
+            &[root, file.clone()],
+        )
+        .await
+        .unwrap();
+        let base_state = hfdrive_core::reconcile::ItemState::from_record(
+            &file,
+            Some(hfdrive_core::storage::Sha256Digest::of(base_bytes)),
+            Some(base_bytes.len() as u64),
+        )
+        .unwrap();
+        fixture
+            .account
+            .upsert_item(plan::target_registry_item(
+                fixture.connection,
+                &base_state,
+                &[],
+            ))
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+            .await
+            .unwrap();
+        // The plan's bulk work fills the first commit bound exactly; the
+        // contested pair's claims start the next batch, so the first selected
+        // batch omits the conflict copy.
+        seed_excluded_bulk(&fixture, &remote, format::MAX_COMMIT_OPERATIONS - 1).await;
+
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        let local_bytes = b"local-capture";
+        std::fs::write(fixture.root.join("same.txt"), local_bytes).unwrap();
+        let live =
+            hfdrive_windows::filesystem::volume::query_file_state(&fixture.root.join("same.txt"))
+                .unwrap();
+        let observation = fixture
+            .account
+            .bump_observation(
+                fixture.connection,
+                item,
+                live.usn.and_then(|usn| u64::try_from(usn).ok()),
+            )
+            .await
+            .unwrap();
+        // A durable local operation sorts above every UUIDv4 ordinary
+        // operation, so the peer's content side deterministically wins.
+        let local_operation = OperationId::from_uuid(uuid::Uuid::from_u128(u128::MAX)).unwrap();
+        let local_version = VersionId::new();
+        let base_json = fixture
+            .account
+            .get_common_base(fixture.connection, item, initial)
+            .await
+            .unwrap()
+            .map(|row| row.item_json);
+        let entry = intent_entry(
+            fixture.connection,
+            local_operation,
+            Some(item),
+            Some(initial),
+            base_json,
+            observation.generation,
+            &SyncIntent::Content {
+                item_id: *item.as_uuid(),
+                content: PendingContent {
+                    upload_id: *UploadId::new().as_uuid(),
+                    version_id: *local_version.as_uuid(),
+                    modified_at: "2026-12-04T00:00:01Z".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+        fixture
+            .account
+            .record_observed_work(None, entry, None)
+            .await
+            .unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, local_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+
+        let ident = hfdrive_core::reconcile::conflict_identity(
+            fixture.workspace,
+            hfdrive_core::reconcile::ConflictKind::ContentDivergence,
+            &[item],
+            &[local_operation, peer_revision],
+        );
+        let copy = ident.copy_item_id;
+        let conflict_name = hfdrive_core::reconcile::conflict_name("same.txt", ident.conflict_id);
+        MARK_TARGET.with(|expected| {
+            assert!(
+                expected
+                    .borrow_mut()
+                    .replace((
+                        fixture.root.join(&conflict_name),
+                        apply::file_identity(fixture.workspace, copy, local_version),
+                    ))
+                    .is_none()
+            );
+        });
+        CREATE_TARGET.with(|expectation| {
+            assert!(expectation.borrow_mut().is_empty());
+            expectation.borrow_mut().push(ExpectedCreation {
+                base: fixture.root.clone(),
+                workspace: fixture.workspace,
+                size: peer_bytes.len() as u64,
+                directory: false,
+                identity: Some(apply::file_identity(fixture.workspace, item, peer_version)),
+            });
+        });
+        remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+        remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+
+        // The first selected batch is exactly the unrelated bulk: it omits
+        // the conflict copy, so the copy's rename cannot run and the winner
+        // create must wait for it instead of colliding with the resident
+        // loser at the contested path.
+        let first = run_round(&context, true).await.unwrap();
+        assert_eq!(first.committed.len(), 1);
+        assert!(!first.published_operations.contains(&local_operation));
+        assert!(
+            MARK_TARGET.with(|expected| expected.borrow().is_some()),
+            "no conflict-copy mark runs before the copy's own batch commits"
+        );
+        assert_eq!(
+            CREATE_TARGET.with(|expectation| expectation.borrow().len()),
+            1,
+            "the winner create waits for the conflict-copy rename"
+        );
+        assert_eq!(
+            std::fs::read(fixture.root.join("same.txt")).unwrap(),
+            local_bytes,
+            "the contested path still holds the captured loser bytes"
+        );
+        assert!(!fixture.root.join(&conflict_name).exists());
+        // The copy's own batch commits next: the guarded rename vacates the
+        // contested path before the winner create fills it.
+        let second = run_round(&context, true).await.unwrap();
+        assert!(second.published_operations.contains(&local_operation));
+        assert!(
+            MARK_TARGET.with(|expected| expected.borrow().is_none()),
+            "the moved placeholder is marked under the copy owner identity"
+        );
+        assert!(CREATE_TARGET.with(|expectation| expectation.borrow().is_empty()));
+        assert_eq!(
+            std::fs::read(fixture.root.join(&conflict_name)).unwrap(),
+            local_bytes,
+            "the conflict-copy rename vacated the contested path first"
+        );
+        assert_eq!(
+            remote.bytes_of("same.txt").unwrap().as_ref(),
+            peer_bytes,
+            "the winner's create landed at the vacated path without colliding"
+        );
+        assert!(
+            fixture
+                .account
+                .pending_local_actions(fixture.connection)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the waiting create never requeued after colliding with the resident loser"
+        );
+        // The plan's bulk work keeps crossing later commit batches after the
+        // contested pair settled.
+        let third = run_round(&context, true).await.unwrap();
+        assert!(third.published_operations.is_empty());
+        assert!(
+            fixture
+                .account
+                .pending_local_actions(fixture.connection)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        fixture.state.close().await.unwrap();
+    }
+
+    /// Distinct older A, newer B and a peer winner C keep both: B's payload
+    /// is preserved at the conflict copy while C takes the contested name.
+    /// Recovery supersedes A at B's **selected copy owner** — its own payload
+    /// equals neither the original (C's) nor anything else there — and A
+    /// closes as unstamped bookkeeping while only B's conversion marks the
+    /// copy owner.
+    #[tokio::test]
+    async fn distinct_recovery_supersession_proves_at_the_selected_copy_owner() {
+        let fixture = connection_fixture().await;
+        let remote = MemoryRemote::new(16, 4);
+        let initial = CommitId::new();
+        let base_revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            base_revision,
+        );
+        let base_version = VersionId::new();
+        let base_bytes = b"base";
+        let item = ItemId::new();
+        let file = item_record(
+            item,
+            Some(fixture.root_item),
+            "same.txt",
+            ItemKind::File,
+            Some(base_version),
+            base_revision,
+        );
+        // C: the peer content winner.
+        let peer_commit = CommitId::new();
+        let peer_revision = OperationId::new();
+        let peer_version = VersionId::new();
+        let peer_bytes = b"peer";
+        let peer_file = ItemRecord {
+            item_revision: peer_revision,
+            content_version_id: Some(peer_version),
+            content_operation: peer_revision,
+            ..file.clone()
+        };
+        let (mut metadata, _catalog_root, mut head) = committed_catalog(
+            fixture.workspace,
+            peer_commit,
+            &[root.clone(), peer_file.clone()],
+        )
+        .await;
+        metadata.push((
+            MetadataRecord::Version(base_version),
+            version_content_metadata(fixture.workspace, base_version, base_bytes),
+        ));
+        let peer_body = version_content_metadata(fixture.workspace, peer_version, peer_bytes);
+        let peer_object = format::from_version_bytes(&peer_body).unwrap().object_key;
+        for (record, body) in &mut metadata {
+            match record {
+                MetadataRecord::Version(version) if *version == peer_version => {
+                    *body = peer_body.clone()
+                }
+                MetadataRecord::Commit(commit) if *commit == peer_commit => {
+                    let mut committed = format::from_commit_bytes(body).unwrap();
+                    committed.parent_commit_id = Some(initial);
+                    committed.operation_ids = vec![peer_revision];
+                    committed.changes = vec![format::ItemChange {
+                        item_id: item,
+                        change: format::ChangeKind::Content,
+                        old_revision: Some(base_revision),
+                        new_revision: peer_revision,
+                    }];
+                    *body = format::to_commit_bytes(&committed).unwrap().into();
+                }
+                _ => {}
+            }
+        }
+        remote.seed_payload(peer_object, peer_bytes);
+        remote.seed("same.txt", peer_bytes, Some("2026-12-04T00:00:00Z"));
+        head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+        remote.serve_catalog(head, metadata);
+        let stored_connection = fixture
+            .account
+            .get_connection(fixture.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        let binding = ordinary_agreement::binding(
+            stored_connection.binding.bucket.owner_id,
+            stored_connection.binding.bucket.bucket_id,
+            fixture.workspace,
+            fixture.root_item,
+        );
+        remote.seed_present_agreement(
+            &OrdinaryPath::new("same.txt".to_owned()).unwrap(),
+            binding,
+            item,
+            peer_version,
+            peer_revision,
+        );
+        record_common_bases(
+            &fixture.account,
+            fixture.connection,
+            initial,
+            &[root, file.clone()],
+        )
+        .await
+        .unwrap();
+        let base_state = hfdrive_core::reconcile::ItemState::from_record(
+            &file,
+            Some(hfdrive_core::storage::Sha256Digest::of(base_bytes)),
+            Some(base_bytes.len() as u64),
+        )
+        .unwrap();
+        fixture
+            .account
+            .upsert_item(plan::target_registry_item(
+                fixture.connection,
+                &base_state,
+                &[],
+            ))
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+            .await
+            .unwrap();
+
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        // A (older) and B (newer) carry distinct payloads: A's supersession
+        // can never lean on byte equality with B.
+        let base_json = fixture
+            .account
+            .get_common_base(fixture.connection, item, initial)
+            .await
+            .unwrap()
+            .map(|row| row.item_json);
+        let capture = |operation: OperationId, version: VersionId, write: &'static [u8]| {
+            std::fs::write(fixture.root.join("same.txt"), write).unwrap();
+            intent_entry(
+                fixture.connection,
+                operation,
+                Some(item),
+                Some(initial),
+                base_json.clone(),
+                1,
+                &SyncIntent::Content {
+                    item_id: *item.as_uuid(),
+                    content: PendingContent {
+                        upload_id: *UploadId::new().as_uuid(),
+                        version_id: *version.as_uuid(),
+                        modified_at: "2026-12-04T00:00:01Z".to_owned(),
+                    },
+                },
+            )
+            .unwrap()
+        };
+        let stale_operation = OperationId::from_uuid(uuid::Uuid::from_u128(u128::MAX - 1)).unwrap();
+        let stale_version = VersionId::new();
+        fixture
+            .account
+            .record_observed_work(
+                None,
+                capture(stale_operation, stale_version, b"older"),
+                None,
+            )
+            .await
+            .unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, stale_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+        let fresh_operation = OperationId::from_uuid(uuid::Uuid::from_u128(u128::MAX)).unwrap();
+        let fresh_version = VersionId::new();
+        fixture
+            .account
+            .record_observed_work(
+                None,
+                capture(fresh_operation, fresh_version, b"newer"),
+                None,
+            )
+            .await
+            .unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, fresh_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+
+        // The keep-both resolution lands but its response is lost.
+        remote.script_landed_ambiguous_publication();
+        run_round(&context, true).await.unwrap();
+        for operation in [stale_operation, fresh_operation] {
+            assert_eq!(
+                fixture
+                    .account
+                    .outbox_entry(fixture.connection, operation)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                OutboxState::PublishUnknown
+            );
+        }
+        let candidates = remote.published_candidates();
+        assert_eq!(candidates.len(), 1);
+        let candidate = candidate_view(&context, &candidates[0]).await;
+        let copy = candidate
+            .iter()
+            .find(|state| state.name.contains("(conflict "))
+            .expect("the keep-both resolution preserves B's payload")
+            .clone();
+        assert_ne!(copy.item_id, item);
+        assert_eq!(
+            copy.content_sha256,
+            Some(hfdrive_core::storage::Sha256Digest::of(b"newer")),
+            "the newer capture's payload is preserved at its selected copy owner"
+        );
+
+        MARK_TARGET.with(|expected| {
+            assert!(
+                expected
+                    .borrow_mut()
+                    .replace((
+                        fixture.root.join(&copy.name),
+                        apply::file_identity(
+                            fixture.workspace,
+                            copy.item_id,
+                            copy.content_version_id.unwrap(),
+                        ),
+                    ))
+                    .is_none()
+            );
+        });
+        CREATE_TARGET.with(|expectation| {
+            assert!(expectation.borrow_mut().is_empty());
+            expectation.borrow_mut().push(ExpectedCreation {
+                base: fixture.root.clone(),
+                workspace: fixture.workspace,
+                size: peer_bytes.len() as u64,
+                directory: false,
+                identity: Some(apply::file_identity(fixture.workspace, item, peer_version)),
+            });
+        });
+        run_round(&context, true).await.unwrap();
+        assert!(
+            MARK_TARGET.with(|expected| expected.borrow().is_none()),
+            "only B's conversion marks the selected copy owner"
+        );
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, stale_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete,
+            "A is superseded at B's selected copy owner despite distinct payloads"
+        );
+        assert_eq!(
+            std::fs::read(fixture.root.join(&copy.name)).unwrap(),
+            b"newer"
+        );
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, fresh_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::LocalApplyPending
+        );
+        fixture.state.close().await.unwrap();
+    }
+
+    /// The conflict-copy rename's destination is occupied: the guarded move
+    /// requeues and the winner's create at the vacating path must stay
+    /// pending — never dispatched alone against the still-resident loser and
+    /// never recorded as another local creation.
+    #[tokio::test]
+    async fn occupied_conflict_copy_destination_keeps_winner_create_pending() {
+        let fixture = connection_fixture().await;
+        let remote = MemoryRemote::new(16, 4);
+        let initial = CommitId::new();
+        let base_revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            base_revision,
+        );
+        let base_version = VersionId::new();
+        let base_bytes = b"base";
+        let item = ItemId::new();
+        let file = item_record(
+            item,
+            Some(fixture.root_item),
+            "same.txt",
+            ItemKind::File,
+            Some(base_version),
+            base_revision,
+        );
+        let peer_commit = CommitId::new();
+        let peer_revision = OperationId::new();
+        let peer_version = VersionId::new();
+        let peer_bytes = b"peer-winner";
+        let peer_file = ItemRecord {
+            item_revision: peer_revision,
+            content_version_id: Some(peer_version),
+            content_operation: peer_revision,
+            ..file.clone()
+        };
+        let (mut metadata, _catalog_root, mut head) = committed_catalog(
+            fixture.workspace,
+            peer_commit,
+            &[root.clone(), peer_file.clone()],
+        )
+        .await;
+        metadata.push((
+            MetadataRecord::Version(base_version),
+            version_content_metadata(fixture.workspace, base_version, base_bytes),
+        ));
+        let peer_body = version_content_metadata(fixture.workspace, peer_version, peer_bytes);
+        let peer_object = format::from_version_bytes(&peer_body).unwrap().object_key;
+        for (record, body) in &mut metadata {
+            match record {
+                MetadataRecord::Version(version) if *version == peer_version => {
+                    *body = peer_body.clone()
+                }
+                MetadataRecord::Commit(commit) if *commit == peer_commit => {
+                    let mut committed = format::from_commit_bytes(body).unwrap();
+                    committed.parent_commit_id = Some(initial);
+                    committed.operation_ids = vec![peer_revision];
+                    committed.changes = vec![format::ItemChange {
+                        item_id: item,
+                        change: format::ChangeKind::Content,
+                        old_revision: Some(base_revision),
+                        new_revision: peer_revision,
+                    }];
+                    *body = format::to_commit_bytes(&committed).unwrap().into();
+                }
+                _ => {}
+            }
+        }
+        remote.seed_payload(peer_object, peer_bytes);
+        remote.seed("same.txt", peer_bytes, Some("2026-12-04T00:00:00Z"));
+        head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+        remote.serve_catalog(head, metadata);
+        let stored_connection = fixture
+            .account
+            .get_connection(fixture.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        let binding = ordinary_agreement::binding(
+            stored_connection.binding.bucket.owner_id,
+            stored_connection.binding.bucket.bucket_id,
+            fixture.workspace,
+            fixture.root_item,
+        );
+        remote.seed_present_agreement(
+            &OrdinaryPath::new("same.txt".to_owned()).unwrap(),
+            binding,
+            item,
+            peer_version,
+            peer_revision,
+        );
+        record_common_bases(
+            &fixture.account,
+            fixture.connection,
+            initial,
+            &[root, file.clone()],
+        )
+        .await
+        .unwrap();
+        let base_state = hfdrive_core::reconcile::ItemState::from_record(
+            &file,
+            Some(hfdrive_core::storage::Sha256Digest::of(base_bytes)),
+            Some(base_bytes.len() as u64),
+        )
+        .unwrap();
+        fixture
+            .account
+            .upsert_item(plan::target_registry_item(
+                fixture.connection,
+                &base_state,
+                &[],
+            ))
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+            .await
+            .unwrap();
+
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        let local_bytes = b"local-capture";
+        std::fs::write(fixture.root.join("same.txt"), local_bytes).unwrap();
+        let live =
+            hfdrive_windows::filesystem::volume::query_file_state(&fixture.root.join("same.txt"))
+                .unwrap();
+        let observation = fixture
+            .account
+            .bump_observation(
+                fixture.connection,
+                item,
+                live.usn.and_then(|usn| u64::try_from(usn).ok()),
+            )
+            .await
+            .unwrap();
+        let local_operation = OperationId::from_uuid(uuid::Uuid::from_u128(u128::MAX)).unwrap();
+        let local_version = VersionId::new();
+        let base_json = fixture
+            .account
+            .get_common_base(fixture.connection, item, initial)
+            .await
+            .unwrap()
+            .map(|row| row.item_json);
+        let entry = intent_entry(
+            fixture.connection,
+            local_operation,
+            Some(item),
+            Some(initial),
+            base_json,
+            observation.generation,
+            &SyncIntent::Content {
+                item_id: *item.as_uuid(),
+                content: PendingContent {
+                    upload_id: *UploadId::new().as_uuid(),
+                    version_id: *local_version.as_uuid(),
+                    modified_at: "2026-12-04T00:00:01Z".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+        fixture
+            .account
+            .record_observed_work(None, entry, None)
+            .await
+            .unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, local_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+
+        let ident = hfdrive_core::reconcile::conflict_identity(
+            fixture.workspace,
+            hfdrive_core::reconcile::ConflictKind::ContentDivergence,
+            &[item],
+            &[local_operation, peer_revision],
+        );
+        let copy = ident.copy_item_id;
+        let conflict_name = hfdrive_core::reconcile::conflict_name("same.txt", ident.conflict_id);
+        // The conflict-copy destination is occupied: the guarded move cannot
+        // land and requeues.
+        std::fs::write(fixture.root.join(&conflict_name), b"occupant").unwrap();
+        CREATE_TARGET.with(|expectation| {
+            assert!(expectation.borrow_mut().is_empty());
+        });
+        remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+        let result = run_round(&context, true).await;
+        assert!(
+            result.is_err(),
+            "the namespace cannot seal while the vacating rename is blocked: {result:?}"
+        );
+        let rows = fixture
+            .account
+            .list_local_actions(fixture.connection, None)
+            .await
+            .unwrap();
+        let rename = rows
+            .iter()
+            .find(|row| row.kind == StateActionKind::Rename)
+            .expect("the transfer rename is journaled");
+        assert_eq!(rename.state, LocalActionState::Requeued);
+        let create = rows
+            .iter()
+            .find(|row| row.kind == StateActionKind::CreatePlaceholder)
+            .expect("the winner create is journaled");
+        assert_eq!(
+            create.state,
+            LocalActionState::Pending,
+            "the winner create waits for the conflict-copy rename instead of colliding"
+        );
+        assert_eq!(
+            std::fs::read(fixture.root.join(&conflict_name)).unwrap(),
+            b"occupant",
+            "the occupied destination is never overwritten"
+        );
+        assert_eq!(
+            std::fs::read(fixture.root.join("same.txt")).unwrap(),
+            local_bytes,
+            "the resident loser still holds the contested path"
+        );
+        assert!(
+            CREATE_TARGET.with(|expectation| expectation.borrow().is_empty()),
+            "no local creation is recorded against the still-occupied path"
+        );
+        // A second full round while the destination remains occupied must not
+        // mistake a root-relative path for a process-CWD absence. The guarded
+        // row stays Requeued and the winner remains dependent on it.
+        let still_occupied = run_round(&context, true).await;
+        assert!(still_occupied.is_err());
+        assert_eq!(
+            fixture
+                .account
+                .local_action(fixture.connection, rename.action_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            LocalActionState::Requeued
+        );
+        assert_eq!(
+            fixture
+                .account
+                .local_action(fixture.connection, create.action_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            LocalActionState::Pending
+        );
+
+        // Freeing the occupant must retry the same durable transfer beyond
+        // its first refusal. The winner create follows that rename in this
+        // recovery round; it is not abandoned with the earlier failed plan.
+        std::fs::remove_file(fixture.root.join(&conflict_name)).unwrap();
+        MARK_TARGET.with(|expected| {
+            assert!(
+                expected
+                    .borrow_mut()
+                    .replace((
+                        fixture.root.join(&conflict_name),
+                        apply::file_identity(fixture.workspace, copy, local_version),
+                    ))
+                    .is_none()
+            );
+        });
+        CREATE_TARGET.with(|expectation| {
+            expectation.borrow_mut().push(ExpectedCreation {
+                base: fixture.root.clone(),
+                workspace: fixture.workspace,
+                size: peer_bytes.len() as u64,
+                directory: false,
+                identity: Some(apply::file_identity(fixture.workspace, item, peer_version)),
+            });
+        });
+        let before_retry = fixture
+            .account
+            .list_local_actions(fixture.connection, None)
+            .await
+            .unwrap();
+        let rename_row = before_retry
+            .iter()
+            .find(|row| row.kind == StateActionKind::Rename)
+            .unwrap();
+        let guard = expected_guard_state(&context, rename_row).await.unwrap();
+        assert!(
+            guard.is_some(),
+            "the freed rename's source guard must still prove: {guard:?}"
+        );
+        // Reoccupation after the executor's free-target precheck is another
+        // refused attempted retry. It must restore Requeued rather than leave
+        // the row InProgress, which would suppress every subsequent pass.
+        let conflict_path = fixture.root.join(&conflict_name);
+        apply::seams::install_before_mutation(Box::new(move |_| {
+            std::fs::write(&conflict_path, b"reoccupied during retry").unwrap();
+        }));
+        let reoccupied = run_round(&context, true).await;
+        assert!(reoccupied.is_err());
+        assert_eq!(
+            fixture
+                .account
+                .local_action(fixture.connection, rename.action_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            LocalActionState::Requeued
+        );
+        std::fs::remove_file(fixture.root.join(&conflict_name)).unwrap();
+
+        // A full later controller round exercises replacement preflight before
+        // the executor. Freeing the destination must not create a replacement
+        // capture that disables this same guarded transfer.
+        let retried = run_round(&context, true).await.unwrap();
+        let rows = fixture
+            .account
+            .list_local_actions(fixture.connection, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            retried.applied_local_actions, 2,
+            "the freed rename and winner create both apply: {retried:?} {rows:?}"
+        );
+        MARK_TARGET.with(|expected| {
+            expected.borrow_mut().take();
+        });
+        assert!(
+            CREATE_TARGET.with(|expectation| expectation.borrow().is_empty()),
+            "the winner create lands after the retried rename: {rows:?}"
+        );
+        let rename = rows
+            .iter()
+            .find(|row| row.action_id == rename.action_id)
+            .unwrap();
+        assert!(matches!(
+            rename.state,
+            LocalActionState::Applied | LocalActionState::Recovered
+        ));
+        let create = rows
+            .iter()
+            .find(|row| row.action_id == create.action_id)
+            .unwrap();
+        assert_eq!(create.state, LocalActionState::Applied);
+        assert_eq!(
+            std::fs::read(fixture.root.join(&conflict_name)).unwrap(),
+            local_bytes,
+            "the retried rename moves the captured loser to its preserved copy"
+        );
+        assert!(fixture.root.join("same.txt").exists());
+        assert_eq!(remote.bytes_of("same.txt").unwrap().as_ref(), peer_bytes);
+        fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn executor_never_loads_completed_rename_history() {
+        let fixture = connection_fixture().await;
+        // A frequently renamed path accumulates completed rows. They are not
+        // unfinished vacating work and must not be loaded even when a create
+        // is pending at that path.
+        let mut poison = None;
+        for index in 0..64 {
+            let action_id = hfdrive_core::ids::ActionId::new();
+            if index == 0 {
+                poison = Some(action_id);
+            }
+            fixture
+                .account
+                .record_local_action(LocalAction {
+                    connection_id: fixture.connection,
+                    action_id,
+                    item_id: Some(ItemId::new()),
+                    kind: StateActionKind::Rename,
+                    expected_file_id: None,
+                    expected_generation: None,
+                    expected_usn: None,
+                    old_version: None,
+                    new_version: None,
+                    source_path: Some("same.txt".into()),
+                    target_path: Some(format!("old-{index}.txt").into()),
+                    recovery_path: None,
+                    state: LocalActionState::Applied,
+                })
+                .await
+                .unwrap();
+        }
+        let database = hfdrive_state::StatePaths::new(fixture.directory.path().join("state"))
+            .account(fixture.account.account_key())
+            .database();
+        {
+            let raw = rusqlite::Connection::open(database).unwrap();
+            raw.execute(
+                "UPDATE local_actions SET source_path = X'FF'
+                 WHERE connection_id = ?1 AND action_id = ?2",
+                rusqlite::params![
+                    fixture.connection.as_bytes().as_slice(),
+                    poison.unwrap().as_uuid().as_bytes().as_slice()
+                ],
+            )
+            .unwrap();
+        }
+        assert!(
+            fixture
+                .account
+                .list_local_actions(fixture.connection, None)
+                .await
+                .is_err(),
+            "the poison proves that a full history listing really decodes it"
+        );
+        let remote = HeadOnlyRemote::default();
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        assert_eq!(
+            execute_pending_actions(&context).await.unwrap(),
+            LocalActionOutcome::default(),
+            "an idle executor is independent of lifetime rename history"
+        );
+
+        let directory = ItemId::new();
+        fixture
+            .account
+            .upsert_item(hfdrive_state::ItemRecord {
+                connection_id: fixture.connection,
+                item_id: directory,
+                parent_id: Some(fixture.root_item),
+                name: "deferred".to_owned(),
+                name_key: "deferred".to_owned(),
+                kind: hfdrive_state::ItemKind::Directory,
+                revision: OperationId::new(),
+                content_version_id: None,
+                deleted: false,
+                metadata_json: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        for (path, state) in [
+            ("deferred", LocalActionState::Requeued),
+            ("deferred/child.txt", LocalActionState::Pending),
+        ] {
+            fixture
+                .account
+                .record_local_action(LocalAction {
+                    connection_id: fixture.connection,
+                    action_id: hfdrive_core::ids::ActionId::new(),
+                    item_id: Some(directory),
+                    kind: StateActionKind::CreatePlaceholder,
+                    expected_file_id: None,
+                    expected_generation: None,
+                    expected_usn: None,
+                    old_version: None,
+                    new_version: None,
+                    source_path: None,
+                    target_path: Some(path.into()),
+                    recovery_path: None,
+                    state,
+                })
+                .await
+                .unwrap();
+        }
+        let outcome = execute_pending_actions(&context).await.unwrap();
+        assert_eq!(outcome.applied, 0);
+        assert!(
+            fixture
+                .account
+                .pending_local_actions(fixture.connection)
+                .await
+                .unwrap()
+                .iter()
+                .any(|action| action.target_path.as_deref()
+                    == Some(std::path::Path::new("deferred/child.txt"))),
+            "the pending child stays deferred without reading completed renames"
+        );
+        fixture.state.close().await.unwrap();
+    }
+
+    /// A file replaced after its capture must never travel to the conflict
+    /// copy: the transfer's guarded rename is bound to the operation's
+    /// journaled capture evidence, and when that evidence no longer matches
+    /// the live source the transfer and its dependent winner create are
+    /// refused together.
+    #[tokio::test]
+    async fn replaced_source_refuses_the_transfer_and_dependent_create() {
+        let fixture = connection_fixture().await;
+        let remote = MemoryRemote::new(16, 4);
+        let initial = CommitId::new();
+        let base_revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            base_revision,
+        );
+        let base_version = VersionId::new();
+        let base_bytes = b"base";
+        let item = ItemId::new();
+        let file = item_record(
+            item,
+            Some(fixture.root_item),
+            "same.txt",
+            ItemKind::File,
+            Some(base_version),
+            base_revision,
+        );
+        let peer_commit = CommitId::new();
+        let peer_revision = OperationId::new();
+        let peer_version = VersionId::new();
+        let peer_bytes = b"peer-winner";
+        let peer_file = ItemRecord {
+            item_revision: peer_revision,
+            content_version_id: Some(peer_version),
+            content_operation: peer_revision,
+            ..file.clone()
+        };
+        let (mut metadata, _catalog_root, mut head) = committed_catalog(
+            fixture.workspace,
+            peer_commit,
+            &[root.clone(), peer_file.clone()],
+        )
+        .await;
+        metadata.push((
+            MetadataRecord::Version(base_version),
+            version_content_metadata(fixture.workspace, base_version, base_bytes),
+        ));
+        let peer_body = version_content_metadata(fixture.workspace, peer_version, peer_bytes);
+        let peer_object = format::from_version_bytes(&peer_body).unwrap().object_key;
+        for (record, body) in &mut metadata {
+            match record {
+                MetadataRecord::Version(version) if *version == peer_version => {
+                    *body = peer_body.clone()
+                }
+                MetadataRecord::Commit(commit) if *commit == peer_commit => {
+                    let mut committed = format::from_commit_bytes(body).unwrap();
+                    committed.parent_commit_id = Some(initial);
+                    committed.operation_ids = vec![peer_revision];
+                    committed.changes = vec![format::ItemChange {
+                        item_id: item,
+                        change: format::ChangeKind::Content,
+                        old_revision: Some(base_revision),
+                        new_revision: peer_revision,
+                    }];
+                    *body = format::to_commit_bytes(&committed).unwrap().into();
+                }
+                _ => {}
+            }
+        }
+        remote.seed_payload(peer_object, peer_bytes);
+        remote.seed("same.txt", peer_bytes, Some("2026-12-04T00:00:00Z"));
+        head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+        remote.serve_catalog(head, metadata);
+        let stored_connection = fixture
+            .account
+            .get_connection(fixture.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        let binding = ordinary_agreement::binding(
+            stored_connection.binding.bucket.owner_id,
+            stored_connection.binding.bucket.bucket_id,
+            fixture.workspace,
+            fixture.root_item,
+        );
+        remote.seed_present_agreement(
+            &OrdinaryPath::new("same.txt".to_owned()).unwrap(),
+            binding,
+            item,
+            peer_version,
+            peer_revision,
+        );
+        record_common_bases(
+            &fixture.account,
+            fixture.connection,
+            initial,
+            &[root, file.clone()],
+        )
+        .await
+        .unwrap();
+        let base_state = hfdrive_core::reconcile::ItemState::from_record(
+            &file,
+            Some(hfdrive_core::storage::Sha256Digest::of(base_bytes)),
+            Some(base_bytes.len() as u64),
+        )
+        .unwrap();
+        fixture
+            .account
+            .upsert_item(plan::target_registry_item(
+                fixture.connection,
+                &base_state,
+                &[],
+            ))
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+            .await
+            .unwrap();
+
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        let local_bytes = b"local-capture";
+        std::fs::write(fixture.root.join("same.txt"), local_bytes).unwrap();
+        let live =
+            hfdrive_windows::filesystem::volume::query_file_state(&fixture.root.join("same.txt"))
+                .unwrap();
+        let observation = fixture
+            .account
+            .bump_observation(
+                fixture.connection,
+                item,
+                live.usn.and_then(|usn| u64::try_from(usn).ok()),
+            )
+            .await
+            .unwrap();
+        let local_operation = OperationId::from_uuid(uuid::Uuid::from_u128(u128::MAX)).unwrap();
+        let local_version = VersionId::new();
+        let base_json = fixture
+            .account
+            .get_common_base(fixture.connection, item, initial)
+            .await
+            .unwrap()
+            .map(|row| row.item_json);
+        let entry = intent_entry(
+            fixture.connection,
+            local_operation,
+            Some(item),
+            Some(initial),
+            base_json,
+            observation.generation,
+            &SyncIntent::Content {
+                item_id: *item.as_uuid(),
+                content: PendingContent {
+                    upload_id: *UploadId::new().as_uuid(),
+                    version_id: *local_version.as_uuid(),
+                    modified_at: "2026-12-04T00:00:01Z".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+        fixture
+            .account
+            .record_observed_work(None, entry, None)
+            .await
+            .unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, local_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+
+        let ident = hfdrive_core::reconcile::conflict_identity(
+            fixture.workspace,
+            hfdrive_core::reconcile::ConflictKind::ContentDivergence,
+            &[item],
+            &[local_operation, peer_revision],
+        );
+        let copy = ident.copy_item_id;
+        let conflict_name = hfdrive_core::reconcile::conflict_name("same.txt", ident.conflict_id);
+        // The file is replaced after its capture: the journaled evidence no
+        // longer describes the live source.
+        let replacement = b"replacement";
+        std::fs::remove_file(fixture.root.join("same.txt")).unwrap();
+        std::fs::write(fixture.root.join("same.txt"), replacement).unwrap();
+        CREATE_TARGET.with(|expectation| {
+            assert!(expectation.borrow_mut().is_empty());
+        });
+        remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+        let _ = run_round(&context, true).await;
+        assert_eq!(
+            std::fs::read(fixture.root.join("same.txt")).unwrap(),
+            replacement,
+            "the replaced source is never moved to the conflict copy"
+        );
+        assert!(
+            !fixture.root.join(&conflict_name).exists(),
+            "no conflict copy is created from a replaced source"
+        );
+        assert!(
+            CREATE_TARGET.with(|expectation| expectation.borrow().is_empty()),
+            "the dependent winner create is refused together with the transfer"
+        );
+        let capture = fixture
+            .account
+            .outbox_entry(fixture.connection, local_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            capture.state,
+            OutboxState::Complete,
+            "the capture whose source was replaced stays active for re-planning"
+        );
+        assert_eq!(copy, ident.copy_item_id);
+        // The refusal is durable across rounds: a replaced source is never
+        // moved to the conflict copy later either, and the dependent winner
+        // create stays withheld with it.
+        let _ = run_round(&context, true).await;
+        assert_eq!(
+            std::fs::read(fixture.root.join("same.txt")).unwrap(),
+            replacement,
+            "the replaced source stays put across rounds"
+        );
+        assert!(
+            !fixture.root.join(&conflict_name).exists(),
+            "no conflict copy is ever created from a replaced source"
+        );
+        assert!(
+            CREATE_TARGET.with(|expectation| expectation.borrow().is_empty()),
+            "the dependent winner create stays withheld across rounds"
+        );
+        let capture = fixture
+            .account
+            .outbox_entry(fixture.connection, local_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(capture.state, OutboxState::Complete);
+        fixture.state.close().await.unwrap();
+    }
+
+    /// An older capture excluded from the candidate retires durably at the
+    /// winning completion, not only in the post-loop sweep: when a later
+    /// member's guarded mark fails after that completion, the round aborts
+    /// with the older capture already retired, and the restart can never
+    /// republish its distinct bytes over the settled content.
+    #[tokio::test]
+    async fn retirement_survives_a_later_member_failure() {
+        let fixture = connection_fixture().await;
+        let remote = MemoryRemote::new(16, 4);
+        let initial = CommitId::new();
+        let revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            revision,
+        );
+        let base_version = VersionId::new();
+        let item = ItemId::new();
+        let file = item_record(
+            item,
+            Some(fixture.root_item),
+            "same.txt",
+            ItemKind::File,
+            Some(base_version),
+            revision,
+        );
+        let bytes = b"base";
+        let (mut metadata, _catalog_root, mut head) =
+            committed_catalog(fixture.workspace, initial, &[root.clone(), file.clone()]).await;
+        for (record, body) in &mut metadata {
+            if *record == MetadataRecord::Version(base_version) {
+                *body = version_content_metadata(fixture.workspace, base_version, bytes)
+            }
+        }
+        head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+        remote.serve_catalog(head, metadata);
+        let stored_connection = fixture
+            .account
+            .get_connection(fixture.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        let binding = ordinary_agreement::binding(
+            stored_connection.binding.bucket.owner_id,
+            stored_connection.binding.bucket.bucket_id,
+            fixture.workspace,
+            fixture.root_item,
+        );
+        remote.seed("same.txt", bytes, Some("2026-12-04T00:00:00Z"));
+        remote.seed_present_agreement(
+            &OrdinaryPath::new("same.txt".to_owned()).unwrap(),
+            binding,
+            item,
+            base_version,
+            revision,
+        );
+        record_common_bases(
+            &fixture.account,
+            fixture.connection,
+            initial,
+            &[root, file.clone()],
+        )
+        .await
+        .unwrap();
+        let base_state = hfdrive_core::reconcile::ItemState::from_record(
+            &file,
+            Some(hfdrive_core::storage::Sha256Digest::of(bytes)),
+            Some(bytes.len() as u64),
+        )
+        .unwrap();
+        fixture
+            .account
+            .upsert_item(plan::target_registry_item(
+                fixture.connection,
+                &base_state,
+                &[],
+            ))
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+            .await
+            .unwrap();
+
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        let base_json = fixture
+            .account
+            .get_common_base(fixture.connection, item, initial)
+            .await
+            .unwrap()
+            .map(|row| row.item_json);
+        let capture = |operation: OperationId, version: VersionId, write: &'static [u8]| {
+            std::fs::write(fixture.root.join("same.txt"), write).unwrap();
+            intent_entry(
+                fixture.connection,
+                operation,
+                Some(item),
+                Some(initial),
+                base_json.clone(),
+                1,
+                &SyncIntent::Content {
+                    item_id: *item.as_uuid(),
+                    content: PendingContent {
+                        upload_id: *UploadId::new().as_uuid(),
+                        version_id: *version.as_uuid(),
+                        modified_at: "2026-12-04T00:00:01Z".to_owned(),
+                    },
+                },
+            )
+            .unwrap()
+        };
+        // The older capture's distinct bytes make it unproven against the
+        // selected content: it is excluded from the candidate and settles
+        // only through the newer generation's retirement.
+        let stale_operation = OperationId::new();
+        let stale_version = VersionId::new();
+        fixture
+            .account
+            .record_observed_work(
+                None,
+                capture(stale_operation, stale_version, b"older"),
+                None,
+            )
+            .await
+            .unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, stale_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+        let fresh_operation = OperationId::new();
+        let fresh_version = VersionId::new();
+        fixture
+            .account
+            .record_observed_work(None, capture(fresh_operation, fresh_version, bytes), None)
+            .await
+            .unwrap();
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, fresh_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+        // A later member of the same committing round: its own guarded mark
+        // fails after the winning completion above.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let (g_item, g_operation, g_version) =
+            stage_new_file(&fixture, &context, initial, "g.txt", b"g-new").await;
+
+        MARK_TARGET.with(|expected| {
+            assert!(
+                expected
+                    .borrow_mut()
+                    .replace((
+                        fixture.root.join("same.txt"),
+                        apply::file_identity(fixture.workspace, item, base_version),
+                    ))
+                    .is_none()
+            );
+        });
+        remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+        let failed = run_round(&context, true).await;
+        assert!(
+            failed.is_err(),
+            "the later member's unproven mark aborts the round: {failed:?}"
+        );
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, fresh_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete,
+            "the winning capture settles before the failure"
+        );
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, stale_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete,
+            "the older capture's retirement is durable with the winning completion"
+        );
+        assert_ne!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, g_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete,
+            "the failed member stays active"
+        );
+        let _ = (g_item, g_version);
+        // The restart finds only the failed member: the retired capture can
+        // never republish its distinct bytes over the settled content.
+        let restart = run_round(&context, true).await;
+        let _ = restart;
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, stale_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete
+        );
+        assert_ne!(
+            remote.bytes_of("same.txt").unwrap().as_ref(),
+            b"older",
+            "the retired capture's distinct bytes are never published"
+        );
+        fixture.state.close().await.unwrap();
+    }
+
+    /// The old name of a committed rename still holding exactly its retired
+    /// bytes is historical cleanup evidence, never a current location claim:
+    /// the cleanup obligation is persisted and the item is never moved back
+    /// over the committed rename by a later same-byte recreation.
+    #[tokio::test]
+    async fn historical_old_name_proof_never_moves_the_item_back() {
+        for replace_destination in [false, true] {
+            let fixture = connection_fixture().await;
+            let remote = MemoryRemote::new(16, 4);
+            let initial = CommitId::new();
+            let revision = OperationId::new();
+            let root = item_record(
+                fixture.root_item,
+                None,
+                "",
+                ItemKind::Directory,
+                None,
+                revision,
+            );
+            let version = VersionId::new();
+            let item = ItemId::new();
+            let moved_bytes = b"moved";
+            let mut file = item_record(
+                item,
+                Some(fixture.root_item),
+                "new.txt",
+                ItemKind::File,
+                Some(version),
+                revision,
+            );
+            file.location_operation = revision;
+            let (mut metadata, _catalog_root, mut head) =
+                committed_catalog(fixture.workspace, initial, &[root.clone(), file.clone()]).await;
+            for (record, body) in &mut metadata {
+                if *record == MetadataRecord::Version(version) {
+                    *body = version_content_metadata(fixture.workspace, version, moved_bytes)
+                }
+            }
+            head.etag =
+                Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+            remote.serve_catalog(head, metadata);
+            let stored_connection = fixture
+                .account
+                .get_connection(fixture.connection)
+                .await
+                .unwrap()
+                .unwrap();
+            let binding = ordinary_agreement::binding(
+                stored_connection.binding.bucket.owner_id,
+                stored_connection.binding.bucket.bucket_id,
+                fixture.workspace,
+                fixture.root_item,
+            );
+            // The committed rename's new name holds the moved bytes.
+            remote.seed("new.txt", moved_bytes, Some("2026-12-04T00:00:00Z"));
+            remote.seed_present_agreement(
+                &OrdinaryPath::new("new.txt".to_owned()).unwrap(),
+                binding.clone(),
+                item,
+                version,
+                revision,
+            );
+            // The old name's source was observed absent before its RenameCleanup
+            // could install, and the same bytes appear there again: the retired
+            // agreement plus a presence proof is historical evidence only.
+            remote.seed("old.txt", moved_bytes, Some("2026-12-04T00:00:01Z"));
+            remote.seed_present_agreement(
+                &OrdinaryPath::new("old.txt".to_owned()).unwrap(),
+                binding.clone(),
+                item,
+                version,
+                revision,
+            );
+            record_common_bases(
+                &fixture.account,
+                fixture.connection,
+                initial,
+                &[root, file.clone()],
+            )
+            .await
+            .unwrap();
+            let state = hfdrive_core::reconcile::ItemState::from_record(
+                &file,
+                Some(hfdrive_core::storage::Sha256Digest::of(moved_bytes)),
+                Some(moved_bytes.len() as u64),
+            )
+            .unwrap();
+            fixture
+                .account
+                .upsert_item(plan::target_registry_item(fixture.connection, &state, &[]))
+                .await
+                .unwrap();
+            fixture
+                .account
+                .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+                .await
+                .unwrap();
+
+            let scheduler = crate::scheduler::Scheduler::new(Default::default());
+            let cancel = CancellationToken::new();
+            let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+            let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+            let outcome = run_round(&context, true).await.unwrap();
+            assert!(
+                outcome.published_operations.is_empty(),
+                "the historical old name never publishes a move-back claim"
+            );
+            assert!(
+                remote.published_candidates().is_empty(),
+                "the committed rename is never undone by the old name's retired bytes"
+            );
+            let row = fixture
+                .account
+                .path_agreement(
+                    fixture.connection,
+                    OrdinaryPath::new("old.txt".to_owned()).unwrap(),
+                )
+                .await
+                .unwrap()
+                .expect("the old name keeps its durable agreement");
+            let work = ordinary_agreement::decode_work(&row).unwrap();
+            assert!(
+                work.record.pending.as_ref().is_some_and(|pending| {
+                    pending.kind == hfdrive_core::path_agreement::TransitionKind::RenameCleanup
+                }),
+                "the cleanup obligation is persisted so the historical proof can never read as a location claim"
+            );
+            // A second writable pass re-proves the same old name: the retained
+            // source evidence keeps it recognized as exactly its retired bytes —
+            // never re-imported as changed content — and the removal instruction
+            // stays exposed while the rename destination provably holds the moved
+            // content. In the replacement branch the destination changes before
+            // this second pass, so that instruction must be withdrawn instead.
+            if replace_destination {
+                remote.seed(
+                    "new.txt",
+                    b"replacement-at-destination",
+                    Some("2026-12-04T00:00:02Z"),
+                );
+                remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+            }
+            let second = run_round(&context, true).await.unwrap();
+            assert!(second.published_operations.is_empty());
+            if !replace_destination {
+                assert!(
+                    remote.published_candidates().is_empty(),
+                    "the unchanged old name is never re-imported"
+                );
+            }
+            assert_eq!(remote.bytes_of("old.txt").unwrap().as_ref(), moved_bytes);
+            if replace_destination {
+                assert_eq!(
+                    remote.bytes_of("new.txt").unwrap().as_ref(),
+                    b"replacement-at-destination"
+                );
+                let candidates = remote.published_candidates();
+                assert_eq!(candidates.len(), 1);
+                let committed = candidate_view(&context, &candidates[0]).await;
+                assert_eq!(committed.get(item).unwrap().name, "new.txt");
+                assert_eq!(
+                    committed.get(item).unwrap().content_sha256,
+                    Some(hfdrive_core::storage::Sha256Digest::of(
+                        b"replacement-at-destination"
+                    )),
+                    "the replacement imports at the current destination, never as a move back"
+                );
+                let row = fixture
+                    .account
+                    .path_agreement(
+                        fixture.connection,
+                        OrdinaryPath::new("old.txt".to_owned()).unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .expect("the old name keeps its durable agreement");
+                let work = ordinary_agreement::decode_work(&row).unwrap();
+                let pending = work
+                    .record
+                    .pending
+                    .as_ref()
+                    .expect("the historical cleanup obligation remains durable");
+                assert_eq!(
+                    pending.kind,
+                    hfdrive_core::path_agreement::TransitionKind::RenameCleanup
+                );
+                assert_eq!(
+                    pending.manual_action, None,
+                    "a replaced destination withdraws the instruction to remove the old name"
+                );
+                let evidence = pending
+                    .evidence
+                    .destination
+                    .as_ref()
+                    .expect("the old name's exact source proof is retained");
+                assert_eq!(
+                    evidence.sha256,
+                    hfdrive_core::storage::Sha256Digest::of(moved_bytes)
+                );
+                fixture.state.close().await.unwrap();
+                continue;
+            }
+            let row = fixture
+                .account
+                .path_agreement(
+                    fixture.connection,
+                    OrdinaryPath::new("old.txt".to_owned()).unwrap(),
+                )
+                .await
+                .unwrap()
+                .expect("the old name keeps its durable agreement");
+            let work = ordinary_agreement::decode_work(&row).unwrap();
+            let pending = work
+                .record
+                .pending
+                .as_ref()
+                .expect("the cleanup obligation stays pending");
+            assert_eq!(
+                pending.kind,
+                hfdrive_core::path_agreement::TransitionKind::RenameCleanup
+            );
+            let evidence = pending
+                .evidence
+                .destination
+                .as_ref()
+                .expect("the verified source evidence is retained with the obligation");
+            assert_eq!(evidence.size, moved_bytes.len() as u64);
+            assert_eq!(
+                evidence.sha256,
+                hfdrive_core::storage::Sha256Digest::of(moved_bytes)
+            );
+            assert_eq!(
+                pending.manual_action.as_deref(),
+                Some(ordinary_work::MANUAL_REMOVE_OLD_NAME),
+                "the instruction is exposed only while the rename destination provably holds the moved content"
+            );
+            fixture.state.close().await.unwrap();
+        }
+    }
+
+    /// A captured create followed by a separately observed move resolves its
+    /// proof at the observed move target — never the create's original name —
+    /// and when neither the guarded mark nor a verified conversion receipt
+    /// proves the capture there, the metadata-only move must not clear dirty:
+    /// the round fails and the capture stays active for re-planning.
+    #[tokio::test]
+    async fn moved_capture_without_mark_or_receipt_never_clears_dirty() {
+        for edited_after_rename in [false, true] {
+            let fixture = connection_fixture().await;
+            let remote = MemoryRemote::new(16, 4);
+            let initial = CommitId::new();
+            let revision = OperationId::new();
+            let root = item_record(
+                fixture.root_item,
+                None,
+                "",
+                ItemKind::Directory,
+                None,
+                revision,
+            );
+            let (metadata, _catalog_root, mut head) =
+                committed_catalog(fixture.workspace, initial, std::slice::from_ref(&root)).await;
+            head.etag =
+                Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+            remote.serve_catalog(head, metadata);
+            record_common_bases(&fixture.account, fixture.connection, initial, &[root])
+                .await
+                .unwrap();
+            fixture
+                .account
+                .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+                .await
+                .unwrap();
+
+            let scheduler = crate::scheduler::Scheduler::new(Default::default());
+            let cancel = CancellationToken::new();
+            let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+            let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+            let bytes = b"created";
+            let (item, create_operation, version) =
+                stage_new_file(&fixture, &context, initial, "before.txt", bytes).await;
+
+            // A separate observed move renames the file after its capture.
+            std::fs::rename(
+                fixture.root.join("before.txt"),
+                fixture.root.join("after.txt"),
+            )
+            .unwrap();
+            if edited_after_rename {
+                std::fs::write(
+                    fixture.root.join("after.txt"),
+                    b"edited after rename without a new capture",
+                )
+                .unwrap();
+            }
+            let moved = hfdrive_windows::filesystem::volume::query_file_state(
+                &fixture.root.join("after.txt"),
+            )
+            .unwrap();
+            let observation = fixture
+                .account
+                .bump_observation(
+                    fixture.connection,
+                    item,
+                    moved.usn.and_then(|usn| u64::try_from(usn).ok()),
+                )
+                .await
+                .unwrap();
+            let move_operation = OperationId::new();
+            let entry = intent_entry(
+                fixture.connection,
+                move_operation,
+                Some(item),
+                Some(initial),
+                None,
+                observation.generation,
+                &SyncIntent::Move {
+                    item_id: *item.as_uuid(),
+                    parent_id: *fixture.root_item.as_uuid(),
+                    name: "after.txt".to_owned(),
+                },
+            )
+            .unwrap();
+            fixture
+                .account
+                .record_observed_work(None, entry, None)
+                .await
+                .unwrap();
+
+            // The capture must be proven at the observed move target; the modeled
+            // converted placeholder is not in-sync, so neither the guarded mark
+            // nor the conversion receipt can prove it.
+            CONVERTED_TARGET.with(|target| {
+                assert!(
+                    target
+                        .borrow_mut()
+                        .replace((
+                            fixture.root.join("after.txt"),
+                            apply::file_identity(fixture.workspace, item, version),
+                        ))
+                        .is_none()
+                );
+            });
+            set_converted_placeholder_in_sync(Some(false));
+            remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+            let failed = run_round(&context, true).await;
+            if !edited_after_rename {
+                assert!(
+                    matches!(
+                        &failed,
+                        Err(PublishError::LocalApply(message))
+                            if message.contains("never proven in-sync")
+                    ),
+                    "an unproven moved capture never clears dirty: {failed:?}"
+                );
+            }
+            let entry = fixture
+                .account
+                .outbox_entry(fixture.connection, create_operation)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(
+                entry.state,
+                OutboxState::Complete,
+                "the capture stays active for re-planning"
+            );
+            assert_ne!(
+                fixture
+                    .account
+                    .outbox_entry(fixture.connection, move_operation)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                OutboxState::Complete,
+                "the dependent metadata-only rename cannot complete without the capture proof"
+            );
+            if edited_after_rename {
+                assert_eq!(
+                    fixture
+                        .account
+                        .baseline(fixture.connection)
+                        .await
+                        .unwrap()
+                        .applied_commit,
+                    Some(initial),
+                    "a refused capture mark never advances the applied baseline"
+                );
+                assert!(
+                    failed.is_ok(),
+                    "the uncaptured replacement remains pending rather than failing the whole round: {failed:?}"
+                );
+                let current = fixture
+                    .account
+                    .observation(fixture.connection, item)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    current.generation > observation.generation,
+                    "the post-rename edit is observed as a newer generation"
+                );
+                assert!(current.dirty);
+                let active = fixture
+                    .account
+                    .list_active_outbox(fixture.connection, u32::MAX)
+                    .await
+                    .unwrap();
+                assert!(
+                    active.iter().all(|row| {
+                        row.operation_id == create_operation
+                            || !parse_intent(row).unwrap().has_content()
+                    }),
+                    "no distinct content capture exists to authorize the old capture's close"
+                );
+                assert_eq!(
+                    std::fs::read(fixture.root.join("after.txt")).unwrap(),
+                    b"edited after rename without a new capture"
+                );
+                // The next controller reaches the same recovery boundary, not
+                // merely the first run_round's refusal. It must still withhold
+                // both the rename completion and the applied-base advance.
+                let next = run_round(&context, true).await.unwrap();
+                assert!(next.committed.is_empty());
+                for operation in [create_operation, move_operation] {
+                    assert_ne!(
+                        fixture
+                            .account
+                            .outbox_entry(fixture.connection, operation)
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .state,
+                        OutboxState::Complete
+                    );
+                }
+                assert_eq!(
+                    fixture
+                        .account
+                        .baseline(fixture.connection)
+                        .await
+                        .unwrap()
+                        .applied_commit,
+                    Some(initial)
+                );
+                assert!(
+                    fixture
+                        .account
+                        .observation(fixture.connection, item)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .dirty
+                );
+            }
+            CONVERTED_TARGET.with(|target| {
+                target.borrow_mut().take();
+            });
+            set_converted_placeholder_in_sync(None);
+            fixture.state.close().await.unwrap();
+        }
+    }
+
+    async fn record_bound_capture(
+        fixture: &crate::sync::test_support::TestConnection,
+        entry: OutboxEntry,
+        bytes: &[u8],
+    ) {
+        let operation = entry.operation_id;
+        let object = entry.object_ref.clone().unwrap();
+        fixture.account.record_outbox(entry).await.unwrap();
+        let snapshot_id = SnapshotId::new();
+        let snapshot_path = fixture.directory.path().join(format!("{operation}.snap"));
+        std::fs::write(&snapshot_path, bytes).unwrap();
+        fixture
+            .account
+            .begin_snapshot(fixture.connection, snapshot_id, snapshot_path)
+            .await
+            .unwrap();
+        fixture
+            .account
+            .bind_snapshot_operation(fixture.connection, snapshot_id, operation)
+            .await
+            .unwrap();
+        fixture
+            .account
+            .complete_snapshot(
+                fixture.connection,
+                snapshot_id,
+                bytes.len() as u64,
+                hfdrive_core::storage::Sha256Digest::of(bytes),
+            )
+            .await
+            .unwrap();
+        for transition in [
+            OutboxTransition::SnapshotReady { snapshot_id },
+            OutboxTransition::PayloadReady { object_ref: object },
+        ] {
+            fixture
+                .account
+                .transition_outbox(fixture.connection, operation, transition)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_later_bound_capture_authorizes_unstamped_replacement_close() {
+        let fixture = connection_fixture().await;
+        let remote = MemoryRemote::new(16, 4);
+        let initial = CommitId::new();
+        let revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            revision,
+        );
+        let (metadata, _catalog_root, mut head) =
+            committed_catalog(fixture.workspace, initial, std::slice::from_ref(&root)).await;
+        head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+        remote.serve_catalog(head, metadata);
+        record_common_bases(&fixture.account, fixture.connection, initial, &[root])
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+            .await
+            .unwrap();
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        let (item, create_operation, create_version) =
+            stage_new_file(&fixture, &context, initial, "before.txt", b"created").await;
+        let replacement = b"replacement owned by a later capture";
+        std::fs::rename(
+            fixture.root.join("before.txt"),
+            fixture.root.join("after.txt"),
+        )
+        .unwrap();
+        std::fs::write(fixture.root.join("after.txt"), replacement).unwrap();
+        let moved =
+            hfdrive_windows::filesystem::volume::query_file_state(&fixture.root.join("after.txt"))
+                .unwrap();
+        let observation = fixture
+            .account
+            .bump_observation(
+                fixture.connection,
+                item,
+                moved.usn.and_then(|usn| u64::try_from(usn).ok()),
+            )
+            .await
+            .unwrap();
+        let move_operation = OperationId::new();
+        let entry = intent_entry(
+            fixture.connection,
+            move_operation,
+            Some(item),
+            Some(initial),
+            None,
+            observation.generation,
+            &SyncIntent::Move {
+                item_id: *item.as_uuid(),
+                parent_id: *fixture.root_item.as_uuid(),
+                name: "after.txt".to_owned(),
+            },
+        )
+        .unwrap();
+        fixture
+            .account
+            .record_observed_work(None, entry, None)
+            .await
+            .unwrap();
+        CONVERTED_TARGET.with(|target| {
+            assert!(
+                target
+                    .borrow_mut()
+                    .replace((
+                        fixture.root.join("after.txt"),
+                        apply::file_identity(fixture.workspace, item, create_version),
+                    ))
+                    .is_none()
+            );
+        });
+        set_converted_placeholder_in_sync(Some(false));
+        remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+        run_round(&context, true).await.unwrap();
+        assert_ne!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, create_operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete
+        );
+
+        // A later content operation with capture evidence for the live object
+        // but a different bound digest is not ownership proof. Keep its retry
+        // parked so this negative control cannot publish its wrong payload and
+        // change the selected HEAD before the positive production completion.
+        let wrong_bytes = b"later capture with the wrong digest";
+        let wrong_version = VersionId::new();
+        let wrong_body = version_content_metadata(fixture.workspace, wrong_version, wrong_bytes);
+        let wrong_record = format::from_version_bytes(&wrong_body).unwrap();
+        let wrong_observation = fixture
+            .account
+            .bump_observation(
+                fixture.connection,
+                item,
+                moved.usn.and_then(|usn| u64::try_from(usn).ok()),
+            )
+            .await
+            .unwrap();
+        let mut wrong = intent_entry(
+            fixture.connection,
+            OperationId::new(),
+            Some(item),
+            Some(initial),
+            None,
+            wrong_observation.generation,
+            &SyncIntent::Content {
+                item_id: *item.as_uuid(),
+                content: PendingContent {
+                    upload_id: *UploadId::new().as_uuid(),
+                    version_id: *wrong_version.as_uuid(),
+                    modified_at: "2026-12-07T00:00:00Z".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+        let wrong_operation = wrong.operation_id;
+        wrong.object_ref = Some(ObjectRef {
+            key: wrong_record.object_key,
+            sha256: wrong_record.sha256,
+            size: wrong_record.size,
+            xet_file_id: wrong_record.xet_file_id.unwrap(),
+        });
+        // The negative control is a real bound capture — the same durable
+        // snapshot/payload binding the production capture produces — parked
+        // behind an absent candidate and a future retry deadline, so it can
+        // never dispatch its wrong payload or change the selected HEAD before
+        // the positive production completion.
+        record_bound_capture(&fixture, wrong.clone(), wrong_bytes).await;
+        let absent_candidate = CommitId::new();
+        let mut absent_commit = commit_record(
+            fixture.workspace,
+            absent_candidate,
+            hfdrive_core::storage::Sha256Digest::of(b"absent wrong-digest candidate"),
+        );
+        absent_commit.parent_commit_id = Some(initial);
+        absent_commit.operation_ids = vec![wrong_operation];
+        let absent_bundle = CandidateBundle {
+            head: to_json(&head_record(
+                fixture.workspace,
+                fixture.root_item,
+                absent_candidate,
+            ))
+            .unwrap(),
+            commit: to_json(&absent_commit).unwrap(),
+            versions: Vec::new(),
+        };
+        for transition in [
+            OutboxTransition::MetadataReady {
+                candidate_commit: absent_candidate,
+                candidate_head_json: to_json(&absent_bundle).unwrap(),
+                expected_etag: "\"absent-wrong\"".to_owned(),
+            },
+            OutboxTransition::PublishUnknown {
+                retry_class: RetryClass::Backoff,
+                next_attempt_at_ms: Some(now_ms() + 3_600_000),
+            },
+        ] {
+            fixture
+                .account
+                .transition_outbox(fixture.connection, wrong_operation, transition)
+                .await
+                .unwrap();
+        }
+        save_journal(
+            &fixture.account,
+            fixture.connection,
+            wrong_operation,
+            &PayloadCheckpoints {
+                capture: Some(CaptureEvidence {
+                    volume_serial_number: moved.identity.volume_serial_number,
+                    file_id: moved.identity.file_id,
+                    size: moved.size,
+                    last_write_time_100ns: moved.last_write_time_100ns,
+                    usn: moved.usn,
+                }),
+                ..Default::default()
+            },
+            TransferState::Succeeded,
+        )
+        .await
+        .unwrap();
+        let candidates = remote.published_candidates().len();
+        run_round(&context, true).await.unwrap();
+        assert_eq!(remote.published_candidates().len(), candidates);
+        for operation in [create_operation, move_operation] {
+            assert_ne!(
+                fixture
+                    .account
+                    .outbox_entry(fixture.connection, operation)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                OutboxState::Complete,
+                "the wrong-digest later capture never authorizes dependent completion"
+            );
+        }
+
+        // The correct-digest control is a real later capture through upload and
+        // production planning/publication. It owns the live replacement bytes,
+        // so the old capture and its metadata-only move can complete unstamped.
+        let (correct_operation, correct_version) =
+            stage_content_edit(&fixture, &context, item, initial, "after.txt", replacement).await;
+        CONVERTED_TARGET.with(|target| {
+            target.borrow_mut().take();
+        });
+        set_converted_placeholder_in_sync(None);
+        MARK_TARGET.with(|expected| {
+            assert!(
+                expected
+                    .borrow_mut()
+                    .replace((
+                        fixture.root.join("after.txt"),
+                        apply::file_identity(fixture.workspace, item, correct_version),
+                    ))
+                    .is_none()
+            );
+        });
+        remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+        let completed = run_round(&context, true).await.unwrap();
+        assert!(
+            !completed.committed.is_empty(),
+            "the correct capture publishes through the production round: {completed:?}"
+        );
+        assert!(MARK_TARGET.with(|expected| expected.borrow().is_none()));
+        // The correct winner retires the wrong-digest row. The following
+        // controller pass is where the dependent metadata-only move can close
+        // with no unproven content rows left to hold its dirty generation.
+        run_round(&context, true).await.unwrap();
+        for operation in [
+            create_operation,
+            move_operation,
+            wrong_operation,
+            correct_operation,
+        ] {
+            assert_eq!(
+                fixture
+                    .account
+                    .outbox_entry(fixture.connection, operation)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                OutboxState::Complete,
+                "only the correct later capture authorizes production completion"
+            );
+        }
+        assert!(
+            !fixture
+                .account
+                .observation(fixture.connection, item)
+                .await
+                .unwrap()
+                .unwrap()
+                .dirty
+        );
+        fixture.state.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn lost_candidate_is_recovered_beyond_descendant_rename_and_search_batch() {
         let fixture = connection_fixture().await;
@@ -16043,7 +24275,7 @@ mod tests {
             OperationId::new(),
         );
         let (metadata, _catalog_root, mut head) =
-            committed_catalog(fixture.workspace, initial, &[root.clone()]).await;
+            committed_catalog(fixture.workspace, initial, std::slice::from_ref(&root)).await;
         head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
         remote.serve_catalog(head, metadata);
         record_common_bases(&fixture.account, fixture.connection, initial, &[root])
@@ -16121,7 +24353,7 @@ mod tests {
             head: descendant.head.clone(),
             etag: None,
         };
-        for _ in 0..(ANCESTRY_SEARCH_BATCH - 1) {
+        for _ in 0..(2 * ANCESTRY_SEARCH_BATCH) {
             let (empty, _bundle) = build_candidate(&context, &current, &[], &[], &empty_plan)
                 .await
                 .unwrap();
@@ -16135,6 +24367,30 @@ mod tests {
         let resolved = classify_parked(&context, &parked).await.unwrap();
         assert_eq!(resolved, Some(candidate_id));
         assert_ne!(resolved, Some(descendant_id));
+        let retired = retire_older_captures(
+            &context,
+            item,
+            parked.observed_generation + 1,
+            &current,
+            &std::collections::HashSet::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            retired,
+            vec![operation],
+            "the landed candidate's immutable operation list settles retirement without the incomplete operation search"
+        );
+        assert_eq!(
+            fixture
+                .account
+                .outbox_entry(fixture.connection, operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::Complete
+        );
         fixture.state.close().await.unwrap();
     }
 
@@ -16152,7 +24408,7 @@ mod tests {
             OperationId::new(),
         );
         let (candidate_records, _root, candidate_head) =
-            committed_catalog(fixture.workspace, candidate_id, &[root.clone()]).await;
+            committed_catalog(fixture.workspace, candidate_id, std::slice::from_ref(&root)).await;
         let candidate_commit = candidate_records
             .iter()
             .find(|(record, _)| *record == MetadataRecord::Commit(candidate_id))
@@ -16251,7 +24507,7 @@ mod tests {
             OperationId::new(),
         );
         let (candidate_records, _root, candidate_head) =
-            committed_catalog(fixture.workspace, candidate_id, &[root.clone()]).await;
+            committed_catalog(fixture.workspace, candidate_id, std::slice::from_ref(&root)).await;
         let mut candidate_commit = candidate_records
             .iter()
             .find(|(record, _)| *record == MetadataRecord::Commit(candidate_id))
@@ -16349,7 +24605,7 @@ mod tests {
             OperationId::new(),
         );
         let (candidate_records, _root, candidate_head) =
-            committed_catalog(fixture.workspace, candidate_id, &[root.clone()]).await;
+            committed_catalog(fixture.workspace, candidate_id, std::slice::from_ref(&root)).await;
         let mut candidate_commit = candidate_records
             .iter()
             .find(|(record, _)| *record == MetadataRecord::Commit(candidate_id))
@@ -16362,10 +24618,14 @@ mod tests {
             versions: Vec::new(),
         })
         .unwrap();
-        let (mut descendant_records, _root, descendant_head) =
-            committed_catalog(fixture.workspace, descendant_id, &[root.clone()]).await;
+        let (mut descendant_records, _root, descendant_head) = committed_catalog(
+            fixture.workspace,
+            descendant_id,
+            std::slice::from_ref(&root),
+        )
+        .await;
         let (mut parent_records, _root, _parent_head) =
-            committed_catalog(fixture.workspace, parent_id, &[root.clone()]).await;
+            committed_catalog(fixture.workspace, parent_id, std::slice::from_ref(&root)).await;
         let (older_records, _root, _older_head) =
             committed_catalog(fixture.workspace, older_id, &[root]).await;
         for (records, commit, parent) in [
@@ -16451,6 +24711,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retirement_uses_exact_absence_beyond_operation_lookup_bound() {
+        let fixture = connection_fixture().await;
+        let candidate_id = CommitId::new();
+        let known_parent = CommitId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            OperationId::new(),
+        );
+        let (_, _, candidate_head) =
+            committed_catalog(fixture.workspace, candidate_id, &[root]).await;
+        let mut candidate_commit = commit_record(
+            fixture.workspace,
+            candidate_id,
+            hfdrive_core::storage::Sha256Digest::of(b"absent candidate"),
+        );
+        candidate_commit.parent_commit_id = Some(known_parent);
+        let bundle_json = to_json(&CandidateBundle {
+            head: to_json(&candidate_head.head).unwrap(),
+            commit: to_json(&candidate_commit).unwrap(),
+            versions: Vec::new(),
+        })
+        .unwrap();
+
+        // The candidate's known parent is more than two full ancestry batches
+        // behind HEAD, hence also beyond the 128-commit operation lookup. The
+        // exact walk reaches it and proves absence; HeadOnlyRemote panics if
+        // the implementation falls back to that bounded operation lookup.
+        let chain_len = 2 * ANCESTRY_SEARCH_BATCH + 2;
+        let mut chain = Vec::with_capacity(chain_len);
+        for index in 0..chain_len {
+            chain.push(if index + 1 == chain_len {
+                known_parent
+            } else {
+                CommitId::new()
+            });
+        }
+        let mut records = Vec::with_capacity(chain_len);
+        for (index, commit_id) in chain.iter().copied().enumerate() {
+            let mut commit = commit_record(
+                fixture.workspace,
+                commit_id,
+                hfdrive_core::storage::Sha256Digest::of(index.to_string().as_bytes()),
+            );
+            commit.parent_commit_id = chain.get(index + 1).copied();
+            records.push((
+                MetadataRecord::Commit(commit_id),
+                Bytes::from(format::to_commit_bytes(&commit).unwrap()),
+            ));
+        }
+        let head = RemoteHead {
+            head: head_record(fixture.workspace, fixture.root_item, chain[0]),
+            etag: Some(hfdrive_publication::OpaqueEtag::new("\"deep-head\"".to_owned()).unwrap()),
+        };
+        let remote = HeadOnlyRemote {
+            head: Some(head.clone()),
+            records,
+            ..Default::default()
+        };
+        let item = ItemId::new();
+        let operation = OperationId::new();
+        let entry = intent_entry(
+            fixture.connection,
+            operation,
+            Some(item),
+            None,
+            None,
+            1,
+            &SyncIntent::Content {
+                item_id: *item.as_uuid(),
+                content: PendingContent {
+                    upload_id: *UploadId::new().as_uuid(),
+                    version_id: *VersionId::new().as_uuid(),
+                    modified_at: "2026-12-07T00:00:00Z".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+        fixture.account.record_outbox(entry).await.unwrap();
+        for transition in [
+            OutboxTransition::MetadataReady {
+                candidate_commit: candidate_id,
+                candidate_head_json: bundle_json,
+                expected_etag: "\"fixture\"".to_owned(),
+            },
+            OutboxTransition::PublishUnknown {
+                retry_class: RetryClass::None,
+                next_attempt_at_ms: None,
+            },
+        ] {
+            fixture
+                .account
+                .transition_outbox(fixture.connection, operation, transition)
+                .await
+                .unwrap();
+        }
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        let retired =
+            retire_older_captures(&context, item, 2, &head, &std::collections::HashSet::new())
+                .await
+                .unwrap();
+        assert_eq!(retired, vec![operation]);
+        let row = fixture
+            .account
+            .outbox_entry(fixture.connection, operation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, OutboxState::Complete);
+        assert_eq!(row.candidate_commit, Some(chain[0]));
+        assert_eq!(
+            remote.metadata_read_count(MetadataRecord::Commit(known_parent)),
+            1,
+            "the exact candidate walk reaches its distant known parent"
+        );
+        fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn candidate_ancestry_rejects_a_cycle_without_retaining_history() {
         let fixture = connection_fixture().await;
         let first = CommitId::new();
@@ -16465,7 +24850,7 @@ mod tests {
             OperationId::new(),
         );
         let (mut first_records, _, _) =
-            committed_catalog(fixture.workspace, first, &[root.clone()]).await;
+            committed_catalog(fixture.workspace, first, std::slice::from_ref(&root)).await;
         let (mut second_records, _, _) =
             committed_catalog(fixture.workspace, second, &[root]).await;
         for (records, commit, parent) in [
@@ -16617,7 +25002,7 @@ mod tests {
                 *body = peer_body.clone();
             }
         }
-        remote.seed_payload(peer_record.object_key.clone(), peer_bytes);
+        remote.seed_payload(peer_record.object_key, peer_bytes);
         remote.seed(name, peer_bytes, Some("2026-12-04T00:00:00Z"));
         head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"peer-head\"".to_owned()).unwrap());
         remote.serve_catalog(head, metadata);
@@ -16760,7 +25145,7 @@ mod tests {
         };
         let body = version_content_metadata(context.workspace, version, bytes);
         let version_record = format::from_version_bytes(&body).unwrap();
-        remote.seed_payload(version_record.object_key.clone(), bytes);
+        remote.seed_payload(version_record.object_key, bytes);
         let operation = hfdrive_core::reconcile::RemoteOp {
             old_revision: Some(old_revision),
             record: record.clone(),
@@ -17042,7 +25427,7 @@ mod tests {
                 restored_version_id: *historical_version.as_uuid(),
                 version_id: *resolve_version.as_uuid(),
                 object: ObjectRef {
-                    key: historical.object_key.clone(),
+                    key: historical.object_key,
                     sha256: historical.sha256,
                     size: historical.size,
                     xet_file_id: historical.xet_file_id.clone().unwrap(),
@@ -17182,7 +25567,6 @@ mod tests {
             Some(historical_version),
             "the already-committed peer binding is the final placeholder identity"
         );
-        drop(context);
         fixture.state.close().await.unwrap();
     }
 
@@ -17315,9 +25699,6 @@ mod tests {
             OutboxState::Complete
         );
         assert!(remote.published_candidates().is_empty());
-        drop(context);
-        drop(fixture);
-        drop(remote);
         scenario.fixture.state.close().await.unwrap();
     }
 
@@ -17380,9 +25761,6 @@ mod tests {
             .unwrap();
         assert!(update.expected_usn.is_some());
         assert_eq!(update.state, LocalActionState::Applied);
-        drop(context);
-        drop(fixture);
-        drop(remote);
         scenario.fixture.state.close().await.unwrap();
     }
 
@@ -17474,9 +25852,6 @@ mod tests {
                 .iter()
                 .all(|action| action.state == LocalActionState::Applied)
         );
-        drop(context);
-        drop(fixture);
-        drop(remote);
         scenario.fixture.state.close().await.unwrap();
     }
 
@@ -17643,7 +26018,6 @@ mod tests {
                 .is_none(),
             "an edit after the durable post-move evidence refuses invalidation"
         );
-        drop(context);
         fixture.state.close().await.unwrap();
     }
 
@@ -17826,7 +26200,6 @@ mod tests {
                 .is_some(),
             "the edited destination becomes fresh local work, never an invalidated placeholder"
         );
-        drop(context);
         fixture.state.close().await.unwrap();
     }
 
@@ -17874,7 +26247,7 @@ mod tests {
         }
         metadata.push((MetadataRecord::Version(historical_version), historical_body));
         remote.seed_payload(current_object, current_bytes);
-        remote.seed_payload(historical.object_key.clone(), historical_bytes);
+        remote.seed_payload(historical.object_key, historical_bytes);
         remote.seed("history.txt", current_bytes, Some("2026-12-04T00:00:00Z"));
         head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
         remote.serve_catalog(head, metadata);
@@ -17968,7 +26341,7 @@ mod tests {
                 restored_version_id: *historical_version.as_uuid(),
                 version_id: *restore_version.as_uuid(),
                 object: ObjectRef {
-                    key: historical.object_key.clone(),
+                    key: historical.object_key,
                     sha256: historical.sha256,
                     size: historical.size,
                     xet_file_id: historical.xet_file_id.clone().unwrap(),
@@ -17983,7 +26356,7 @@ mod tests {
             .await
             .unwrap();
         let create_bytes = b"captured create";
-        let (created, create_operation, create_version) = stage_new_file(
+        let (created, _create_operation, create_version) = stage_new_file(
             &fixture,
             &context,
             initial,
@@ -18106,7 +26479,7 @@ mod tests {
         }
         metadata.push((MetadataRecord::Version(historical_version), historical_body));
         remote.seed_payload(current_object, current_bytes);
-        remote.seed_payload(historical.object_key.clone(), historical_bytes);
+        remote.seed_payload(historical.object_key, historical_bytes);
         remote.seed("history.txt", current_bytes, Some("2026-12-04T00:00:00Z"));
         head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
         remote.serve_catalog(head, metadata);
@@ -18200,7 +26573,7 @@ mod tests {
                 restored_version_id: *historical_version.as_uuid(),
                 version_id: *restore_version.as_uuid(),
                 object: ObjectRef {
-                    key: historical.object_key.clone(),
+                    key: historical.object_key,
                     sha256: historical.sha256,
                     size: historical.size,
                     xet_file_id: historical.xet_file_id.clone().unwrap(),
@@ -18488,6 +26861,884 @@ mod tests {
             .unwrap();
         assert!(MARK_TARGET.with(|expected| expected.borrow().is_none()));
         fixture.state.close().await.unwrap();
+    }
+
+    const AGREED_BYTES: &[u8] = b"unchanged agreed bytes";
+
+    /// Shared deterministic scenario for the converged-close in-sync
+    /// regressions: one captured content intent whose local version record was
+    /// deliberately omitted and whose bytes equal the committed content,
+    /// parked at `PayloadReady` exactly like a converged upload, plus the
+    /// durable capture journal the guarded marking reads. The suite never
+    /// registers a CFAPI root, so the guarded transition is checked on its
+    /// exact native-call boundary (never a native acceptance test).
+    struct ConvergedClose {
+        fixture: crate::sync::test_support::TestConnection,
+        remote: MemoryRemote,
+        entry: OutboxEntry,
+        planned: PlannedRound,
+        committed: CatalogView,
+        head: RemoteHead,
+        item: ItemId,
+        identity: hfdrive_windows::cfapi::identity::PlaceholderIdentity,
+        live: hfdrive_windows::filesystem::volume::FileState,
+    }
+
+    async fn converged_close_scenario() -> ConvergedClose {
+        let fixture = connection_fixture().await;
+        let remote = MemoryRemote::new(16, 4);
+        let initial = CommitId::new();
+        let revision = OperationId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            revision,
+        );
+        let item = ItemId::new();
+        let selected_version = VersionId::new();
+        let file = item_record(
+            item,
+            Some(fixture.root_item),
+            "equal.txt",
+            ItemKind::File,
+            Some(selected_version),
+            revision,
+        );
+        let (metadata, _catalog_root, head) =
+            committed_catalog(fixture.workspace, initial, &[root.clone(), file.clone()]).await;
+        remote.serve_catalog(head.clone(), metadata);
+        record_common_bases(
+            &fixture.account,
+            fixture.connection,
+            initial,
+            &[root.clone(), file.clone()],
+        )
+        .await
+        .unwrap();
+        // The local capture has exactly the selected catalog's bytes but a
+        // different, omitted local version ID: agreement must end under the
+        // selected version's identity, never the unpublished one.
+        let selected_state = hfdrive_core::reconcile::ItemState::from_record(
+            &file,
+            Some(hfdrive_core::storage::Sha256Digest::of(AGREED_BYTES)),
+            Some(AGREED_BYTES.len() as u64),
+        )
+        .unwrap();
+        fixture
+            .account
+            .upsert_item(plan::target_registry_item(
+                fixture.connection,
+                &selected_state,
+                &[],
+            ))
+            .await
+            .unwrap();
+        std::fs::write(fixture.root.join("equal.txt"), AGREED_BYTES).unwrap();
+        let live =
+            hfdrive_windows::filesystem::volume::query_file_state(&fixture.root.join("equal.txt"))
+                .unwrap();
+        let omitted_version = VersionId::new();
+        let version_body =
+            version_content_metadata(fixture.workspace, selected_version, AGREED_BYTES);
+        let version_record = format::from_version_bytes(&version_body).unwrap();
+        let object = ObjectRef {
+            key: version_record.object_key,
+            sha256: version_record.sha256,
+            size: version_record.size,
+            xet_file_id: version_record.xet_file_id.unwrap(),
+        };
+        let entry = intent_entry(
+            fixture.connection,
+            OperationId::new(),
+            Some(item),
+            None,
+            None,
+            1,
+            &SyncIntent::Content {
+                item_id: *item.as_uuid(),
+                content: PendingContent {
+                    upload_id: *UploadId::new().as_uuid(),
+                    version_id: *omitted_version.as_uuid(),
+                    modified_at: "2026-12-04T00:00:00Z".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+        let operation = entry.operation_id;
+        // One durable observation generation, dirty, bound to the capture.
+        let entry = fixture
+            .account
+            .record_observed_work(
+                None,
+                entry,
+                live.usn.and_then(|usn| u64::try_from(usn).ok()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(entry.observed_generation, 1);
+        let snapshot_id = SnapshotId::new();
+        let snapshot_path = fixture.directory.path().join("equal-capture.snap");
+        std::fs::write(&snapshot_path, AGREED_BYTES).unwrap();
+        fixture
+            .account
+            .begin_snapshot(fixture.connection, snapshot_id, snapshot_path)
+            .await
+            .unwrap();
+        fixture
+            .account
+            .bind_snapshot_operation(fixture.connection, snapshot_id, operation)
+            .await
+            .unwrap();
+        fixture
+            .account
+            .complete_snapshot(
+                fixture.connection,
+                snapshot_id,
+                AGREED_BYTES.len() as u64,
+                hfdrive_core::storage::Sha256Digest::of(AGREED_BYTES),
+            )
+            .await
+            .unwrap();
+        for transition in [
+            OutboxTransition::SnapshotReady { snapshot_id },
+            OutboxTransition::PayloadReady { object_ref: object },
+        ] {
+            fixture
+                .account
+                .transition_outbox(fixture.connection, operation, transition)
+                .await
+                .unwrap();
+        }
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, operation)
+            .await
+            .unwrap()
+            .unwrap();
+        save_journal(
+            &fixture.account,
+            fixture.connection,
+            operation,
+            &PayloadCheckpoints {
+                capture: Some(CaptureEvidence {
+                    volume_serial_number: live.identity.volume_serial_number,
+                    file_id: live.identity.file_id,
+                    size: live.size,
+                    last_write_time_100ns: live.last_write_time_100ns,
+                    usn: live.usn,
+                }),
+                ..Default::default()
+            },
+            TransferState::Succeeded,
+        )
+        .await
+        .unwrap();
+        let mut planned = planned_round(fixture.workspace, Vec::new());
+        planned
+            .outcomes
+            .push((operation, plan::IntentOutcomeKind::Converged));
+        let committed = CatalogView::new(vec![item_state(&root), selected_state]).unwrap();
+        let identity = hfdrive_windows::cfapi::identity::PlaceholderIdentity::file(
+            fixture.workspace,
+            item,
+            selected_version,
+        );
+        ConvergedClose {
+            fixture,
+            remote,
+            entry,
+            planned,
+            committed,
+            head,
+            item,
+            identity,
+            live,
+        }
+    }
+
+    /// A converged capture is unchanged local/remote agreement, and its
+    /// placeholder was already stamped not-in-sync for the now-unnecessary
+    /// upload: the close must end it in-sync under the selected catalog's
+    /// owned version identity, settle the dirty flag generation-guarded, and
+    /// rebind the stamped USN into the observation cursor — no phantom local
+    /// change and no stale cursor.
+    #[tokio::test]
+    async fn converged_close_marks_the_unchanged_placeholder_in_sync() {
+        let scenario = converged_close_scenario().await;
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(
+            &scenario.fixture,
+            &scenario.remote,
+            &scheduler,
+            &cancel,
+            &echo,
+        );
+        MARK_TARGET.with(|expected| {
+            assert!(
+                expected
+                    .borrow_mut()
+                    .replace((scenario.fixture.root.join("equal.txt"), scenario.identity))
+                    .is_none()
+            );
+        });
+        let mut outcome = RoundOutcome::default();
+        close_bookkeeping(
+            &context,
+            std::slice::from_ref(&scenario.entry),
+            &scenario.planned,
+            &scenario.head,
+            &mut outcome,
+            &scenario.committed,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            MARK_TARGET.with(|expected| expected.borrow().is_none()),
+            "the guarded transition marks the selected catalog's version identity"
+        );
+        assert_eq!(
+            outcome.converged_operations,
+            vec![scenario.entry.operation_id]
+        );
+        let closed = scenario
+            .fixture
+            .account
+            .outbox_entry(scenario.fixture.connection, scenario.entry.operation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.state, OutboxState::Complete);
+        let observation = scenario
+            .fixture
+            .account
+            .observation(scenario.fixture.connection, scenario.item)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            observation.generation, scenario.entry.observed_generation,
+            "marking an agreed placeholder in-sync is never a local change"
+        );
+        assert!(!observation.dirty, "settled agreement is not dirty work");
+        assert_eq!(
+            observation.observed_usn,
+            scenario.live.usn.and_then(|usn| u64::try_from(usn).ok()),
+            "the stamped USN is rebound into the cursor, never left stale"
+        );
+        assert_eq!(
+            std::fs::read(scenario.fixture.root.join("equal.txt")).unwrap(),
+            AGREED_BYTES
+        );
+        scenario.fixture.state.close().await.unwrap();
+    }
+
+    /// A converged capture whose item has since seen a newer local edit is
+    /// never marked in-sync: the generation guard refuses before any CFAPI
+    /// transition, the newer bytes stay untouched, and the newer generation
+    /// stays dirty (NOT_IN_SYNC) for its own publication.
+    #[tokio::test]
+    async fn converged_close_refuses_a_newer_dirty_edit() {
+        let scenario = converged_close_scenario().await;
+        // A newer local edit after the capture owns the file now.
+        let newer = scenario
+            .fixture
+            .account
+            .bump_observation(scenario.fixture.connection, scenario.item, None)
+            .await
+            .unwrap();
+        assert!(newer.generation > scenario.entry.observed_generation);
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(
+            &scenario.fixture,
+            &scenario.remote,
+            &scheduler,
+            &cancel,
+            &echo,
+        );
+        MARK_TARGET.with(|expected| {
+            assert!(
+                expected
+                    .borrow_mut()
+                    .replace((scenario.fixture.root.join("equal.txt"), scenario.identity))
+                    .is_none()
+            );
+        });
+        let mut outcome = RoundOutcome::default();
+        close_bookkeeping(
+            &context,
+            std::slice::from_ref(&scenario.entry),
+            &scenario.planned,
+            &scenario.head,
+            &mut outcome,
+            &scenario.committed,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            MARK_TARGET.with(|expected| expected.borrow().is_some()),
+            "a newer edit refuses before any CFAPI transition"
+        );
+        MARK_TARGET.with(|expected| {
+            expected.borrow_mut().take();
+        });
+        assert_eq!(
+            outcome.converged_operations,
+            vec![scenario.entry.operation_id]
+        );
+        let observation = scenario
+            .fixture
+            .account
+            .observation(scenario.fixture.connection, scenario.item)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observation.generation, newer.generation);
+        assert!(
+            observation.dirty,
+            "the newer edit stays dirty and NOT_IN_SYNC"
+        );
+        assert_eq!(
+            std::fs::read(scenario.fixture.root.join("equal.txt")).unwrap(),
+            AGREED_BYTES
+        );
+        scenario.fixture.state.close().await.unwrap();
+    }
+
+    /// The planner's Converged verdict is the item's final merged state, not
+    /// proof about one capture: with an older parked capture A and a newer
+    /// ready capture B, a peer committing A's bytes closes only A and never
+    /// stamps B (whose own bytes differ) with A's version — B stays active
+    /// and is re-planned in generation order.
+    #[tokio::test]
+    async fn converged_close_never_stamps_a_newer_capture_with_the_committed_version() {
+        let mut scenario = converged_close_scenario().await;
+        // A second, newer capture of the same item carrying different bytes.
+        let newer_bytes: &[u8] = b"different newer bytes";
+        let version_body =
+            version_content_metadata(scenario.fixture.workspace, VersionId::new(), newer_bytes);
+        let version_record = format::from_version_bytes(&version_body).unwrap();
+        let object = ObjectRef {
+            key: version_record.object_key,
+            sha256: version_record.sha256,
+            size: version_record.size,
+            xet_file_id: version_record.xet_file_id.unwrap(),
+        };
+        let mut newer = intent_entry(
+            scenario.fixture.connection,
+            OperationId::new(),
+            Some(scenario.item),
+            None,
+            None,
+            1,
+            &SyncIntent::Content {
+                item_id: *scenario.item.as_uuid(),
+                content: PendingContent {
+                    upload_id: *UploadId::new().as_uuid(),
+                    version_id: *VersionId::new().as_uuid(),
+                    modified_at: "2026-12-07T00:00:00Z".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+        let newer_operation = newer.operation_id;
+        newer.object_ref = Some(object.clone());
+        // The newer capture is generation 2: it owns the live file.
+        newer.observed_generation = scenario
+            .fixture
+            .account
+            .bump_observation(scenario.fixture.connection, scenario.item, None)
+            .await
+            .unwrap()
+            .generation;
+        assert_eq!(newer.observed_generation, 2);
+        // Persist the bound payload through the real capture transitions. An
+        // in-memory object_ref alone is discarded when closure reloads the row.
+        record_bound_capture(&scenario.fixture, newer, newer_bytes).await;
+        let newer = scenario
+            .fixture
+            .account
+            .outbox_entry(scenario.fixture.connection, newer_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        scenario
+            .planned
+            .outcomes
+            .push((newer_operation, plan::IntentOutcomeKind::Converged));
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(
+            &scenario.fixture,
+            &scenario.remote,
+            &scheduler,
+            &cancel,
+            &echo,
+        );
+        MARK_TARGET.with(|expected| {
+            assert!(
+                expected
+                    .borrow_mut()
+                    .replace((scenario.fixture.root.join("equal.txt"), scenario.identity))
+                    .is_none()
+            );
+        });
+        let mut outcome = RoundOutcome::default();
+        close_bookkeeping(
+            &context,
+            &[scenario.entry.clone(), newer.clone()],
+            &scenario.planned,
+            &scenario.head,
+            &mut outcome,
+            &scenario.committed,
+        )
+        .await
+        .unwrap();
+
+        // Neither capture was stamped: A's marking is refused by the newer
+        // generation that owns the file, and B never adopts the committed
+        // version over its own different bytes.
+        assert!(
+            MARK_TARGET.with(|expected| expected.borrow().is_some()),
+            "no capture is stamped with another capture's version"
+        );
+        MARK_TARGET.with(|expected| {
+            expected.borrow_mut().take();
+        });
+        let older = scenario
+            .fixture
+            .account
+            .outbox_entry(scenario.fixture.connection, scenario.entry.operation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            older.state,
+            OutboxState::Complete,
+            "A, whose payload is the committed content, closes as satisfied"
+        );
+        let b = scenario
+            .fixture
+            .account
+            .outbox_entry(scenario.fixture.connection, newer_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            b.state,
+            OutboxState::Complete,
+            "B is re-planned in generation order, never closed onto A's version"
+        );
+        scenario.fixture.state.close().await.unwrap();
+    }
+
+    /// A no-commit converged close has the same crash boundary as a published
+    /// close: an older capture excluded from this closure's entries retires as
+    /// part of the winning close, not in a later sweep that a crash could skip.
+    #[tokio::test]
+    async fn no_commit_close_retires_excluded_older_capture_with_winner() {
+        let mut scenario = converged_close_scenario().await;
+        let older_bytes: &[u8] = b"older distinct capture";
+        let version_body =
+            version_content_metadata(scenario.fixture.workspace, VersionId::new(), older_bytes);
+        let version_record = format::from_version_bytes(&version_body).unwrap();
+        let mut older = intent_entry(
+            scenario.fixture.connection,
+            OperationId::new(),
+            Some(scenario.item),
+            None,
+            None,
+            0,
+            &SyncIntent::Content {
+                item_id: *scenario.item.as_uuid(),
+                content: PendingContent {
+                    upload_id: *UploadId::new().as_uuid(),
+                    version_id: *VersionId::new().as_uuid(),
+                    modified_at: "2026-12-06T00:00:00Z".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+        older.object_ref = Some(ObjectRef {
+            key: version_record.object_key,
+            sha256: version_record.sha256,
+            size: version_record.size,
+            xet_file_id: version_record.xet_file_id.unwrap(),
+        });
+        let older_operation = older.operation_id;
+        record_bound_capture(&scenario.fixture, older.clone(), older_bytes).await;
+        // A is the older absent-dispatch PublishUnknown member of planning.
+        // Its exact candidate's known parent is the settled HEAD, so B's
+        // retirement can prove that A never landed without an operation scan.
+        let absent_candidate = CommitId::new();
+        let mut absent_commit = commit_record(
+            scenario.fixture.workspace,
+            absent_candidate,
+            hfdrive_core::storage::Sha256Digest::of(b"absent older candidate"),
+        );
+        absent_commit.parent_commit_id = Some(scenario.head.head.commit_id);
+        absent_commit.operation_ids = vec![older_operation];
+        let absent_bundle = CandidateBundle {
+            head: to_json(&head_record(
+                scenario.fixture.workspace,
+                scenario.fixture.root_item,
+                absent_candidate,
+            ))
+            .unwrap(),
+            commit: to_json(&absent_commit).unwrap(),
+            versions: Vec::new(),
+        };
+        for transition in [
+            OutboxTransition::MetadataReady {
+                candidate_commit: absent_candidate,
+                candidate_head_json: to_json(&absent_bundle).unwrap(),
+                expected_etag: "\"absent\"".to_owned(),
+            },
+            OutboxTransition::PublishUnknown {
+                retry_class: RetryClass::None,
+                next_attempt_at_ms: None,
+            },
+        ] {
+            scenario
+                .fixture
+                .account
+                .transition_outbox(scenario.fixture.connection, older_operation, transition)
+                .await
+                .unwrap();
+        }
+        scenario
+            .planned
+            .outcomes
+            .push((older_operation, plan::IntentOutcomeKind::Converged));
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(
+            &scenario.fixture,
+            &scenario.remote,
+            &scheduler,
+            &cancel,
+            &echo,
+        );
+        MARK_TARGET.with(|expected| {
+            assert!(
+                expected
+                    .borrow_mut()
+                    .replace((scenario.fixture.root.join("equal.txt"), scenario.identity))
+                    .is_none()
+            );
+        });
+        let mut outcome = RoundOutcome::default();
+        INTERRUPT_AFTER_BOOKKEEPING.with(|slot| {
+            assert!(
+                slot.borrow_mut()
+                    .replace(scenario.entry.operation_id)
+                    .is_none()
+            );
+        });
+        let interrupted = close_bookkeeping(
+            &context,
+            &[scenario.entry.clone(), older.clone()],
+            &scenario.planned,
+            &scenario.head,
+            &mut outcome,
+            &scenario.committed,
+        )
+        .await;
+        assert!(matches!(
+            interrupted,
+            Err(PublishError::LocalApply(
+                "the bookkeeping close was interrupted"
+            ))
+        ));
+
+        // The crash is after winner B completes and before absent A's turn.
+        // A must already be retired; the old deferred-set exclusion left A
+        // active here and allowed its stale bytes to be planned again.
+        assert_eq!(
+            outcome.converged_operations,
+            vec![scenario.entry.operation_id]
+        );
+        for operation in [older_operation, scenario.entry.operation_id] {
+            assert_eq!(
+                scenario
+                    .fixture
+                    .account
+                    .outbox_entry(scenario.fixture.connection, operation)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                OutboxState::Complete,
+                "the older retirement and newer close are durable in the same no-commit round"
+            );
+        }
+        assert!(MARK_TARGET.with(|expected| expected.borrow().is_none()));
+        let mut restarted = RoundOutcome::default();
+        close_bookkeeping(
+            &context,
+            &[scenario.entry.clone(), older],
+            &scenario.planned,
+            &scenario.head,
+            &mut restarted,
+            &scenario.committed,
+        )
+        .await
+        .unwrap();
+        assert!(
+            restarted.converged_operations.is_empty(),
+            "restart skips both already-retired planning rows"
+        );
+        scenario.fixture.state.close().await.unwrap();
+    }
+
+    /// Reverse A/B: when a higher-generation capture is proven against the
+    /// selected committed content, the older unproven capture is superseded —
+    /// settled without stamping — and never re-published over it; an unproven
+    /// mismatch with no proven newer generation is retained for retry.
+    #[test]
+    fn a_proven_higher_generation_supersedes_the_older_unproven_capture() {
+        let workspace = WorkspaceId::new();
+        let connection = hfdrive_core::ids::ConnectionId::new();
+        let item = ItemId::new();
+        let version = VersionId::new();
+        let committed_bytes: &[u8] = b"committed newer bytes";
+        let root = item_record(
+            ItemId::new(),
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            OperationId::new(),
+        );
+        let record = item_record(
+            item,
+            Some(root.item_id),
+            "equal.txt",
+            ItemKind::File,
+            Some(version),
+            OperationId::new(),
+        );
+        let state = hfdrive_core::reconcile::ItemState::from_record(
+            &record,
+            Some(hfdrive_core::storage::Sha256Digest::of(committed_bytes)),
+            Some(committed_bytes.len() as u64),
+        )
+        .unwrap();
+        let committed = CatalogView::new(vec![item_state(&root), state]).unwrap();
+        let capture = |generation: u64, payload: &[u8]| {
+            let version_body = version_content_metadata(workspace, VersionId::new(), payload);
+            let version_record = format::from_version_bytes(&version_body).unwrap();
+            let mut entry = intent_entry(
+                connection,
+                OperationId::new(),
+                Some(item),
+                None,
+                None,
+                generation,
+                &SyncIntent::Content {
+                    item_id: *item.as_uuid(),
+                    content: PendingContent {
+                        upload_id: *UploadId::new().as_uuid(),
+                        version_id: *VersionId::new().as_uuid(),
+                        modified_at: "2026-12-07T00:00:00Z".to_owned(),
+                    },
+                },
+            )
+            .unwrap();
+            entry.object_ref = Some(ObjectRef {
+                key: version_record.object_key,
+                sha256: version_record.sha256,
+                size: version_record.size,
+                xet_file_id: version_record.xet_file_id.unwrap(),
+            });
+            entry
+        };
+        let older_unproven = capture(1, b"older parked bytes");
+        let newer_proven = capture(2, committed_bytes);
+        // The newer capture is exactly the committed content; the older one
+        // is not.
+        assert!(capture_content_proven(
+            &newer_proven,
+            Some(item),
+            &committed,
+            &[]
+        ));
+        assert!(!capture_content_proven(
+            &older_unproven,
+            Some(item),
+            &committed,
+            &[]
+        ));
+        // With the proven newer generation, the older capture is superseded
+        // (settled without stamping); without it, the mismatch is retained.
+        assert!(superseded_by_proven_capture(
+            &older_unproven,
+            &[older_unproven.clone(), newer_proven.clone()],
+            &committed,
+            None
+        ));
+        assert!(!superseded_by_proven_capture(
+            &older_unproven,
+            std::slice::from_ref(&older_unproven),
+            &committed,
+            None
+        ));
+    }
+
+    /// The conversion replay shortcut requires the live placeholder to be
+    /// actually in-sync: a placeholder explicitly stamped not-in-sync is
+    /// never accepted on identity/digest/size/mtime evidence alone.
+    #[test]
+    fn the_conversion_replay_requires_a_live_in_sync_placeholder() {
+        let live =
+            |attributes: u32, reparse_tag: u32| hfdrive_windows::filesystem::volume::FileState {
+                identity: hfdrive_windows::filesystem::volume::FileIdentity {
+                    volume_serial_number: 7,
+                    file_id: [5; 16],
+                    link_count: 1,
+                    attributes,
+                    reparse_tag,
+                },
+                size: 12,
+                last_write_time_100ns: 5,
+                usn: Some(41),
+            };
+        // `IO_REPARSE_TAG_CLOUD_6` is the in-sync placeholder variant,
+        // `IO_REPARSE_TAG_CLOUD_2` the explicitly not-in-sync one.
+        assert!(live_placeholder_in_sync(&live(0x420, 0x9000_601A)));
+        assert!(!live_placeholder_in_sync(&live(0x420, 0x9000_201A)));
+        assert!(!live_placeholder_in_sync(&live(0x20, 0)));
+    }
+
+    /// Restart replay of an interrupted converged close is a no-op on the
+    /// placeholder: the strict pre-stamp USN guard can no longer match, the
+    /// already-landed identity plus the unchanged bytes prove the transition,
+    /// and only the observation cursor settles to the live USN. The file is
+    /// never re-stamped and no phantom generation appears.
+    #[tokio::test]
+    async fn restarted_converged_close_is_a_no_op_on_the_unchanged_placeholder() {
+        let scenario = converged_close_scenario().await;
+        // The interrupted first attempt stamped the in-sync state before the
+        // cursor update; the durable evidence still names the pre-stamp USN.
+        save_journal(
+            &scenario.fixture.account,
+            scenario.fixture.connection,
+            scenario.entry.operation_id,
+            &PayloadCheckpoints {
+                capture: Some(CaptureEvidence {
+                    volume_serial_number: scenario.live.identity.volume_serial_number,
+                    file_id: scenario.live.identity.file_id,
+                    size: scenario.live.size,
+                    last_write_time_100ns: scenario.live.last_write_time_100ns,
+                    usn: scenario.live.usn.map(|usn| usn - 1),
+                }),
+                ..Default::default()
+            },
+            TransferState::Succeeded,
+        )
+        .await
+        .unwrap();
+        let before = hfdrive_windows::filesystem::volume::query_file_state(
+            &scenario.fixture.root.join("equal.txt"),
+        )
+        .unwrap();
+        // The interrupted attempt never updated the cursor: it still names
+        // the pre-stamp USN.
+        scenario
+            .fixture
+            .account
+            .update_observed_usn(
+                scenario.fixture.connection,
+                scenario.item,
+                scenario.entry.observed_generation,
+                scenario
+                    .live
+                    .usn
+                    .and_then(|usn| u64::try_from(usn).ok())
+                    .unwrap()
+                    - 1,
+            )
+            .await
+            .unwrap();
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(
+            &scenario.fixture,
+            &scenario.remote,
+            &scheduler,
+            &cancel,
+            &echo,
+        );
+        CONVERTED_TARGET.with(|target| {
+            assert!(
+                target
+                    .borrow_mut()
+                    .replace((scenario.fixture.root.join("equal.txt"), scenario.identity))
+                    .is_none()
+            );
+        });
+        let mut outcome = RoundOutcome::default();
+        close_bookkeeping(
+            &context,
+            std::slice::from_ref(&scenario.entry),
+            &scenario.planned,
+            &scenario.head,
+            &mut outcome,
+            &scenario.committed,
+        )
+        .await
+        .unwrap();
+
+        // The seam asserted the exact identity and generation on the
+        // already-landed conversion and ran no OS transition at all.
+        CONVERTED_TARGET.with(|target| {
+            assert!(target.borrow_mut().take().is_some());
+        });
+        let after = hfdrive_windows::filesystem::volume::query_file_state(
+            &scenario.fixture.root.join("equal.txt"),
+        )
+        .unwrap();
+        assert_eq!(
+            after, before,
+            "the restart replay never re-stamps the placeholder"
+        );
+        assert_eq!(
+            std::fs::read(scenario.fixture.root.join("equal.txt")).unwrap(),
+            AGREED_BYTES
+        );
+        assert_eq!(
+            outcome.converged_operations,
+            vec![scenario.entry.operation_id]
+        );
+        let observation = scenario
+            .fixture
+            .account
+            .observation(scenario.fixture.connection, scenario.item)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            observation.generation, scenario.entry.observed_generation,
+            "the replay creates no phantom local change"
+        );
+        assert!(!observation.dirty);
+        assert_eq!(
+            observation.observed_usn,
+            after.usn.and_then(|usn| u64::try_from(usn).ok()),
+            "the cursor settles to the live USN, never the pre-stamp one"
+        );
+        scenario.fixture.state.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -20018,9 +29269,12 @@ mod tests {
             &[],
             &planned,
             &committed,
+            &ordinary_work::apply_ops(&committed, &batch_one.remote_ops, &planned.plan.versions)
+                .unwrap(),
             &head,
             &batch_one,
             commit_one,
+            &RecoveredMarks::default(),
             &mut outcome,
         )
         .await

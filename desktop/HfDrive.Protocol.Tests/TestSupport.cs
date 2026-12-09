@@ -26,6 +26,9 @@ internal static class RepoPaths
     }
 
     internal static string FixturesDirectory => Path.Combine(SpecDirectory, "fixtures");
+
+    /// <summary>Locates the repository root (the directory holding <c>spec/</c>).</summary>
+    internal static string RepositoryRoot => Directory.GetParent(SpecDirectory)!.FullName;
 }
 
 /// <summary>Hex helpers for fixture payloads.</summary>

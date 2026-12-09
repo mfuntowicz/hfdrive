@@ -94,11 +94,9 @@ impl OidcSettings {
             if let Some(port) = Url::parse(candidate)
                 .ok()
                 .and_then(|url| url.port_or_known_default())
-            {
-                if port != 0 && !allowed_ports.contains(&port) {
+                && port != 0 && !allowed_ports.contains(&port) {
                     allowed_ports.push(port);
                 }
-            }
         }
         Self {
             issuer: issuer.to_owned(),
@@ -159,11 +157,10 @@ impl OidcSettings {
 
     /// Validate the discovered issuer against this policy.
     pub(crate) fn validate_issuer(&self, issuer: &str) -> Result<(), AuthError> {
-        if let Some(required) = &self.required_issuer {
-            if issuer != required {
+        if let Some(required) = &self.required_issuer
+            && issuer != required {
                 return Err(AuthError::ProviderMetadata);
             }
-        }
         self.validate_endpoint(issuer)
     }
 }

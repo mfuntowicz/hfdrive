@@ -268,9 +268,12 @@ pub(crate) mod seams {
     use std::cell::RefCell;
     use std::path::Path;
 
+    type SourceHook = Box<dyn FnMut(&Path)>;
+    type PayloadHook = Box<dyn FnMut(&Path, &Path)>;
+
     thread_local! {
-        static BEFORE_RECHECK: RefCell<Option<Box<dyn FnMut(&Path)>>> = RefCell::new(None);
-        static AFTER_PAYLOAD: RefCell<Option<Box<dyn FnMut(&Path, &Path)>>> = RefCell::new(None);
+        static BEFORE_RECHECK: RefCell<Option<SourceHook>> = RefCell::new(None);
+        static AFTER_PAYLOAD: RefCell<Option<PayloadHook>> = RefCell::new(None);
     }
 
     /// Runs (and clears) the source-recheck hook: it observes the source just
@@ -292,12 +295,12 @@ pub(crate) mod seams {
     }
 
     /// Registers a one-shot hook for the next source re-check.
-    pub(crate) fn install_before_source_recheck(hook: Box<dyn FnMut(&Path)>) {
+    pub(crate) fn install_before_source_recheck(hook: SourceHook) {
         BEFORE_RECHECK.with(|slot| *slot.borrow_mut() = Some(hook));
     }
 
     /// Registers a one-shot hook for the next post-flush boundary.
-    pub(crate) fn install_after_payload_flush(hook: Box<dyn FnMut(&Path, &Path)>) {
+    pub(crate) fn install_after_payload_flush(hook: PayloadHook) {
         AFTER_PAYLOAD.with(|slot| *slot.borrow_mut() = Some(hook));
     }
 }

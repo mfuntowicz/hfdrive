@@ -17,12 +17,42 @@
 //! * `bytes_total` is a real known total (staged capture size, bound payload
 //!   size, range span, live span length, or exactly `0` for metadata-only work
 //!   that moves no bytes). It is `None` when the total is genuinely unknown.
-//!   `bytes_completed` counts only real completed logical bytes: today that is
-//!   the live fetch counter; durable work has no logical progress counter and
-//!   reports `0` rather than an invented one.
+//!   `bytes_completed` counts only real bytes at rest: the live fetch
+//!   counter's delivered bytes for hydration, and for uploads only durable
+//!   upload bytes — a bound payload whose bytes are at its key, or content
+//!   whose CAS upload completed (the payload journal's CAS checkpoint; see
+//!   [`crate::sync::outbox::PayloadCheckpoints::durable_completed_bytes`]).
+//!   The ingestion boundary proves bytes were processed and verified, never
+//!   that they durably uploaded, so an upload whose CAS commit is blocked or
+//!   rejected completes at 0. Work with no such evidence reports `0` rather
+//!   than an invented count: planned sizes (`logical_bytes`, the staged
+//!   capture size), the ingestion checkpoint's size and `wire_bytes` are
+//!   never presented as completed bytes.
+//! * `send_progress_bytes` is the upload path's separate live
+//!   send/processing estimate (its own observed byte count; see
+//!   [`crate::sync::outbox::PayloadCheckpoints::send_progress_bytes`]):
+//!   display-only forward movement that can reach `bytes_total` while the
+//!   CAS upload is still blocked and is never durable completion. It is
+//!   `None` when no payload round observed any movement, and it is only
+//!   carried on pages the client explicitly opted in to
+//!   ([`wire::ListActivityRequest::include_send_progress`]); un-opted pages
+//!   and unsolicited `activity_changed` payloads stay exactly the IPC 1.0
+//!   record shape that old strict decoders read.
 //! * `last_error` is the persisted [`WorkErrorRow`] of the row: the classified
 //!   code captured at the failure site plus its safe detail. A `Failed` record
 //!   without one is an explicit error.
+//!
+//! One content upload is exactly one piece of unfinished work. The actual
+//! upload path journals its payload round in the connection's transfer
+//! journal under its operation; while that outbox entry is unfinished the
+//! journal row is that entry's own payload journal and is consolidated into
+//! the outbox record instead of surfacing as a second, companion row at zero
+//! progress. Consolidation is decided in the transfer query itself, before
+//! its page limit (`list_projectable_transfer_rows`): excluded companion
+//! journals never occupy the window, so one bounded query answers with
+//! projectable rows and a later independent transfer can never be starved
+//! out of the merged page. A journal row whose operation already finished is
+//! real leftover work and projects itself.
 //!
 //! # Stage contract
 //!
@@ -80,6 +110,7 @@ use uuid::Uuid;
 
 use crate::sync::activity::{LiveWorkKind, LiveWorkView};
 use crate::sync::outbox::{SyncIntent, parse_intent};
+use crate::sync::publish::{PublishError, load_journal, parse_journal_document};
 use crate::{
     Provider, operations::error, operations::internal, operations::state_error, storage::invalid,
 };
@@ -140,6 +171,52 @@ fn state_after(cursor: Option<&ActivityPosition>, rank: u8) -> Option<WorkPageCu
         created_at_ms,
         work_id,
     })
+}
+
+/// The inclusive `(created_at_ms, transfer_id)` upper bound capping one
+/// page's transfer-scan lookahead. `pool` holds only the **other** sources'
+/// rows (outbox, action, live): once they alone prove `limit + 1` rows, no
+/// transfer row ranked above their `(limit + 1)`-th key can reach this page
+/// — the page is already filled below it and "more work exists" is already
+/// proved — so the transfer source stops scanning there instead of walking
+/// the whole excluded companion suffix on every page. The translation into
+/// the transfer source's own keyset order only ever **widens** the bound
+/// (never narrows): an over-inclusive bound costs rows that cannot fit the
+/// page, while an under-inclusive one would lose real work from the walk.
+fn transfer_lookahead_bound(pool: &[Keyed], limit: u32) -> Option<WorkPageCursor> {
+    let need = limit as usize + 1;
+    if limit == 0 || pool.len() < need {
+        // No boundary proved by the other sources (or a degenerate page):
+        // the transfer fill itself must answer completely.
+        return None;
+    }
+    let mut keys: Vec<(u64, u8, Uuid)> = pool.iter().map(|row| row.key).collect();
+    keys.sort_unstable();
+    // The page's own cutoff is the limit-th row: the page is full at it, so
+    // no transfer row above it can reach the page. (The `(limit + 1)`-th row
+    // proves the continuation but would rescan the intervening
+    // nonprojectable transfer history on every probe.)
+    let (boundary_ms, boundary_rank, boundary_id) = keys[limit as usize - 1];
+    let bound = match boundary_rank.cmp(&RANK_TRANSFER) {
+        // Every transfer row at the boundary's millisecond is below it.
+        std::cmp::Ordering::Greater => WorkPageCursor {
+            created_at_ms: boundary_ms,
+            work_id: MAX_UUID,
+        },
+        // No transfer row at the boundary's millisecond can be below it;
+        // widened to the whole millisecond at zero rather than narrowed.
+        std::cmp::Ordering::Less => WorkPageCursor {
+            created_at_ms: boundary_ms.saturating_sub(1),
+            work_id: MAX_UUID,
+        },
+        // Same rank: the id comparison is exact (total even though the
+        // boundary is never a transfer row here).
+        std::cmp::Ordering::Equal => WorkPageCursor {
+            created_at_ms: boundary_ms,
+            work_id: boundary_id,
+        },
+    };
+    Some(bound)
 }
 
 fn encode_cursor(connection: ConnectionId, position: &ActivityPosition) -> String {
@@ -505,11 +582,10 @@ impl<'a> Evidence<'a> {
                 Ok((item_id, full))
             }
             SyncIntent::Content { .. } | SyncIntent::Delete { .. } | SyncIntent::Restore { .. } => {
-                if let Some(item_id) = item_id {
-                    if let Some(path) = self.display_path(item_id).await? {
+                if let Some(item_id) = item_id
+                    && let Some(path) = self.display_path(item_id).await? {
                         return Ok((Some(item_id), path));
                     }
-                }
                 if let Some(base) = base_item_name(entry) {
                     return Ok((item_id, base));
                 }
@@ -528,11 +604,10 @@ impl<'a> Evidence<'a> {
                 return Ok(text);
             }
         }
-        if let Some(item_id) = action.item_id {
-            if let Some(path) = self.display_path(item_id).await? {
+        if let Some(item_id) = action.item_id
+            && let Some(path) = self.display_path(item_id).await? {
                 return Ok(path);
             }
-        }
         Err(unavailable_evidence(
             "a journaled local action lacks item name evidence",
         ))
@@ -545,30 +620,24 @@ impl<'a> Evidence<'a> {
         &mut self,
         transfer: &TransferRecord,
     ) -> Result<(Option<ItemId>, String), wire::ProtocolError> {
-        if let Some(operation) = transfer.operation_id {
-            if let Some(entry) = self
+        if let Some(operation) = transfer.operation_id
+            && let Some(entry) = self
                 .account
                 .outbox_entry(self.connection, operation)
                 .await
                 .map_err(state_error)?
-            {
-                if let Ok(intent) = parse_intent(&entry) {
+                && let Ok(intent) = parse_intent(&entry) {
                     return self.outbox_name(&entry, &intent).await;
                 }
-            }
-        }
-        if let Some(version) = transfer.version_id {
-            if let Some(item) = self
+        if let Some(version) = transfer.version_id
+            && let Some(item) = self
                 .account
                 .item_for_version(self.connection, version)
                 .await
                 .map_err(state_error)?
-            {
-                if let Some(path) = self.display_path(item.item_id).await? {
+                && let Some(path) = self.display_path(item.item_id).await? {
                     return Ok((Some(item.item_id), path));
                 }
-            }
-        }
         Err(unavailable_evidence(
             "a transfer journal row lacks item name evidence",
         ))
@@ -577,16 +646,14 @@ impl<'a> Evidence<'a> {
     /// The display name of one live request: its request path hint, else the
     /// item registry path. Missing evidence is an error.
     async fn live_name(&mut self, view: &LiveWorkView) -> Result<String, wire::ProtocolError> {
-        if let Some(hint) = view.path_hint.as_deref() {
-            if !hint.is_empty() {
+        if let Some(hint) = view.path_hint.as_deref()
+            && !hint.is_empty() {
                 return Ok(hint.replace('\\', "/"));
             }
-        }
-        if let Some(item_id) = view.item_id {
-            if let Some(path) = self.display_path(item_id).await? {
+        if let Some(item_id) = view.item_id
+            && let Some(path) = self.display_path(item_id).await? {
                 return Ok(path);
             }
-        }
         Err(unavailable_evidence(
             "a live request lacks item name evidence",
         ))
@@ -661,6 +728,67 @@ fn outbox_bytes_total(
     }
 }
 
+/// Real progress of one content upload, straight from the actual upload
+/// path's own durable evidence, split the way the wire carries it:
+///
+/// * `durable` is real bytes at rest only: a bound `object_ref` proves this
+///   operation's payload reached its key, and the payload journal's CAS
+///   checkpoint ([`crate::sync::outbox::PayloadCheckpoints::durable_completed_bytes`])
+///   proves its verified size durably uploaded. The ingestion checkpoint and
+///   the processing estimate prove movement, never durability — a blocked or
+///   rejected CAS commit completes at 0.
+/// * `send` is the processing estimate the upload path observed
+///   ([`crate::sync::outbox::PayloadCheckpoints::send_progress_bytes`]),
+///   carried through unchanged — including its absence. It is never
+///   manufactured from a bound object's size or a checkpoint's size: a
+///   capture-only journal or a bound payload without a journal report no
+///   estimate at all rather than a fabricated zero.
+///
+/// The planned capture size, `logical_bytes` and `wire_bytes` are never read
+/// here — a plan is not progress and wire traffic is not logical content.
+async fn upload_progress(
+    evidence: &Evidence<'_>,
+    entry: &OutboxEntry,
+    intent: &SyncIntent,
+) -> Result<(u64, Option<u64>), wire::ProtocolError> {
+    let mut durable = entry
+        .object_ref
+        .as_ref()
+        .map(|object| object.size)
+        .unwrap_or(0);
+    let mut send = None;
+    if entry.object_ref.is_none() && change_class(intent) == ChangeClass::ContentUpload {
+        match load_journal(evidence.account, evidence.connection, entry.operation_id).await {
+            Ok(journal) => {
+                durable = durable.max(journal.durable_completed_bytes());
+                send = journal.send_progress_bytes();
+            }
+            // A state failure is explicit; a journal document that is not
+            // valid journal JSON proves no movement and stays at 0.
+            Err(PublishError::State(error)) => return Err(state_error(error)),
+            Err(_) => {}
+        }
+    }
+    Ok((durable, send))
+}
+
+/// The progress one upload journal row proves from its own durable document.
+/// Same evidence rules as [`upload_progress`]: real bytes at rest and the
+/// separate observed processing estimate, unchanged.
+fn journal_progress(transfer: &TransferRecord) -> (u64, Option<u64>) {
+    transfer
+        .sdk_resume_json
+        .as_ref()
+        .and_then(|value| parse_journal_document(value.clone()).ok())
+        .map(|(journal, _, _, _)| {
+            (
+                journal.durable_completed_bytes(),
+                journal.send_progress_bytes(),
+            )
+        })
+        .unwrap_or((0, None))
+}
+
 async fn project_outbox(
     evidence: &mut Evidence<'_>,
     row: &OutboxWorkRow,
@@ -684,6 +812,15 @@ async fn project_outbox(
         snapshot.as_ref().map(|record| record.status),
         entry.object_ref.is_some(),
     )?;
+    // Real progress of the record's content upload, durable and send split.
+    // The local-application half has no counter and reports 0 with no send
+    // estimate — the upload's numbers are never relabeled as download
+    // progress.
+    let (bytes_completed, send_progress_bytes) = if stage.1 == wire::ActivityPhase::Downloading {
+        (0, None)
+    } else {
+        upload_progress(evidence, entry, &intent).await?
+    };
     let failure = evidence
         .account
         .work_error(
@@ -724,10 +861,11 @@ async fn project_outbox(
         item_name,
         direction: stage.0,
         phase: stage.1,
-        // No durable logical progress counter exists; never present a planned
-        // size as completed progress.
-        bytes_completed: 0,
+        // Real completed bytes at rest from the actual upload path; a plan
+        // or a live estimate is never presented as completed progress.
+        bytes_completed,
         bytes_total: outbox_bytes_total(entry, &intent, snapshot.and_then(|record| record.size)),
+        send_progress_bytes,
         started_at: activity_timestamp(row.created_at_ms)?,
         last_error,
     })
@@ -780,6 +918,8 @@ async fn project_action(
         phase: stage.1,
         bytes_completed: 0,
         bytes_total,
+        // Local application moves no payload: no send estimate exists.
+        send_progress_bytes: None,
         started_at: activity_timestamp(row.created_at_ms)?,
         last_error,
     })
@@ -811,13 +951,21 @@ async fn project_transfer(
         work_error_object(&row)
     });
     // A range transfer has an exact span (`range_end` is exclusive); the
-    // payload upload journal carries its planned logical size. Completed
-    // logical bytes have no durable counter (`wire_bytes` counts wire bytes,
-    // not logical bytes) and stay 0 rather than being invented.
+    // payload upload journal carries its planned logical size as its total.
+    // Real progress is split the way the wire carries it: durable bytes at
+    // rest (the upload journal's CAS checkpoint or nothing — `wire_bytes`
+    // counts wire bytes and `logical_bytes` is the plan, neither is
+    // completed progress) and the journal's separate send/processing
+    // estimate. A download range has no counter at all and reports 0 with no
+    // estimate rather than an invented one.
     let bytes_total = match (transfer.range_start, transfer.range_end) {
         (Some(start), Some(end)) => Some(end.saturating_sub(start)),
         _ if transfer.logical_bytes > 0 => Some(transfer.logical_bytes),
         _ => None,
+    };
+    let (bytes_completed, send_progress_bytes) = match transfer.direction {
+        TransferDirection::Upload => journal_progress(transfer),
+        TransferDirection::Download => (0, None),
     };
     Ok(wire::ActivityRecord {
         activity_id: durable_activity_id(
@@ -830,8 +978,9 @@ async fn project_transfer(
         item_name,
         direction: stage.0,
         phase: stage.1,
-        bytes_completed: 0,
+        bytes_completed,
         bytes_total,
+        send_progress_bytes,
         started_at: activity_timestamp(row.created_at_ms)?,
         last_error,
     })
@@ -858,6 +1007,9 @@ async fn project_live(
         phase: stage.1,
         bytes_completed,
         bytes_total,
+        // Hydration delivers bytes at rest as it goes: no separate send
+        // estimate exists.
+        send_progress_bytes: None,
         started_at: activity_timestamp(view.started_unix_ms)?,
         last_error: None,
     })
@@ -961,10 +1113,38 @@ impl Provider {
                 work: Work::Action(row),
             });
         }
+        if let Some(engine) = &self.engine {
+            // No engine means no live spans — never a claim of durable idle.
+            for view in engine.activity_registry().snapshot(
+                connection,
+                source_after(position.as_ref(), RANK_LIVE),
+                request.limit,
+            ) {
+                pool.push(Keyed {
+                    key: (view.started_unix_ms, RANK_LIVE, view.activity_id),
+                    work: Work::Live(view),
+                });
+            }
+        }
+        // One content upload is one piece of work and projects one record:
+        // while its operation's outbox entry is unfinished, the payload
+        // journal row is that entry's own upload journal and is consolidated
+        // into the outbox record instead of surfacing as a companion row at
+        // zero progress. The state query applies that exclusion before its
+        // `limit + 1` probe (see `list_projectable_transfer_rows`), so the
+        // window is filled by projectable rows, no per-row owner lookups
+        // happen, and consolidated companion journals can neither occupy the
+        // window and starve a later independent transfer out of the merged
+        // page, nor be rescanned page after page: the scan is capped at the
+        // merged page boundary the other sources already prove (below). A
+        // journal row whose operation already finished is real leftover work
+        // and projects itself.
+        let until = transfer_lookahead_bound(&pool, request.limit);
         let rows = account
-            .list_transfer_rows(
+            .list_projectable_transfer_rows(
                 connection,
                 state_after(position.as_ref(), RANK_TRANSFER),
+                until,
                 request.limit,
             )
             .await
@@ -979,20 +1159,7 @@ impl Provider {
                 work: Work::Transfer(row),
             });
         }
-        if let Some(engine) = &self.engine {
-            // No engine means no live spans — never a claim of durable idle.
-            for view in engine.activity_registry().snapshot(
-                connection,
-                source_after(position.as_ref(), RANK_LIVE),
-                request.limit,
-            ) {
-                pool.push(Keyed {
-                    key: (view.started_unix_ms, RANK_LIVE, view.activity_id),
-                    work: Work::Live(view),
-                });
-            }
-        }
-        pool.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+        pool.sort_unstable_by_key(|left| left.key);
 
         // Project only the page: name and error lookups are bounded to the
         // records actually returned. Frame size stops the page before the
@@ -1002,7 +1169,16 @@ impl Provider {
         let mut used = 0usize;
         let mut last: Option<(u64, u8, Uuid)> = None;
         for (index, row) in pool.iter().enumerate() {
-            let record = project_work(&mut evidence, &row.work).await?;
+            // The live send/processing estimate is opt-in per request: only
+            // an opted-in page (`include_send_progress`, sent only to a
+            // provider that advertised `activity_send_progress`) carries the
+            // member, so old strict decoders keep reading this provider.
+            // Unsolicited `activity_changed` payloads never opt in and never
+            // carry it.
+            let mut record = project_work(&mut evidence, &row.work).await?;
+            if request.include_send_progress != Some(true) {
+                record.send_progress_bytes = None;
+            }
             let size = serde_json::to_vec(&record).map_err(|_| internal())?.len() + 1;
             if used + size > ITEMS_BUDGET_BYTES {
                 if index == 0 {
@@ -1020,10 +1196,11 @@ impl Provider {
                 break;
             }
         }
-        // The pool held up to `limit + 1` rows per source: any unprojected row
-        // proves another page exists, and a source that answered with fewer
-        // rows answered completely. An empty first page is therefore the proof
-        // of idle, not an early return.
+        // The pool held up to `limit + 1` rows per source (the transfer
+        // source's rows are already the projectable ones): any unprojected
+        // row proves another page exists, and a source that answered with
+        // fewer rows answered completely. An empty first page is therefore
+        // the proof of idle, not an early return.
         let more = items.len() < pool.len();
         let next_cursor = match (more, last) {
             (true, Some((created_at_ms, rank, work_id))) => Some(encode_cursor(
@@ -1047,14 +1224,35 @@ impl Provider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hfdrive_core::ids::{ActionId, DeviceId, OperationId, TransferId, VersionId, WorkspaceId};
-    use hfdrive_core::storage::{
-        BucketBinding, BucketId, BucketName, DriveBinding, Namespace, OwnerId, OwnerKind,
-        RemotePrefix,
+    use bytes::Bytes;
+    use hfdrive_core::ids::{
+        ActionId, CommitId, DeviceId, OperationId, SnapshotId, TransferId, UploadId, VersionId,
+        WorkspaceId,
     };
-    use hfdrive_state::{AccountRecord, AccountStatus, ConnectionMode, CredentialRef, ItemRecord};
+    use hfdrive_core::storage::{
+        BucketBinding, BucketId, BucketName, ByteRange, DriveBinding, Namespace, ObjectRef,
+        OrdinaryPath, OwnerId, OwnerKind, PayloadKey, RemotePrefix, Sha256Digest, StableSnapshot,
+        XetFileId,
+    };
+    use hfdrive_hf::{CasCommitCheckpoint, IngestionCheckpoint, RangeCache};
+    use hfdrive_publication::MetadataRecord;
+    use hfdrive_publication::ancestry::AncestryCursor;
+    use hfdrive_publication::coordinator::{
+        InitOutcome, PublicationCandidate, PublishResult, UncertainResolution,
+    };
+    use hfdrive_state::{
+        AccountRecord, AccountStatus, ConnectionMode, CredentialRef, ItemRecord, OutboxTransition,
+    };
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::sync::ordinary_remote::{
+        OrdinaryCursor, OrdinaryGuard, OrdinaryListing, OrdinaryObject, OrdinaryWriteOutcome,
+        SyncRecord,
+    };
+    use crate::sync::remote::{RemoteError, RemoteHead, RemoteOps, UploadProgress};
+    use crate::sync::test_support::{UnusedEvents, UnusedOrdinaryRead, UnusedReader};
 
     // ---- cursor contract ------------------------------------------
 
@@ -1532,6 +1730,21 @@ mod tests {
             connection_id: *connection.as_uuid(),
             cursor,
             limit,
+            // The default shape every old client sends: no send estimates.
+            include_send_progress: None,
+        }
+    }
+
+    /// The same page with the send/processing estimates opted in (a client
+    /// sends this only after the provider advertised `activity_send_progress`).
+    fn request_with_send(
+        connection: ConnectionId,
+        cursor: Option<String>,
+        limit: u32,
+    ) -> wire::ListActivityRequest {
+        wire::ListActivityRequest {
+            include_send_progress: Some(true),
+            ..request(connection, cursor, limit)
         }
     }
 
@@ -1643,6 +1856,9 @@ mod tests {
         let rendered = serde_json::to_string(&page.items).unwrap();
         assert!(!rendered.contains("objects/"));
         assert!(!rendered.contains("HFDRIVE-MARKER"));
+        // Non-upload work carries no send estimate: the optional member is
+        // omitted, never emitted as a zero or null claim.
+        assert!(!rendered.contains("send_progress_bytes"));
         for record in &page.items {
             assert!(
                 is_canonical_timestamp(&record.started_at),
@@ -2076,5 +2292,1259 @@ mod tests {
             page.items.is_empty(),
             "finished spans are not in-flight activity"
         );
+    }
+
+    // ---- upload progress -----------------------------------------------
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[tokio::test]
+    async fn endpoint_projects_real_upload_progress_with_no_companion_row() {
+        let (provider, connection, account_key) = signed_in_provider().await;
+        let account = provider.state.open_account(account_key).await.unwrap();
+        let root = ItemId::new();
+        account
+            .upsert_item(registry_item(connection, root, None, ""))
+            .await
+            .unwrap();
+
+        // A 129 MiB content upload mid-flight at 64 MiB observed: the staged
+        // capture is ready and the actual upload path's payload journal
+        // carries its real observed send/processing estimate. The journal row
+        // is the operation's own payload round (its transfer id equals its
+        // operation id) and must not surface as a second, zero-progress
+        // companion row.
+        let operation = OperationId::new();
+        let entry = crate::sync::outbox::intent_entry(
+            connection,
+            operation,
+            Some(root),
+            None,
+            None,
+            1,
+            &intent_create(ItemId::new(), root, "big.bin"),
+        )
+        .unwrap();
+        account.record_outbox(entry).await.unwrap();
+        let snapshot = SnapshotId::new();
+        account
+            .begin_snapshot(
+                connection,
+                snapshot,
+                Path::new("staging/big.bin").to_path_buf(),
+            )
+            .await
+            .unwrap();
+        account
+            .complete_snapshot(connection, snapshot, 129 * MIB, Sha256Digest::of(b"big"))
+            .await
+            .unwrap();
+        account
+            .transition_outbox(
+                connection,
+                operation,
+                OutboxTransition::SnapshotReady {
+                    snapshot_id: snapshot,
+                },
+            )
+            .await
+            .unwrap();
+        let journal = crate::sync::outbox::PayloadCheckpoints {
+            capture: Some(crate::sync::outbox::CaptureEvidence {
+                volume_serial_number: 7,
+                file_id: [1; 16],
+                size: 129 * MIB,
+                last_write_time_100ns: 1,
+                usn: None,
+            }),
+            completed_bytes: Some(64 * MIB),
+            ..Default::default()
+        };
+        account
+            .record_transfer(TransferRecord {
+                connection_id: connection,
+                transfer_id: crate::sync::outbox::transfer_id_for(operation),
+                operation_id: Some(operation),
+                direction: TransferDirection::Upload,
+                version_id: None,
+                range_start: None,
+                range_end: None,
+                state: TransferState::InProgress,
+                sdk_resume_json: Some(serde_json::to_value(&journal).unwrap()),
+                // The plan and the wire count are never completed progress.
+                logical_bytes: 129 * MIB,
+                wire_bytes: 384 * MIB,
+            })
+            .await
+            .unwrap();
+
+        let page = provider
+            .list_activity(request_with_send(connection, None, 200))
+            .await
+            .unwrap();
+        assert_eq!(
+            page.items.len(),
+            1,
+            "no duplicate zero-progress companion record"
+        );
+        let record = &page.items[0];
+        assert_eq!(record.direction, wire::ActivityDirection::Upload);
+        assert_eq!(record.phase, wire::ActivityPhase::Uploading);
+        assert_eq!(
+            record.bytes_completed, 0,
+            "no durable bytes before the CAS boundary"
+        );
+        assert_eq!(
+            record.send_progress_bytes,
+            Some(64 * MIB),
+            "live send/processing estimate stays visible and separate"
+        );
+        assert_eq!(record.bytes_total, Some(129 * MIB));
+        assert_eq!(record.item_name, "big.bin");
+        // The estimate is its own canonical decimal-string member on the
+        // wire, never folded into the durable counter.
+        let rendered = serde_json::to_string(&page.items).unwrap();
+        assert!(rendered.contains("\"send_progress_bytes\":\"67108864\""));
+        assert!(rendered.contains("\"bytes_completed\":\"0\""));
+
+        // Consolidation is projection-level: the payload journal row stays
+        // durable work; only its duplicate projection is gone.
+        let rows = account
+            .list_transfer_rows(connection, None, 200)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn upload_progress_stays_correct_when_parked_bound_or_complete() {
+        let (provider, connection, account_key) = signed_in_provider().await;
+        let account = provider.state.open_account(account_key).await.unwrap();
+        let root = ItemId::new();
+        account
+            .upsert_item(registry_item(connection, root, None, ""))
+            .await
+            .unwrap();
+        let operation = OperationId::new();
+        let entry = crate::sync::outbox::intent_entry(
+            connection,
+            operation,
+            Some(root),
+            None,
+            None,
+            1,
+            &intent_create(ItemId::new(), root, "parked.bin"),
+        )
+        .unwrap();
+        account.record_outbox(entry).await.unwrap();
+        let snapshot = SnapshotId::new();
+        account
+            .begin_snapshot(
+                connection,
+                snapshot,
+                Path::new("staging/parked.bin").to_path_buf(),
+            )
+            .await
+            .unwrap();
+        account
+            .complete_snapshot(connection, snapshot, 129 * MIB, Sha256Digest::of(b"parked"))
+            .await
+            .unwrap();
+        account
+            .transition_outbox(
+                connection,
+                operation,
+                OutboxTransition::SnapshotReady {
+                    snapshot_id: snapshot,
+                },
+            )
+            .await
+            .unwrap();
+        // Parked before the payload round: the journal carries only the plan,
+        // and a plan is never completed progress.
+        account
+            .record_transfer(TransferRecord {
+                connection_id: connection,
+                transfer_id: crate::sync::outbox::transfer_id_for(operation),
+                operation_id: Some(operation),
+                direction: TransferDirection::Upload,
+                version_id: None,
+                range_start: None,
+                range_end: None,
+                state: TransferState::InProgress,
+                sdk_resume_json: Some(
+                    serde_json::to_value(&crate::sync::outbox::PayloadCheckpoints {
+                        capture: Some(crate::sync::outbox::CaptureEvidence {
+                            volume_serial_number: 7,
+                            file_id: [2; 16],
+                            size: 129 * MIB,
+                            last_write_time_100ns: 1,
+                            usn: None,
+                        }),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ),
+                logical_bytes: 129 * MIB,
+                wire_bytes: 0,
+            })
+            .await
+            .unwrap();
+        let page = provider
+            .list_activity(request_with_send(connection, None, 200))
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(
+            page.items[0].bytes_completed, 0,
+            "a plan is not completed progress"
+        );
+        assert_eq!(
+            page.items[0].send_progress_bytes, None,
+            "a capture-only journal observed nothing: the member is omitted, never a zero"
+        );
+        assert_eq!(page.items[0].bytes_total, Some(129 * MIB));
+
+        // Payload bound: the upload path proved the bytes reached their key,
+        // so the record reports the whole payload as durable — never zero
+        // beside a finished upload.
+        let object = ObjectRef {
+            key: PayloadKey::new(UploadId::new()),
+            sha256: Sha256Digest::of(b"parked"),
+            size: 129 * MIB,
+            xet_file_id: XetFileId::new(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            )
+            .unwrap(),
+        };
+        account
+            .transition_outbox(
+                connection,
+                operation,
+                OutboxTransition::PayloadReady { object_ref: object },
+            )
+            .await
+            .unwrap();
+        let page = provider
+            .list_activity(request_with_send(connection, None, 200))
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].phase, wire::ActivityPhase::Uploading);
+        assert_eq!(page.items[0].bytes_completed, 129 * MIB);
+        assert_eq!(page.items[0].bytes_total, Some(129 * MIB));
+        assert_eq!(
+            page.items[0].send_progress_bytes, None,
+            "a bound payload without an observed count reports no estimate"
+        );
+
+        // Quiet and complete: the finished operation leaves no activity and
+        // its retired journal row never resurfaces as leftover work.
+        account
+            .update_transfer(
+                connection,
+                crate::sync::outbox::transfer_id_for(operation),
+                TransferState::Succeeded,
+                129 * MIB,
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+        account
+            .transition_outbox(
+                connection,
+                operation,
+                OutboxTransition::MetadataReady {
+                    candidate_commit: CommitId::new(),
+                    candidate_head_json: serde_json::json!({}),
+                    expected_etag: "etag".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        account
+            .transition_outbox(connection, operation, OutboxTransition::Published)
+            .await
+            .unwrap();
+        account
+            .transition_outbox(connection, operation, OutboxTransition::LocalApplyPending)
+            .await
+            .unwrap();
+        account
+            .complete_outbox(connection, operation)
+            .await
+            .unwrap();
+        let page = provider
+            .list_activity(request(connection, None, 200))
+            .await
+            .unwrap();
+        assert!(page.items.is_empty(), "quiet and complete stay empty");
+        assert!(page.next_cursor.is_none());
+    }
+
+    // ---- CAS-blocked/rejected progress ----------------------------------
+
+    #[tokio::test]
+    async fn cas_blocked_or_rejected_progress_never_reports_durable_completion() {
+        let (provider, connection, account_key) = signed_in_provider().await;
+        let account = provider.state.open_account(account_key).await.unwrap();
+        let root = ItemId::new();
+        account
+            .upsert_item(registry_item(connection, root, None, ""))
+            .await
+            .unwrap();
+
+        // A 129 MiB content upload whose ingestion boundary is crossed and
+        // whose send/processing estimate has reached the whole payload while
+        // the CAS upload is still blocked: processing is complete, durable
+        // completion is not.
+        let checkpoint = IngestionCheckpoint {
+            target_key: "objects/cas".to_owned(),
+            xet_file_id: XetFileId::new(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            )
+            .unwrap(),
+            size: 129 * MIB,
+            sha256: Sha256Digest::of(b"cas"),
+            sdk_task_id: 1,
+        };
+        let operation = OperationId::new();
+        let entry = crate::sync::outbox::intent_entry(
+            connection,
+            operation,
+            Some(root),
+            None,
+            None,
+            1,
+            &intent_create(ItemId::new(), root, "cas.bin"),
+        )
+        .unwrap();
+        account.record_outbox(entry).await.unwrap();
+        let snapshot = SnapshotId::new();
+        account
+            .begin_snapshot(
+                connection,
+                snapshot,
+                Path::new("staging/cas.bin").to_path_buf(),
+            )
+            .await
+            .unwrap();
+        account
+            .complete_snapshot(connection, snapshot, 129 * MIB, Sha256Digest::of(b"cas"))
+            .await
+            .unwrap();
+        account
+            .transition_outbox(
+                connection,
+                operation,
+                OutboxTransition::SnapshotReady {
+                    snapshot_id: snapshot,
+                },
+            )
+            .await
+            .unwrap();
+        account
+            .record_transfer(TransferRecord {
+                connection_id: connection,
+                transfer_id: crate::sync::outbox::transfer_id_for(operation),
+                operation_id: Some(operation),
+                direction: TransferDirection::Upload,
+                version_id: None,
+                range_start: None,
+                range_end: None,
+                state: TransferState::InProgress,
+                sdk_resume_json: Some(
+                    serde_json::to_value(&crate::sync::outbox::PayloadCheckpoints {
+                        capture: Some(crate::sync::outbox::CaptureEvidence {
+                            volume_serial_number: 7,
+                            file_id: [3; 16],
+                            size: 129 * MIB,
+                            last_write_time_100ns: 1,
+                            usn: None,
+                        }),
+                        ingested: Some(checkpoint.clone()),
+                        cas_committed: None,
+                        completed_bytes: Some(129 * MIB),
+                    })
+                    .unwrap(),
+                ),
+                logical_bytes: 129 * MIB,
+                wire_bytes: 0,
+            })
+            .await
+            .unwrap();
+
+        let page = provider
+            .list_activity(request_with_send(connection, None, 200))
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        let record = &page.items[0];
+        assert_eq!(record.phase, wire::ActivityPhase::Uploading);
+        assert_eq!(
+            record.bytes_completed, 0,
+            "an ingestion boundary is not durable completion"
+        );
+        assert_eq!(
+            record.send_progress_bytes,
+            Some(129 * MIB),
+            "a whole-payload send estimate beside zero durable bytes is truthful"
+        );
+        assert_eq!(record.bytes_total, Some(129 * MIB));
+
+        // A rejected CAS commit records its classified failure and still
+        // completes zero durable bytes.
+        account
+            .record_work_error(
+                connection,
+                WorkErrorKind::Outbox,
+                *operation.as_uuid(),
+                "permission_denied".to_owned(),
+                "the CAS rejected the upload".to_owned(),
+            )
+            .await
+            .unwrap();
+        let page = provider
+            .list_activity(request_with_send(connection, None, 200))
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        let record = &page.items[0];
+        assert_eq!(record.phase, wire::ActivityPhase::Failed);
+        assert_eq!(
+            record.bytes_completed, 0,
+            "a rejected CAS commit completes 0 durable bytes"
+        );
+        assert_eq!(record.send_progress_bytes, Some(129 * MIB));
+        assert_eq!(
+            record
+                .last_error
+                .as_ref()
+                .expect("failed work carries its error")
+                .code,
+            wire::ProtocolErrorCode::PermissionDenied
+        );
+
+        // A leftover payload journal whose operation record is gone projects
+        // itself through its bound version: the crossed CAS checkpoint —
+        // never the ingestion one — is what completes the payload durably.
+        let version = VersionId::new();
+        let item = ItemId::new();
+        let mut item_row = registry_item(connection, item, Some(root), "cas-landed.bin");
+        item_row.kind = hfdrive_state::ItemKind::File;
+        item_row.content_version_id = Some(version);
+        account.upsert_item(item_row).await.unwrap();
+        account
+            .record_transfer(TransferRecord {
+                connection_id: connection,
+                transfer_id: TransferId::new(),
+                operation_id: Some(OperationId::new()),
+                direction: TransferDirection::Upload,
+                version_id: Some(version),
+                range_start: None,
+                range_end: None,
+                state: TransferState::InProgress,
+                sdk_resume_json: Some(
+                    serde_json::to_value(&crate::sync::outbox::PayloadCheckpoints {
+                        capture: Some(crate::sync::outbox::CaptureEvidence {
+                            volume_serial_number: 7,
+                            file_id: [4; 16],
+                            size: 129 * MIB,
+                            last_write_time_100ns: 1,
+                            usn: None,
+                        }),
+                        ingested: Some(checkpoint.clone()),
+                        cas_committed: Some(CasCommitCheckpoint {
+                            target_key: checkpoint.target_key.clone(),
+                            xet_file_id: checkpoint.xet_file_id.clone(),
+                            size: 129 * MIB,
+                            sha256: checkpoint.sha256,
+                            sdk_task_id: checkpoint.sdk_task_id,
+                        }),
+                        completed_bytes: Some(64 * MIB),
+                    })
+                    .unwrap(),
+                ),
+                logical_bytes: 129 * MIB,
+                wire_bytes: 0,
+            })
+            .await
+            .unwrap();
+        let page = provider
+            .list_activity(request_with_send(connection, None, 200))
+            .await
+            .unwrap();
+        let record = page
+            .items
+            .iter()
+            .find(|record| record.item_name == "cas-landed.bin")
+            .expect("the landed journal row projects itself");
+        assert_eq!(record.direction, wire::ActivityDirection::Upload);
+        assert_eq!(record.bytes_completed, 129 * MIB);
+        assert_eq!(record.send_progress_bytes, Some(64 * MIB));
+    }
+
+    // ---- small pages cannot starve independent work ---------------------
+
+    #[tokio::test]
+    async fn consolidated_companion_journals_never_starve_a_later_independent_transfer() {
+        let (provider, connection, account_key) = signed_in_provider().await;
+        let account = provider.state.open_account(account_key).await.unwrap();
+        let root = ItemId::new();
+        account
+            .upsert_item(registry_item(connection, root, None, ""))
+            .await
+            .unwrap();
+
+        // Two unfinished content uploads whose payload journals are
+        // consolidated into their outbox records. Their identifiers are
+        // crafted to sort before the independent download's in the transfer
+        // source's keyset order however the insertion clock groups the rows,
+        // so the download deterministically sits behind both companion
+        // journals.
+        for (ordinal, name) in [(1u128, "one.bin"), (2u128, "two.bin")] {
+            let operation =
+                OperationId::from_uuid(Uuid::from_u128(ordinal)).expect("nonzero identifier");
+            let entry = crate::sync::outbox::intent_entry(
+                connection,
+                operation,
+                Some(root),
+                None,
+                None,
+                1,
+                &intent_create(ItemId::new(), root, name),
+            )
+            .unwrap();
+            account.record_outbox(entry).await.unwrap();
+            account
+                .record_transfer(TransferRecord {
+                    connection_id: connection,
+                    transfer_id: crate::sync::outbox::transfer_id_for(operation),
+                    operation_id: Some(operation),
+                    direction: TransferDirection::Upload,
+                    version_id: None,
+                    range_start: None,
+                    range_end: None,
+                    state: TransferState::InProgress,
+                    sdk_resume_json: None,
+                    logical_bytes: 129 * MIB,
+                    wire_bytes: 0,
+                })
+                .await
+                .unwrap();
+        }
+
+        // An independent download range behind both journals.
+        let version = VersionId::new();
+        let item = ItemId::new();
+        let mut item_row = registry_item(connection, item, Some(root), "later.bin");
+        item_row.kind = hfdrive_state::ItemKind::File;
+        item_row.content_version_id = Some(version);
+        account.upsert_item(item_row).await.unwrap();
+        account
+            .record_transfer(TransferRecord {
+                connection_id: connection,
+                transfer_id: TransferId::from_uuid(Uuid::from_u128(3)).expect("nonzero identifier"),
+                operation_id: None,
+                direction: TransferDirection::Download,
+                version_id: Some(version),
+                range_start: Some(0),
+                range_end: Some(4_096),
+                state: TransferState::InProgress,
+                sdk_resume_json: None,
+                logical_bytes: 0,
+                wire_bytes: 0,
+            })
+            .await
+            .unwrap();
+
+        // One-record pages walk every source to its end; the independent
+        // download must survive the consolidated companions that sort
+        // before it, appear exactly once, and never be duplicated.
+        let mut names = Vec::new();
+        let mut cursor = None;
+        for _ in 0..8 {
+            let page = provider
+                .list_activity(request(connection, cursor.clone(), 1))
+                .await
+                .unwrap();
+            for record in &page.items {
+                names.push(record.item_name.clone());
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            vec![
+                "later.bin".to_owned(),
+                "one.bin".to_owned(),
+                "two.bin".to_owned()
+            ],
+            "consolidated journals never hide later independent work, got {names:?}"
+        );
+    }
+
+    // ---- real in-flight ingestion progress -------------------------------
+
+    /// Sentinel on the observed-count channel: the ingestion call is
+    /// blocked mid-upload and has not returned.
+    const INGEST_BLOCKED: u64 = u64::MAX;
+
+    /// A payload-ingestion boundary that reports real observed byte counts
+    /// in two steps and then blocks until the test releases it, so the
+    /// projection is observed mid-ingestion rather than after the call
+    /// returns.
+    struct BlockingIngestRemote {
+        /// Observed counts (or [`INGEST_BLOCKED`] once fully blocked).
+        acked: tokio::sync::mpsc::UnboundedSender<u64>,
+        /// The test's per-step continuation.
+        resume: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<()>>,
+    }
+
+    impl RemoteOps for BlockingIngestRemote {
+        type Reader = UnusedReader;
+        type Events = UnusedEvents;
+        type OrdinaryReader = UnusedOrdinaryRead;
+
+        fn event_source(&self) -> Result<Self::Events, RemoteError> {
+            panic!("unexpected event source in an ingestion-progress scenario")
+        }
+
+        async fn read_head(
+            &self,
+            _: &CancellationToken,
+        ) -> Result<Option<RemoteHead>, RemoteError> {
+            panic!("unexpected HEAD read in an ingestion-progress scenario")
+        }
+
+        async fn initialize(
+            &self,
+            _: PublicationCandidate,
+            _: &CancellationToken,
+        ) -> Result<InitOutcome, RemoteError> {
+            panic!("unexpected initialization in an ingestion-progress scenario")
+        }
+
+        async fn publish(
+            &self,
+            _: &RemoteHead,
+            _: PublicationCandidate,
+            _: &CancellationToken,
+        ) -> Result<PublishResult, RemoteError> {
+            panic!("unexpected publication in an ingestion-progress scenario")
+        }
+
+        async fn resolve_uncertain(
+            &self,
+            _: &PublicationCandidate,
+            _: Option<AncestryCursor>,
+            _: &CancellationToken,
+        ) -> Result<UncertainResolution, RemoteError> {
+            panic!("unexpected ancestry resolution in an ingestion-progress scenario")
+        }
+
+        async fn find_committed_operation(
+            &self,
+            _: CommitId,
+            _: OperationId,
+            _: &CancellationToken,
+        ) -> Result<Option<CommitId>, RemoteError> {
+            panic!("unexpected operation search in an ingestion-progress scenario")
+        }
+
+        async fn read_metadata(
+            &self,
+            _: MetadataRecord,
+            _: &CancellationToken,
+        ) -> Result<Bytes, RemoteError> {
+            panic!("unexpected metadata read in an ingestion-progress scenario")
+        }
+
+        async fn ingest_payload(
+            &self,
+            _: &StableSnapshot,
+            _: &CancellationToken,
+        ) -> Result<IngestionCheckpoint, RemoteError> {
+            panic!("this scenario drives the progress-carrying ingestion")
+        }
+
+        async fn ingest_payload_progress(
+            &self,
+            snapshot: &StableSnapshot,
+            progress: &UploadProgress,
+            _: &CancellationToken,
+        ) -> Result<IngestionCheckpoint, RemoteError> {
+            // Real observed send/processing counts at 32 MiB and 64 MiB of
+            // the payload, each held until the test has observed the
+            // projection; then this call stays blocked until the test
+            // releases it.
+            progress.acknowledge(32 * MIB);
+            self.acked.send(32 * MIB).unwrap();
+            let _ = self.resume.lock().await.recv().await;
+            progress.acknowledge(64 * MIB);
+            self.acked.send(64 * MIB).unwrap();
+            let _ = self.resume.lock().await.recv().await;
+            self.acked.send(INGEST_BLOCKED).unwrap();
+            let _ = self.resume.lock().await.recv().await;
+            Ok(IngestionCheckpoint {
+                target_key: format!("objects/{}", snapshot.upload_id),
+                xet_file_id: XetFileId::new(snapshot.sha256.to_string())
+                    .map_err(|_| RemoteError::InvalidResponse)?,
+                size: snapshot.size,
+                sha256: snapshot.sha256,
+                sdk_task_id: 1,
+            })
+        }
+
+        async fn commit_payload_cas(
+            &self,
+            _: &StableSnapshot,
+            ingested: &IngestionCheckpoint,
+            _: &CancellationToken,
+        ) -> Result<CasCommitCheckpoint, RemoteError> {
+            Ok(CasCommitCheckpoint {
+                target_key: ingested.target_key.clone(),
+                xet_file_id: ingested.xet_file_id.clone(),
+                size: ingested.size,
+                sha256: ingested.sha256,
+                sdk_task_id: ingested.sdk_task_id,
+            })
+        }
+
+        async fn bind_payload(
+            &self,
+            snapshot: &StableSnapshot,
+            _: &CasCommitCheckpoint,
+            _: &CancellationToken,
+        ) -> Result<ObjectRef, RemoteError> {
+            Ok(ObjectRef {
+                key: PayloadKey::new(snapshot.upload_id),
+                sha256: snapshot.sha256,
+                size: snapshot.size,
+                xet_file_id: XetFileId::new(snapshot.sha256.to_string())
+                    .map_err(|_| RemoteError::InvalidResponse)?,
+            })
+        }
+
+        async fn open_range(
+            &self,
+            _: &ObjectRef,
+            _: ByteRange,
+            _: &RangeCache,
+            _: &CancellationToken,
+        ) -> Result<Self::Reader, RemoteError> {
+            panic!("unexpected range open in an ingestion-progress scenario")
+        }
+
+        async fn probe_read(&self, _: &CancellationToken) -> Result<(), RemoteError> {
+            panic!("unexpected read probe in an ingestion-progress scenario")
+        }
+
+        async fn probe_write(&self, _: &CancellationToken) -> Result<(), RemoteError> {
+            panic!("unexpected write probe in an ingestion-progress scenario")
+        }
+
+        async fn list_ordinary(
+            &self,
+            _: Option<OrdinaryCursor>,
+            _: &CancellationToken,
+        ) -> Result<OrdinaryListing, RemoteError> {
+            panic!("unexpected ordinary listing in an ingestion-progress scenario")
+        }
+
+        async fn observe_ordinary(
+            &self,
+            _: &OrdinaryPath,
+            _: &CancellationToken,
+        ) -> Result<Option<OrdinaryObject>, RemoteError> {
+            panic!("unexpected ordinary observation in an ingestion-progress scenario")
+        }
+
+        async fn open_ordinary(
+            &self,
+            _: &OrdinaryPath,
+            _: &CancellationToken,
+        ) -> Result<Self::OrdinaryReader, RemoteError> {
+            panic!("unexpected ordinary read in an ingestion-progress scenario")
+        }
+
+        async fn write_ordinary(
+            &self,
+            _: &OrdinaryPath,
+            _: OrdinaryGuard,
+            _: &StableSnapshot,
+            _: &CancellationToken,
+        ) -> Result<OrdinaryWriteOutcome, RemoteError> {
+            panic!("unexpected ordinary write in an ingestion-progress scenario")
+        }
+
+        async fn read_sync_record(
+            &self,
+            _: &OrdinaryPath,
+            _: &CancellationToken,
+        ) -> Result<Option<SyncRecord>, RemoteError> {
+            panic!("unexpected sync-record read in an ingestion-progress scenario")
+        }
+
+        async fn write_sync_record(
+            &self,
+            _: &OrdinaryPath,
+            _: OrdinaryGuard,
+            _: Bytes,
+            _: &CancellationToken,
+        ) -> Result<OrdinaryWriteOutcome, RemoteError> {
+            panic!("unexpected sync-record write in an ingestion-progress scenario")
+        }
+    }
+
+    /// One bounded handshake wait: a broken upload that never reaches the
+    /// acknowledgement boundary fails the test instead of hanging it.
+    async fn recv_ack(rx: &mut tokio::sync::mpsc::UnboundedReceiver<u64>) -> u64 {
+        tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
+            .await
+            .expect("the upload handshake must advance")
+            .expect("the upload path keeps its acknowledgement channel open")
+    }
+
+    /// Runs one upload beside its acknowledgement handshake. The upload's
+    /// own result — including a failure before any ingestion — propagates the
+    /// moment it lands, so a handshake waiting for acknowledgements that will
+    /// never come can never pin the join open.
+    async fn run_upload_with_handshake<T>(
+        upload: impl Future<Output = Result<(), PublishError>>,
+        handshake: impl Future<Output = T>,
+    ) -> Result<(), PublishError> {
+        tokio::pin!(upload);
+        tokio::pin!(handshake);
+        let upload_result = tokio::select! {
+            biased;
+            result = &mut upload => Some(result),
+            _ = &mut handshake => None,
+        };
+        match upload_result {
+            Some(result) => result,
+            // The handshake ran to its end; the upload's own result still
+            // decides the join.
+            None => upload.await,
+        }
+    }
+
+    /// Polls the real projection until `name`'s record shows `expected` as
+    /// its live send/processing estimate, then returns the record — bounded,
+    /// so a broken advance fails instead of hanging.
+    async fn wait_for_projected_send(
+        provider: &Provider,
+        connection: ConnectionId,
+        name: &str,
+        expected: u64,
+    ) -> wire::ActivityRecord {
+        for _ in 0..2_000 {
+            let page = provider
+                .list_activity(request_with_send(connection, None, 200))
+                .await
+                .unwrap();
+            if let Some(record) = page.items.iter().find(|record| record.item_name == name)
+                && record.send_progress_bytes == Some(expected)
+            {
+                return record.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("projected send estimate for {name} never reached {expected}");
+    }
+
+    #[tokio::test]
+    async fn upload_progress_advances_while_ingestion_is_still_blocked() {
+        let (provider, connection, account_key) = signed_in_provider().await;
+        let account = provider.state.open_account(account_key).await.unwrap();
+        let root = ItemId::new();
+        account
+            .upsert_item(registry_item(connection, root, None, ""))
+            .await
+            .unwrap();
+
+        // A real 129 MiB local source file for the content upload; the capture
+        // stage runs for real against it.
+        let directory = tempfile::tempdir().unwrap();
+        let root_dir = directory.path().join("drive");
+        std::fs::create_dir(&root_dir).unwrap();
+        let staging = directory.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let source = ItemId::new();
+        let mut source_row = registry_item(connection, source, Some(root), "blocked.bin");
+        source_row.kind = hfdrive_state::ItemKind::File;
+        account.upsert_item(source_row).await.unwrap();
+        std::fs::File::create(root_dir.join("blocked.bin"))
+            .unwrap()
+            .set_len(129 * MIB)
+            .unwrap();
+
+        let operation = OperationId::new();
+        let entry = crate::sync::outbox::intent_entry(
+            connection,
+            operation,
+            Some(source),
+            None,
+            None,
+            1,
+            &intent_create(source, root, "blocked.bin"),
+        )
+        .unwrap();
+        account.record_outbox(entry).await.unwrap();
+        let entry = account
+            .outbox_entry(connection, operation)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (acked_tx, mut acked_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resume_tx, resume_rx) = tokio::sync::mpsc::unbounded_channel();
+        let remote = BlockingIngestRemote {
+            acked: acked_tx,
+            resume: tokio::sync::Mutex::new(resume_rx),
+        };
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let plan_cache = crate::sync::plan::PlanCache::default();
+        let ctx = crate::sync::publish::RoundContext {
+            state: &account,
+            remote: &remote,
+            connection,
+            workspace: WorkspaceId::new(),
+            root_item_id: root,
+            device_id: DeviceId::new(),
+            mode: hfdrive_core::reconcile::ReconcileMode::Writable,
+            root: &root_dir,
+            staging_dir: &staging,
+            recovery_dir: &staging,
+            scheduler: &provider.scheduler,
+            echo: &echo,
+            plan_cache: &plan_cache,
+            cancel: &cancel,
+        };
+
+        let drive = async {
+            // 32 MiB observed mid-ingestion reaches the projection while the
+            // ingestion call is still blocked — as send progress, with no
+            // durable bytes yet.
+            assert_eq!(recv_ack(&mut acked_rx).await, 32 * MIB);
+            let record =
+                wait_for_projected_send(&provider, connection, "blocked.bin", 32 * MIB).await;
+            assert_eq!(record.bytes_completed, 0, "no durable bytes mid-ingestion");
+            resume_tx.send(()).unwrap();
+            // 64 MiB of the 129 MiB payload, still mid-flight.
+            assert_eq!(recv_ack(&mut acked_rx).await, 64 * MIB);
+            let record =
+                wait_for_projected_send(&provider, connection, "blocked.bin", 64 * MIB).await;
+            assert_eq!(record.bytes_completed, 0);
+            resume_tx.send(()).unwrap();
+            // The ingestion call now reports itself blocked: the wire record
+            // already carries the real mid-flight send estimate and no
+            // durable bytes.
+            assert_eq!(recv_ack(&mut acked_rx).await, INGEST_BLOCKED);
+            let page = provider
+                .list_activity(request_with_send(connection, None, 200))
+                .await
+                .unwrap();
+            assert_eq!(
+                page.items.len(),
+                1,
+                "no duplicate zero-progress companion record"
+            );
+            let record = &page.items[0];
+            assert_eq!(record.direction, wire::ActivityDirection::Upload);
+            assert_eq!(record.phase, wire::ActivityPhase::Uploading);
+            assert_eq!(record.bytes_completed, 0);
+            assert_eq!(record.send_progress_bytes, Some(64 * MIB));
+            assert_eq!(record.bytes_total, Some(129 * MIB));
+            resume_tx.send(()).unwrap();
+        };
+        // The upload's own result propagates the moment it lands and every
+        // handshake wait is bounded: this join can neither hang on an
+        // acknowledgement that never comes nor hide a failing upload.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            run_upload_with_handshake(crate::sync::publish::upload_entry(&ctx, &entry), drive),
+        )
+        .await
+        .expect("the bounded upload handshake must finish");
+        result.unwrap();
+
+        // The released ingestion crossed its boundary and the CAS commit
+        // completed: the journal's durable bytes are the CAS checkpoint's
+        // verified size, and the send estimate stays the transport's own
+        // observed count — the ingestion size is never stamped onto it.
+        assert_eq!(
+            account
+                .outbox_entry(connection, operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OutboxState::PayloadReady
+        );
+        let journal = crate::sync::publish::load_journal(&account, connection, operation)
+            .await
+            .unwrap();
+        assert_eq!(journal.durable_completed_bytes(), 129 * MIB);
+        assert_eq!(
+            journal.send_progress_bytes(),
+            Some(64 * MIB),
+            "the estimate stays the transport's own observed count — the ingestion size is never stamped onto it"
+        );
+    }
+
+    // ---- early upload failure -------------------------------------------
+
+    #[tokio::test]
+    async fn an_upload_that_fails_before_ingestion_propagates_without_hanging_the_handshake() {
+        let (provider, connection, account_key) = signed_in_provider().await;
+        let account = provider.state.open_account(account_key).await.unwrap();
+        let root = ItemId::new();
+        account
+            .upsert_item(registry_item(connection, root, None, ""))
+            .await
+            .unwrap();
+
+        // The content entry's source item is deliberately absent from the
+        // registry: the upload fails in its capture stage, before any
+        // ingestion and before any acknowledgement can exist.
+        let source = ItemId::new();
+        let operation = OperationId::new();
+        let entry = crate::sync::outbox::intent_entry(
+            connection,
+            operation,
+            Some(source),
+            None,
+            None,
+            1,
+            &intent_create(source, root, "blocked.bin"),
+        )
+        .unwrap();
+        account.record_outbox(entry).await.unwrap();
+        let entry = account
+            .outbox_entry(connection, operation)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (acked_tx, mut acked_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_resume_tx, resume_rx) = tokio::sync::mpsc::unbounded_channel();
+        let remote = BlockingIngestRemote {
+            acked: acked_tx,
+            resume: tokio::sync::Mutex::new(resume_rx),
+        };
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let plan_cache = crate::sync::plan::PlanCache::default();
+        let directory = tempfile::tempdir().unwrap();
+        let root_dir = directory.path().join("drive");
+        std::fs::create_dir(&root_dir).unwrap();
+        let staging = directory.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let ctx = crate::sync::publish::RoundContext {
+            state: &account,
+            remote: &remote,
+            connection,
+            workspace: WorkspaceId::new(),
+            root_item_id: root,
+            device_id: DeviceId::new(),
+            mode: hfdrive_core::reconcile::ReconcileMode::Writable,
+            root: &root_dir,
+            staging_dir: &staging,
+            recovery_dir: &staging,
+            scheduler: &provider.scheduler,
+            echo: &echo,
+            plan_cache: &plan_cache,
+            cancel: &cancel,
+        };
+
+        let handshake = async {
+            // No acknowledgement can ever arrive: the upload's failure must
+            // release this wait, never the other way round.
+            let _ = recv_ack(&mut acked_rx).await;
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            run_upload_with_handshake(crate::sync::publish::upload_entry(&ctx, &entry), handshake),
+        )
+        .await
+        .expect("an early upload failure must propagate instead of hanging the join");
+        assert!(
+            matches!(result, Err(PublishError::Capture { .. })),
+            "the capture-stage failure is the upload's result: {result:?}"
+        );
+        assert!(
+            matches!(
+                acked_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "the failed upload never reached the ingestion boundary"
+        );
+    }
+
+    // ---- IPC 1.0 compatibility -----------------------------------------
+
+    /// The pre-estimate wire shape of an activity record: exactly the IPC 1.0
+    /// members under the same strict decoder rules old clients use. It
+    /// decodes this provider's un-opted responses and every `activity_changed`
+    /// payload and rejects any member it does not know, so a successful parse
+    /// proves the payload is old-decoder safe.
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OldActivityRecord {
+        #[allow(dead_code)]
+        activity_id: Uuid,
+        #[allow(dead_code)]
+        connection_id: Uuid,
+        #[allow(dead_code)]
+        item_id: Option<Uuid>,
+        #[allow(dead_code)]
+        item_name: String,
+        #[allow(dead_code)]
+        direction: String,
+        #[allow(dead_code)]
+        phase: String,
+        #[allow(dead_code)]
+        bytes_completed: String,
+        #[allow(dead_code)]
+        bytes_total: Option<String>,
+        #[allow(dead_code)]
+        started_at: String,
+        #[allow(dead_code)]
+        last_error: Option<serde_json::Value>,
+    }
+
+    /// The pre-estimate `activity_changed` event payload, same strictness.
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OldActivityChangedEvent {
+        #[allow(dead_code)]
+        sequence: String,
+        #[allow(dead_code)]
+        changes: Vec<OldActivityRecord>,
+    }
+
+    #[tokio::test]
+    async fn old_decoders_and_old_clients_stay_compatible() {
+        let (provider, connection, account_key) = signed_in_provider().await;
+        let account = provider.state.open_account(account_key).await.unwrap();
+        let root = ItemId::new();
+        account
+            .upsert_item(registry_item(connection, root, None, ""))
+            .await
+            .unwrap();
+
+        // One mid-flight content upload with real journaled send progress,
+        // so the un-opted/opted difference is observable.
+        let operation = OperationId::new();
+        let entry = crate::sync::outbox::intent_entry(
+            connection,
+            operation,
+            Some(root),
+            None,
+            None,
+            1,
+            &intent_create(ItemId::new(), root, "compat.bin"),
+        )
+        .unwrap();
+        account.record_outbox(entry).await.unwrap();
+        account
+            .record_transfer(TransferRecord {
+                connection_id: connection,
+                transfer_id: crate::sync::outbox::transfer_id_for(operation),
+                operation_id: Some(operation),
+                direction: TransferDirection::Upload,
+                version_id: None,
+                range_start: None,
+                range_end: None,
+                state: TransferState::InProgress,
+                sdk_resume_json: Some(
+                    serde_json::to_value(&crate::sync::outbox::PayloadCheckpoints {
+                        capture: Some(crate::sync::outbox::CaptureEvidence {
+                            volume_serial_number: 7,
+                            file_id: [5; 16],
+                            size: 129 * MIB,
+                            last_write_time_100ns: 1,
+                            usn: None,
+                        }),
+                        completed_bytes: Some(64 * MIB),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ),
+                logical_bytes: 129 * MIB,
+                wire_bytes: 0,
+            })
+            .await
+            .unwrap();
+
+        // An old client's request (no opt-in member at all) parses and never
+        // opts in; the response then carries no `send_progress_bytes`, which
+        // the strict old decoder accepts member-for-member.
+        let old_request: wire::ListActivityRequest = serde_json::from_value(serde_json::json!({
+            "connection_id": connection.to_string(),
+            "limit": 50,
+        }))
+        .unwrap();
+        assert!(old_request.include_send_progress.is_none());
+        let page = provider.list_activity(old_request).await.unwrap();
+        let rendered = serde_json::to_string(&page.items).unwrap();
+        assert!(
+            !rendered.contains("send_progress_bytes"),
+            "an un-opted page is exactly the IPC 1.0 record shape"
+        );
+        for item in &page.items {
+            serde_json::from_value::<OldActivityRecord>(serde_json::to_value(item).unwrap())
+                .expect("old strict decoders keep reading un-opted pages");
+        }
+
+        // The unsolicited event payload carries the legacy record shape at
+        // the wire boundary: even an opted-in record (with a live estimate)
+        // converts in without it.
+        let event = wire::ActivityChangedEvent {
+            sequence: 1,
+            changes: page
+                .items
+                .iter()
+                .map(wire::ActivityEventRecord::from)
+                .collect(),
+        };
+        let mut estimated = page.items[0].clone();
+        estimated.send_progress_bytes = Some(64 * MIB);
+        let event = wire::ActivityChangedEvent {
+            changes: std::iter::once(wire::ActivityEventRecord::from(&estimated))
+                .chain(event.changes)
+                .collect(),
+            ..event
+        };
+        let rendered = serde_json::to_string(&event).unwrap();
+        assert!(
+            !rendered.contains("send_progress_bytes"),
+            "the event boundary drops the estimate even from an opted-in record"
+        );
+        serde_json::from_value::<OldActivityChangedEvent>(serde_json::to_value(&event).unwrap())
+            .expect("old strict decoders keep reading activity_changed events");
+
+        // The opted-in request is a plain additive member and round-trips;
+        // only its response carries the estimate alongside the durable
+        // counter.
+        let opted = request_with_send(connection, None, 50);
+        let round_trip: wire::ListActivityRequest =
+            serde_json::from_value(serde_json::to_value(&opted).unwrap()).unwrap();
+        assert_eq!(round_trip, opted);
+        assert_eq!(opted.include_send_progress, Some(true));
+        let page = provider.list_activity(opted).await.unwrap();
+        let record = &page.items[0];
+        assert_eq!(record.send_progress_bytes, Some(64 * MIB));
+        assert_eq!(record.bytes_completed, 0);
+        serde_json::from_value::<wire::ActivityRecord>(serde_json::to_value(record).unwrap())
+            .expect("new strict decoders read opted pages");
     }
 }

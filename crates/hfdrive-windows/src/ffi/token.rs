@@ -2,7 +2,7 @@
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::{
-    GetTokenInformation, SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    GetTokenInformation, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
     TOKEN_USER, TokenGroups, TokenIntegrityLevel, TokenSessionId, TokenUser,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -80,8 +80,7 @@ pub(crate) fn token_logon_sid(token: HANDLE) -> Option<OwnedSid> {
         if count == 0 {
             return None;
         }
-        let entries =
-            core::slice::from_raw_parts(groups.Groups.as_ptr() as *const SID_AND_ATTRIBUTES, count);
+        let entries = core::slice::from_raw_parts(groups.Groups.as_ptr(), count);
         find_logon_sid(entries)
     }
 }

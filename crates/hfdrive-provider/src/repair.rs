@@ -51,6 +51,12 @@ pub(crate) struct ProbeRunOutcome {
     pub(crate) public: bool,
 }
 
+pub(crate) struct RepairVerification<'a> {
+    pub(crate) root_item_id: ItemId,
+    pub(crate) visibility_revision: u64,
+    pub(crate) probe: &'a ProbeRequest,
+}
+
 #[cfg(test)]
 tokio::task_local! {
     /// Task-scoped candidate denial immediately after the real native Public
@@ -73,12 +79,11 @@ pub(crate) trait RepairVerifier: Send + Sync {
     /// mismatched `HEAD` is an error.
     fn verify(
         &self,
+        guard: &crate::sync::registry::AdmissionGuard,
         candidate: &SupplementalCredentialRecord,
         profile: &hfdrive_auth::AccountProfile,
         target: &hfdrive_state::ConnectionRecord,
-        root_item_id: ItemId,
-        visibility_revision: u64,
-        probe: &ProbeRequest,
+        verification: RepairVerification<'_>,
     ) -> impl Future<Output = Result<ProbeRunOutcome, wire::ProtocolError>> + Send;
 }
 
@@ -103,6 +108,7 @@ pub(crate) trait RepairRuntime: Send + Sync {
         &self,
         account: AccountKey,
         connection: ConnectionId,
+        _guard: &crate::sync::registry::AdmissionGuard,
     ) -> impl Future<Output = Result<(), wire::ProtocolError>> + Send;
 
     /// Persists the verification pass's live bucket observation after the
@@ -110,6 +116,7 @@ pub(crate) trait RepairRuntime: Send + Sync {
     /// so the same durable visibility gate blocks later Resume and restart.
     fn record_visibility(
         &self,
+        _guard: &crate::sync::registry::AdmissionGuard,
         account: AccountKey,
         state: &hfdrive_state::StateStore,
         connection: ConnectionId,
@@ -139,6 +146,7 @@ pub(crate) trait RepairRuntime: Send + Sync {
     /// uncertain-commit handling.
     fn commit_under_admission(
         &self,
+        _guard: &crate::sync::registry::AdmissionGuard,
         account: AccountKey,
         state: &hfdrive_state::StateStore,
         commit: StorageRepairCommit,
@@ -190,6 +198,7 @@ pub(crate) trait RepairRuntime: Send + Sync {
         &self,
         profile: &hfdrive_auth::AccountProfile,
         connection: ConnectionId,
+        guard: &crate::sync::registry::AdmissionGuard,
     ) -> impl Future<Output = Result<bool, wire::ProtocolError>> + Send;
 
     /// Restores the connection's current durable pause intent in memory after
@@ -200,6 +209,7 @@ pub(crate) trait RepairRuntime: Send + Sync {
         &self,
         account: AccountKey,
         connection: ConnectionId,
+        guard: &crate::sync::registry::AdmissionGuard,
     ) -> impl Future<Output = Result<(), wire::ProtocolError>> + Send;
 }
 
@@ -208,6 +218,11 @@ pub(crate) struct RepairInputs<'a> {
     pub(crate) profile: &'a hfdrive_auth::AccountProfile,
     pub(crate) state: &'a hfdrive_state::StateStore,
     pub(crate) paths: &'a hfdrive_state::StatePaths,
+    /// The request's own admission, captured once at request entry and
+    /// carried through the refresh and every failure cleanup: a repair
+    /// revoked mid-flight leaves the runtime paused instead of unpausing it
+    /// under a newer revision.
+    pub(crate) guard: crate::sync::registry::AdmissionGuard,
 }
 
 /// One protected candidate, deleted only after a known uncommitted attempt.
@@ -503,12 +518,15 @@ where
     };
     let run = verifier
         .verify(
+            &inputs.guard,
             &candidate,
             profile,
             &target,
-            root_item_id,
-            visibility_revision,
-            &probe,
+            RepairVerification {
+                root_item_id,
+                visibility_revision,
+                probe: &probe,
+            },
         )
         .await?;
     drop(candidate);
@@ -527,10 +545,24 @@ where
 
     // Quiesce dispatch in memory around the commit; the durable pause flag is
     // never rewritten. Every abort below restores the connection's current
-    // durable pause intent in memory.
-    runtime.quiesce(profile.account_key, target_id).await?;
+    // durable pause intent in memory — and only while the repair's own
+    // admission is still current: a repair revoked mid-flight leaves the
+    // runtime paused instead of unpausing it under a newer revision.
+    let repair_guard = inputs.guard.clone();
+    // The request's own admission is checked immediately before the quiesce
+    // effect: a same-account re-login during the verification or the
+    // engine-lock wait must never let an obsolete repair pause the current
+    // runtime.
+    if !repair_guard.is_admitted() {
+        return Err(error(
+            wire::ProtocolErrorCode::Conflict,
+            "The active account changed while the request was running; retry from the active account",
+        ));
+    }
+    runtime.quiesce(profile.account_key, target_id, &repair_guard).await?;
     if let Err(failure) = runtime
         .record_visibility(
+            &inputs.guard,
             profile.account_key,
             inputs.state,
             target_id,
@@ -539,13 +571,14 @@ where
         )
         .await
     {
-        runtime
-            .restore_pause(profile.account_key, target_id)
-            .await?;
+        if repair_guard.is_admitted() {
+            runtime.restore_pause(profile.account_key, target_id, &repair_guard).await?;
+        }
         return Err(failure);
     }
     let committed = runtime
         .commit_under_admission(
+            &inputs.guard,
             profile.account_key,
             inputs.state,
             StorageRepairCommit {
@@ -564,9 +597,9 @@ where
             staged.adopted = true;
         }
         Ok(None) => {
-            runtime
-                .restore_pause(profile.account_key, target_id)
-                .await?;
+            if repair_guard.is_admitted() {
+                runtime.restore_pause(profile.account_key, target_id, &repair_guard).await?;
+            }
             return Err(error(
                 wire::ProtocolErrorCode::Conflict,
                 "The connection's storage credentials changed during the repair; nothing was committed",
@@ -583,25 +616,25 @@ where
                     .is_some_and(|reference| reference.0 == staged.name.as_str()),
                 Ok(None) | Err(_) => true,
             };
-            runtime
-                .restore_pause(profile.account_key, target_id)
-                .await?;
+            if repair_guard.is_admitted() {
+                runtime.restore_pause(profile.account_key, target_id, &repair_guard).await?;
+            }
             return Err(crate::operations::state_error(state));
         }
     }
 
     // ---- drain the old cached binding, reconnect the same root and restore
     //      the current durable pause intent: one engine admission ----
-    let repaired = match runtime.refresh(profile, target_id).await {
+    let repaired = match runtime.refresh(profile, target_id, &repair_guard).await {
         Ok(true) => true,
         Ok(false) => {
             // An inactive refresh result (a temporarily missing root or
             // folder) still owes the quiesced runtime its pause restore: it
             // must never stay paused in memory behind this result while the
             // durable setting is unpaused.
-            runtime
-                .restore_pause(profile.account_key, target_id)
-                .await?;
+            if repair_guard.is_admitted() {
+                runtime.restore_pause(profile.account_key, target_id, &repair_guard).await?;
+            }
             false
         }
         Err(failure) => {
@@ -628,9 +661,9 @@ where
                 reason = failure.message.as_str(),
                 "storage repair committed but the runtime refresh failed; the connection stays recoverable"
             );
-            runtime
-                .restore_pause(profile.account_key, target_id)
-                .await?;
+            if repair_guard.is_admitted() {
+                runtime.restore_pause(profile.account_key, target_id, &repair_guard).await?;
+            }
             return Ok(RepairOutcome {
                 connection_id: target_id,
                 repaired: false,
@@ -649,7 +682,6 @@ where
 
 /// Candidate proof comes only from the fresh target verification and full
 /// probe below. No historical source report is relabeled onto the target.
-
 /// The exact protection context the stored record must carry: stable binding
 /// identity plus the connection identity, never display locators.
 fn protection_context(
@@ -721,10 +753,14 @@ impl Provider {
         // Keep the operation's original reservation through verification,
         // commit, runtime installation and every pause restore.
         self.require_active_account(profile.account_key)?;
+        // The request's own admission is captured once at request entry and
+        // carried through the commit, runtime installation and every pause
+        // restore.
         let inputs = RepairInputs {
             profile,
             state: self.state.as_ref(),
             paths: &self.paths,
+            guard: self.admission_guard(profile.account_key),
         };
         let outcome = execute_storage_repair(&inputs, self, self, request).await?;
         let status = self.connection_status(outcome.connection_id).await?;
@@ -746,6 +782,7 @@ impl Provider {
         &self,
         profile: &hfdrive_auth::AccountProfile,
         connection: ConnectionId,
+        guard: &crate::sync::registry::AdmissionGuard,
     ) -> Result<bool, wire::ProtocolError> {
         self.require_active_account(profile.account_key)?;
         let Some(engine) = &self.engine else {
@@ -820,6 +857,8 @@ impl Provider {
         // installation lease that serializes repair commits and refreshes.
         // If B commits and refreshes while A is delayed, A installs B's current
         // reference too; it can never drain B and reinstall A's stale transport.
+        // The request's own admission — captured at request entry — is carried
+        // through the reconnect's waits and registration.
         let current = self
             .state
             .open_account(profile.account_key)
@@ -853,13 +892,34 @@ impl Provider {
             record: current,
             ..entry
         };
-        self.connect_restored_entry(engine, &entry, profile, true, false)
-            .await?;
+        self.connect_restored_entry(
+            engine,
+            &entry,
+            profile,
+            crate::storage::RestoredConnectOptions {
+                replace: true,
+                release_after_connect: false,
+                marker_admission: None,
+            },
+            guard,
+        )
+        .await
+        .map_err(|failure| match failure {
+            crate::storage::ConnectEntryFailure::Removed => error(
+                wire::ProtocolErrorCode::NotFound,
+                "The connection does not exist for this account",
+            ),
+            crate::storage::ConnectEntryFailure::Disconnected => error(
+                wire::ProtocolErrorCode::Conflict,
+                "the connection was disconnected while the repair was running",
+            ),
+            crate::storage::ConnectEntryFailure::Failed(error) => error,
+        })?;
         self.require_active_account(profile.account_key)?;
         // The current durable pause intent is read and applied under the same
         // lease as the installation. This helper also guards failure-path
         // resumes with the identical post-await account check.
-        self.restore_pause_intent(profile.account_key, connection)
+        self.restore_pause_intent(profile.account_key, connection, guard)
             .await?;
         let health = engine
             .health(connection)
@@ -896,6 +956,7 @@ impl Provider {
         &self,
         account_key: AccountKey,
         connection: ConnectionId,
+        original: &crate::sync::registry::AdmissionGuard,
     ) -> Result<(), wire::ProtocolError> {
         let Some(engine) = &self.engine else {
             return Ok(());
@@ -911,8 +972,15 @@ impl Provider {
         if paused {
             return match engine
                 .pause_guarded(connection, || {
+                    // The closure ends with the request's own admission: it
+                    // reads the revision last, so a same-account login during
+                    // any of these waits is observed here.
                     self.require_active_account(account_key)
-                        .map_err(|_| crate::sync::EngineError::AccountChanged)
+                        .map_err(|_| crate::sync::EngineError::AccountChanged)?;
+                    if !original.is_admitted() {
+                        return Err(crate::sync::EngineError::AccountChanged);
+                    }
+                    Ok(())
                 })
                 .await
             {
@@ -941,7 +1009,7 @@ impl Provider {
             return Ok(());
         }
         match self
-            .resume_reserved_connection(engine, account_key, connection)
+            .resume_reserved_connection(engine, account_key, connection, original)
             .await
         {
             Ok(()) => Ok(()),
@@ -952,226 +1020,240 @@ impl Provider {
 }
 
 impl RepairVerifier for Provider {
-    fn verify(
+    async fn verify(
         &self,
+        guard: &crate::sync::registry::AdmissionGuard,
         candidate: &SupplementalCredentialRecord,
         profile: &hfdrive_auth::AccountProfile,
         target: &hfdrive_state::ConnectionRecord,
-        root_item_id: ItemId,
-        visibility_revision: u64,
-        probe: &ProbeRequest,
-    ) -> impl Future<Output = Result<ProbeRunOutcome, wire::ProtocolError>> + Send {
-        async move {
-            let identity = hfdrive_publication::AccountIdentity {
-                issuer: &profile.issuer,
-                subject: &profile.subject,
-            };
-            let transport = hfdrive_publication::S3Transport::bind(
-                &target.binding,
-                &identity,
-                candidate,
-                self.scheduler.wire_budget().clone(),
-            )
-            .map_err(|_| internal())?;
-            let control = self.native_control(profile.account_key);
-            let lease = control
-                .capture_lease()
-                .map_err(crate::storage::native_failure)?;
-            let summary = crate::setup::verify_bucket_location(
-                &control,
-                &lease,
-                &target.binding.bucket,
-                &self.operations.cancellation,
+        verification: RepairVerification<'_>,
+    ) -> Result<ProbeRunOutcome, wire::ProtocolError> {
+        let RepairVerification {
+            root_item_id,
+            visibility_revision,
+            probe,
+        } = verification;
+        let identity = hfdrive_publication::AccountIdentity {
+            issuer: &profile.issuer,
+            subject: &profile.subject,
+        };
+        let transport = hfdrive_publication::S3Transport::bind(
+            &target.binding,
+            &identity,
+            candidate,
+            self.scheduler.wire_budget().clone(),
+        )
+        .map_err(|_| internal())?;
+        let control = self.native_control(profile.account_key);
+        let lease = control
+            .capture_lease()
+            .map_err(crate::storage::native_failure)?;
+        let summary = crate::setup::verify_bucket_location(
+            &control,
+            &lease,
+            &target.binding.bucket,
+            &self.operations.cancellation,
+        )
+        .await?;
+        // The bucket observation is independent of candidate proof. A
+        // denied candidate, an unreadable HEAD and a failed probe all leave
+        // an already-running writer quiesced and the durable Public consent
+        // block installed, without changing the user's pause preference.
+        if !summary.private {
+            self.persist_refused_public_observation(
+                profile.account_key,
+                target.connection_id,
+                visibility_revision,
+                guard,
             )
             .await?;
-            // The bucket observation is independent of candidate proof. A
-            // denied candidate, an unreadable HEAD and a failed probe all leave
-            // an already-running writer quiesced and the durable Public consent
-            // block installed, without changing the user's pause preference.
-            if !summary.private {
-                self.persist_refused_public_observation(
-                    profile.account_key,
-                    target.connection_id,
-                    visibility_revision,
-                )
-                .await?;
-            }
-            #[cfg(test)]
-            if DENY_CANDIDATE_AFTER_VISIBILITY.try_with(|_| ()).is_ok() {
-                return Err(error(
-                    wire::ProtocolErrorCode::PermissionDenied,
-                    "The repair candidate was denied after the bucket observation",
-                ));
-            }
-            // The candidate must read the connection's existing workspace
-            // exactly: this path never initializes and never deletes.
-            hfdrive_publication::coordinator::verify_existing_workspace(
-                &transport,
-                &lease,
-                target.binding.workspace_id,
-                root_item_id,
-                &self.operations.cancellation,
-            )
-            .await
-            .map_err(verify_failure)?;
-            let account = self
-                .state
-                .open_account(profile.account_key)
-                .await
-                .map_err(crate::operations::state_error)?;
-            let report = self
-                .execute_storage_probe(
-                    &account,
-                    probe,
-                    probe.mode,
-                    target.binding.clone(),
-                    Some(transport),
-                )
-                .await?;
-            let report_path = self.write_probe_report(&report).await?;
-            Ok(ProbeRunOutcome {
-                report,
-                report_path,
-                public: !summary.private,
-            })
         }
+        #[cfg(test)]
+        if DENY_CANDIDATE_AFTER_VISIBILITY.try_with(|_| ()).is_ok() {
+            return Err(error(
+                wire::ProtocolErrorCode::PermissionDenied,
+                "The repair candidate was denied after the bucket observation",
+            ));
+        }
+        // The candidate must read the connection's existing workspace
+        // exactly: this path never initializes and never deletes.
+        hfdrive_publication::coordinator::verify_existing_workspace(
+            &transport,
+            &lease,
+            target.binding.workspace_id,
+            root_item_id,
+            &self.operations.cancellation,
+        )
+        .await
+        .map_err(verify_failure)?;
+        let account = self
+            .state
+            .open_account(profile.account_key)
+            .await
+            .map_err(crate::operations::state_error)?;
+        let report = self
+            .execute_storage_probe(
+                &account,
+                probe,
+                probe.mode,
+                target.binding.clone(),
+                Some(transport),
+            )
+            .await?;
+        let report_path = self.write_probe_report(&report).await?;
+        Ok(ProbeRunOutcome {
+            report,
+            report_path,
+            public: !summary.private,
+        })
     }
 }
 
 impl RepairRuntime for Provider {
-    fn quiesce(
+    async fn quiesce(
         &self,
         account: AccountKey,
         connection: ConnectionId,
-    ) -> impl Future<Output = Result<(), wire::ProtocolError>> + Send {
-        async move {
-            match &self.engine {
-                None => {}
-                Some(engine) => engine
-                    .quiesce_guarded(connection, || {
+        original: &crate::sync::registry::AdmissionGuard,
+    ) -> Result<(), wire::ProtocolError> {
+        match &self.engine {
+            None => {}
+            Some(engine) => {
+                let pause_guard = original.clone();
+                engine
+                    .quiesce_guarded(connection, move || {
+                        // The closure runs immediately before the
+                        // synchronous pause and ends with the request's
+                        // own admission (revision read last): a
+                        // same-account sign-in during the engine-map wait
+                        // can never let an obsolete repair pause the
+                        // current writer.
                         self.require_active_account(account)
-                            .map_err(|_| crate::sync::EngineError::AccountChanged)
+                            .map_err(|_| crate::sync::EngineError::AccountChanged)?;
+                        if !pause_guard.is_admitted() {
+                            return Err(crate::sync::EngineError::AccountChanged);
+                        }
+                        Ok(())
                     })
                     .await
-                    .map_err(crate::storage::engine_failure)?,
+                    .map_err(crate::storage::engine_failure)?
             }
-            // A deterministic post-quiesce boundary: the commit admission
-            // below must revalidate after this await before touching state.
-            #[cfg(test)]
-            {
-                self.hold_test_gate(&self.reservation_gate).await;
-            }
-            Ok(())
         }
+        // A deterministic post-quiesce boundary: the commit admission
+        // below must revalidate after this await before touching state.
+        #[cfg(test)]
+        {
+            self.hold_test_gate(&self.reservation_gate).await;
+        }
+        Ok(())
     }
 
-    fn record_visibility(
+    async fn record_visibility(
         &self,
+        guard: &crate::sync::registry::AdmissionGuard,
         account: AccountKey,
         state: &hfdrive_state::StateStore,
         connection: ConnectionId,
         public: bool,
         expected_revision: u64,
-    ) -> impl Future<Output = Result<(), wire::ProtocolError>> + Send {
-        async move {
-            let (_activation, admission) = self.admit_account_commit(account).await?;
-            let worker_admission = admission.clone();
-            state
-                .record_connected_visibility_if(
-                    connection,
-                    public,
-                    expected_revision,
-                    false,
-                    move || worker_admission.is_current(),
-                )
-                .await
-                .map_err(crate::operations::state_error)?;
-            self.require_active_account(account)?;
-            if !admission.is_current() {
-                return Err(error(
-                    wire::ProtocolErrorCode::Conflict,
-                    "The active account changed while repair visibility was being persisted",
-                ));
-            }
-            Ok(())
+    ) -> Result<(), wire::ProtocolError> {
+        let (_activation, admission) = self.admit_account_commit(account).await?;
+        let worker_admission = admission.clone();
+        let write_guard = guard.clone();
+        state
+            .record_connected_visibility_if(
+                connection,
+                public,
+                expected_revision,
+                false,
+                move || worker_admission.is_current() && write_guard.is_admitted(),
+            )
+            .await
+            .map_err(crate::operations::state_error)?;
+        self.require_active_account(account)?;
+        if !admission.is_current() {
+            return Err(error(
+                wire::ProtocolErrorCode::Conflict,
+                "The active account changed while repair visibility was being persisted",
+            ));
         }
+        Ok(())
     }
 
-    fn commit_under_admission(
+    async fn commit_under_admission(
         &self,
+        guard: &crate::sync::registry::AdmissionGuard,
         account: AccountKey,
         state: &hfdrive_state::StateStore,
         commit: StorageRepairCommit,
-    ) -> impl Future<
-        Output = Result<
-            Result<Option<SetupRecord>, hfdrive_state::StateError>,
-            wire::ProtocolError,
-        >,
-    > + Send {
-        async move {
-            // Serialize the durable commit with sign-out and interactive
-            // activation through the worker reply, not merely job submission.
-            let _engine_account = self.engine_account.lock().await;
-            let (_activation, admission) = self.admit_account_commit(account).await?;
-            Ok(match commit.expected_staged_operation {
-                Some(operation) => {
-                    state
-                        .commit_staged_storage_repair_if(
-                            commit.connection_id,
-                            commit.expected_ref,
-                            commit.credential_ref,
-                            commit.probe_evidence,
-                            operation,
-                            move || admission.is_current(),
-                        )
-                        .await
-                }
-                None => {
-                    state
-                        .commit_storage_repair_if(
-                            commit.connection_id,
-                            commit.expected_ref,
-                            commit.credential_ref,
-                            commit.probe_evidence,
-                            move || admission.is_current(),
-                        )
-                        .await
-                }
-            })
-        }
+    ) -> Result<Result<Option<SetupRecord>, hfdrive_state::StateError>, wire::ProtocolError> {
+        // Serialize the durable commit with sign-out and interactive
+        // activation through the worker reply, not merely job submission.
+        let _engine_account = self.engine_account.lock().await;
+        let (_activation, admission) = self.admit_account_commit(account).await?;
+        // The worker predicates carry the request's own admission: a
+        // same-account login during the commit waits can never replace
+        // the durable credentials under a newer revision.
+        let staged_guard = guard.clone();
+        let direct_guard = guard.clone();
+        Ok(match commit.expected_staged_operation {
+            Some(operation) => {
+                state
+                    .commit_staged_storage_repair_if(
+                        commit.connection_id,
+                        commit.expected_ref,
+                        commit.credential_ref,
+                        commit.probe_evidence,
+                        operation,
+                        move || admission.is_current() && staged_guard.is_admitted(),
+                    )
+                    .await
+            }
+            None => {
+                state
+                    .commit_storage_repair_if(
+                        commit.connection_id,
+                        commit.expected_ref,
+                        commit.credential_ref,
+                        commit.probe_evidence,
+                        move || admission.is_current() && direct_guard.is_admitted(),
+                    )
+                    .await
+            }
+        })
     }
 
-    fn refresh(
+    async fn refresh(
         &self,
         profile: &hfdrive_auth::AccountProfile,
         connection: ConnectionId,
-    ) -> impl Future<Output = Result<bool, wire::ProtocolError>> + Send {
-        async move { self.refresh_connection_runtime(profile, connection).await }
+        guard: &crate::sync::registry::AdmissionGuard,
+    ) -> Result<bool, wire::ProtocolError> {
+        self.refresh_connection_runtime(profile, connection, guard).await
     }
 
-    fn restore_pause(
+    async fn restore_pause(
         &self,
         account_key: AccountKey,
         connection: ConnectionId,
-    ) -> impl Future<Output = Result<(), wire::ProtocolError>> + Send {
-        async move {
-            if self.engine.is_none() {
-                return Ok(());
-            }
-            // Failure restore must never take over or drain another account's
-            // engine. Hold the existing admission lease, reject a switched
-            // reservation, and require any established engine owner to be the
-            // same reserved account before applying the pause intent.
-            let engine_account = self.engine_account.lock().await;
-            self.require_active_account(account_key)?;
-            if engine_account.is_some_and(|owner| owner != account_key) {
-                return Err(error(
-                    wire::ProtocolErrorCode::Conflict,
-                    "The active account changed while the request was running; retry from the active account",
-                ));
-            }
-            self.restore_pause_intent(account_key, connection).await
+        guard: &crate::sync::registry::AdmissionGuard,
+    ) -> Result<(), wire::ProtocolError> {
+        if self.engine.is_none() {
+            return Ok(());
         }
+        // Failure restore must never take over or drain another account's
+        // engine. Hold the existing admission lease, reject a switched
+        // reservation, and require any established engine owner to be the
+        // same reserved account before applying the pause intent.
+        let engine_account = self.engine_account.lock().await;
+        self.require_active_account(account_key)?;
+        if engine_account.is_some_and(|owner| owner != account_key) {
+            return Err(error(
+                wire::ProtocolErrorCode::Conflict,
+                "The active account changed while the request was running; retry from the active account",
+            ));
+        }
+        self.restore_pause_intent(account_key, connection, guard).await
     }
 }
 
@@ -1278,6 +1360,7 @@ mod tests {
             &self,
             _account: AccountKey,
             connection: ConnectionId,
+            _guard: &crate::sync::registry::AdmissionGuard,
         ) -> impl Future<Output = Result<(), wire::ProtocolError>> + Send {
             let id = *connection.as_uuid();
             async move {
@@ -1289,6 +1372,7 @@ mod tests {
             &self,
             _profile: &hfdrive_auth::AccountProfile,
             connection: ConnectionId,
+            _guard: &crate::sync::registry::AdmissionGuard,
         ) -> impl Future<Output = Result<bool, wire::ProtocolError>> + Send {
             let id = *connection.as_uuid();
             async move {
@@ -1304,6 +1388,7 @@ mod tests {
             &self,
             _account: AccountKey,
             connection: ConnectionId,
+            _guard: &crate::sync::registry::AdmissionGuard,
         ) -> impl Future<Output = Result<(), wire::ProtocolError>> + Send {
             let id = *connection.as_uuid();
             async move {
@@ -1320,14 +1405,18 @@ mod tests {
     /// Verifies what the executor actually staged: the candidate record must
     /// carry the target's connection identity (rebound, not source), and the
     /// configured report outcome decides the run.
+    type ReportFor = dyn Fn(
+            &SupplementalCredentialRecord,
+            ProbeRequest,
+            ConnectionId,
+        ) -> ProbeReport
+        + Send
+        + Sync;
+
     struct FakeVerifier {
         logs: Mutex<Vec<(uuid::Uuid, uuid::Uuid)>>,
         public: bool,
-        report_for: Box<
-            dyn Fn(&SupplementalCredentialRecord, ProbeRequest, ConnectionId) -> ProbeReport
-                + Send
-                + Sync,
-        >,
+        report_for: Box<ReportFor>,
     }
 
     impl FakeVerifier {
@@ -1364,16 +1453,15 @@ mod tests {
     impl RepairVerifier for FakeVerifier {
         fn verify(
             &self,
+            _guard: &crate::sync::registry::AdmissionGuard,
             candidate: &SupplementalCredentialRecord,
             _profile: &hfdrive_auth::AccountProfile,
             target: &hfdrive_state::ConnectionRecord,
-            _root_item_id: ItemId,
-            _visibility_revision: u64,
-            probe: &ProbeRequest,
+            verification: RepairVerification<'_>,
         ) -> impl Future<Output = Result<ProbeRunOutcome, wire::ProtocolError>> + Send {
             let context_connection = candidate.context().connection_id;
             let target_id = target.connection_id;
-            let report = (self.report_for)(candidate, probe.clone(), target_id);
+            let report = (self.report_for)(candidate, verification.probe.clone(), target_id);
             async move {
                 self.logs
                     .lock()
@@ -1401,15 +1489,17 @@ mod tests {
     impl RepairVerifier for StagingVerifier {
         fn verify(
             &self,
+            _guard: &crate::sync::registry::AdmissionGuard,
             candidate: &SupplementalCredentialRecord,
             _profile: &hfdrive_auth::AccountProfile,
             target: &hfdrive_state::ConnectionRecord,
-            _root_item_id: ItemId,
-            _visibility_revision: u64,
-            probe: &ProbeRequest,
+            verification: RepairVerification<'_>,
         ) -> impl Future<Output = Result<ProbeRunOutcome, wire::ProtocolError>> + Send {
             assert_eq!(candidate, &self.expected, "A verifies its own pair");
-            let report = passing_report(*probe.run_id.as_uuid(), target.connection_id);
+            let report = passing_report(
+                *verification.probe.run_id.as_uuid(),
+                target.connection_id,
+            );
             async move {
                 self.state
                     .stage_storage_repair_credentials(
@@ -1436,6 +1526,10 @@ mod tests {
         target: ConnectionId,
         source: ConnectionId,
     }
+
+    /// The fixture's target connection root directory name inside the
+    /// temporary tree; the cleanup guard names the same root.
+    const TARGET_ROOT_NAME: &str = "repair-target-root";
 
     /// Real state fixtures: one connected target whose stored publication
     /// credential loads and binds but carries dead key material — the pair the
@@ -1561,7 +1655,7 @@ mod tests {
         // A real local root: the runtime refresh restores this connection's
         // registration and reconnects its actual root. It sits beside the
         // state tree, never inside it.
-        let target_root = dir.path().join("repair-target-root");
+        let target_root = dir.path().join(TARGET_ROOT_NAME);
         std::fs::create_dir(&target_root).unwrap();
         state
             .attach_setup_preview(
@@ -1608,6 +1702,7 @@ mod tests {
         // running against the first fixture with the second's source id: the
         // identity/bucket check must refuse before any credential work.
         let inputs = RepairInputs {
+            guard: crate::sync::registry::AdmissionGuard::always(),
             profile: &target_fixture.profile,
             state: target_fixture.state.as_ref(),
             paths: &target_fixture.paths,
@@ -1665,6 +1760,7 @@ mod tests {
         // The source lookup is scoped to the target's own state, so the
         // foreign reservation cannot even be resolved: refused as unknown.
         let inputs = RepairInputs {
+            guard: crate::sync::registry::AdmissionGuard::always(),
             profile: &fixture_a.profile,
             state: fixture_a.state.as_ref(),
             paths: &fixture_a.paths,
@@ -1713,6 +1809,7 @@ mod tests {
             .unwrap();
 
         let inputs = RepairInputs {
+            guard: crate::sync::registry::AdmissionGuard::always(),
             profile: &target_fixture.profile,
             state: target_fixture.state.as_ref(),
             paths: &target_fixture.paths,
@@ -1761,6 +1858,7 @@ mod tests {
             "this regression starts with no source probe evidence in SQLite"
         );
         let inputs = RepairInputs {
+            guard: crate::sync::registry::AdmissionGuard::always(),
             profile: &fixture.profile,
             state: fixture.state.as_ref(),
             paths: &fixture.paths,
@@ -1888,6 +1986,7 @@ mod tests {
             }),
         };
         let inputs = RepairInputs {
+            guard: crate::sync::registry::AdmissionGuard::always(),
             profile: &fixture.profile,
             state: fixture.state.as_ref(),
             paths: &fixture.paths,
@@ -1983,6 +2082,7 @@ mod tests {
             .await
             .unwrap();
         let inputs = RepairInputs {
+            guard: crate::sync::registry::AdmissionGuard::always(),
             profile: &fixture.profile,
             state: fixture.state.as_ref(),
             paths: &fixture.paths,
@@ -2068,6 +2168,7 @@ mod tests {
             .await
             .unwrap();
         let inputs = RepairInputs {
+            guard: crate::sync::registry::AdmissionGuard::always(),
             profile: &fixture.profile,
             state: fixture.state.as_ref(),
             paths: &fixture.paths,
@@ -2160,6 +2261,7 @@ mod tests {
             .await
             .unwrap();
         let inputs = RepairInputs {
+            guard: crate::sync::registry::AdmissionGuard::always(),
             profile: &fixture.profile,
             state: fixture.state.as_ref(),
             paths: &fixture.paths,
@@ -2236,6 +2338,7 @@ mod tests {
             .unwrap();
 
         let inputs = RepairInputs {
+            guard: crate::sync::registry::AdmissionGuard::always(),
             profile: &fixture.profile,
             state: fixture.state.as_ref(),
             paths: &fixture.paths,
@@ -2326,6 +2429,7 @@ mod tests {
             .unwrap();
 
         let inputs = RepairInputs {
+            guard: crate::sync::registry::AdmissionGuard::always(),
             profile: &fixture.profile,
             state: fixture.state.as_ref(),
             paths: &fixture.paths,
@@ -2452,6 +2556,7 @@ mod tests {
             .await
             .unwrap();
         let inputs = RepairInputs {
+            guard: crate::sync::registry::AdmissionGuard::always(),
             profile: &fixture.profile,
             state: fixture.state.as_ref(),
             paths: &fixture.paths,
@@ -2494,6 +2599,7 @@ mod tests {
     async fn inactive_refresh_result_still_restores_the_pause_intent() {
         let fixture = fixture("bucket-a").await;
         let inputs = RepairInputs {
+            guard: crate::sync::registry::AdmissionGuard::always(),
             profile: &fixture.profile,
             state: fixture.state.as_ref(),
             paths: &fixture.paths,
@@ -2557,6 +2663,7 @@ mod tests {
         drop(control);
 
         let inputs = RepairInputs {
+            guard: crate::sync::registry::AdmissionGuard::always(),
             profile: &fixture.profile,
             state: fixture.state.as_ref(),
             paths: &fixture.paths,
@@ -2640,6 +2747,7 @@ mod tests {
         state.finalize_setup(read_only.setup_id).await.unwrap();
 
         let inputs = RepairInputs {
+            guard: crate::sync::registry::AdmissionGuard::always(),
             profile: &fixture.profile,
             state: fixture.state.as_ref(),
             paths: &fixture.paths,
@@ -2667,6 +2775,7 @@ mod tests {
             .await
             .unwrap();
         let inputs = RepairInputs {
+            guard: crate::sync::registry::AdmissionGuard::always(),
             profile: &fixture.profile,
             state: fixture.state.as_ref(),
             paths: &fixture.paths,
@@ -2757,6 +2866,7 @@ mod tests {
     struct SyncRootGuard {
         user_sid: String,
         connection: ConnectionId,
+        root: std::path::PathBuf,
         live: bool,
         /// Some unregistration attempt failed to settle the Windows
         /// teardown. A later retry is never treated as certifying the
@@ -2768,19 +2878,46 @@ mod tests {
     }
 
     impl SyncRootGuard {
-        fn new(user_sid: &str, connection: ConnectionId, directory: tempfile::TempDir) -> Self {
+        fn new(
+            user_sid: &str,
+            connection: ConnectionId,
+            root: std::path::PathBuf,
+            mut directory: tempfile::TempDir,
+        ) -> Self {
+            // Automatic deletion is disabled while the guard is armed: only
+            // the explicit close path — after the unregister proof — may
+            // delete the tree. A state unwrap or close that fails before that
+            // explicit path must never leave an automatic drop deleting the
+            // tree without the required proofs.
+            directory.disable_cleanup(true);
             Self {
                 user_sid: user_sid.to_owned(),
                 connection,
+                root,
                 live: true,
                 unsettled: false,
                 directory: Some(directory),
             }
         }
 
+        fn try_unregister(&self) -> Result<(), crate::sync::registry::AdmissionError> {
+            // The fenced unregistration's own retirement proof is the gate:
+            // an unproven native retirement keeps the tree, never deleting a
+            // root a live sync root may still drive.
+            let retirement = crate::sync::registry::unregister_connection(
+                &self.user_sid,
+                self.connection,
+                &self.root,
+            )?;
+            if retirement.native_root_retired {
+                Ok(())
+            } else {
+                Err(crate::sync::registry::AdmissionError::Registration)
+            }
+        }
+
         fn unregister(&mut self) -> Result<(), crate::sync::registry::AdmissionError> {
-            let result =
-                crate::sync::registry::unregister_connection(&self.user_sid, self.connection);
+            let result = self.try_unregister();
             // A failed explicit call stays live so Drop retries it before the
             // temporary tree is removed — and marks the teardown unsettled:
             // its root tree is kept, never deleted under an unproven native
@@ -2796,8 +2933,7 @@ mod tests {
         /// registration whose native retirement is unproven.
         fn close(&mut self) -> std::io::Result<()> {
             if self.live {
-                let result =
-                    crate::sync::registry::unregister_connection(&self.user_sid, self.connection);
+                let result = self.try_unregister();
                 self.live = result.is_err();
                 self.unsettled |= result.is_err();
                 if self.live {
@@ -2811,18 +2947,21 @@ mod tests {
                     "the sync root teardown never settled; its root tree is kept",
                 ));
             }
-            self.directory
+            // The explicit path: the teardown proofs succeeded, so the tree
+            // may go.
+            let mut directory = self
+                .directory
                 .take()
-                .expect("the fixture tree is closed once")
-                .close()
+                .expect("the fixture tree is closed once");
+            directory.disable_cleanup(false);
+            directory.close()
         }
     }
 
     impl Drop for SyncRootGuard {
         fn drop(&mut self) {
             if self.live {
-                let result =
-                    crate::sync::registry::unregister_connection(&self.user_sid, self.connection);
+                let result = self.try_unregister();
                 self.live = false;
                 self.unsettled |= result.is_err();
             }
@@ -2831,15 +2970,14 @@ mod tests {
             // deletion — even while unwinding. A teardown that never settled
             // keeps its tree instead of deleting under a root whose native
             // retirement is unproven.
-            if self.unsettled {
-                if let Some(directory) = self.directory.take() {
+            if self.unsettled
+                && let Some(directory) = self.directory.take() {
                     tracing::error!(
                         path = %directory.path().display(),
                         "the sync root teardown never settled; its root tree is kept"
                     );
                     let _ = directory.keep();
                 }
-            }
         }
     }
 
@@ -2856,7 +2994,12 @@ mod tests {
             target,
             source,
         } = fixture("bucket-a").await;
-        let mut sync_root = SyncRootGuard::new(TEST_USER_SID, target, directory);
+        let mut sync_root = SyncRootGuard::new(
+            TEST_USER_SID,
+            target,
+            directory.path().join(TARGET_ROOT_NAME),
+            directory,
+        );
         // The provider opens this exact state itself for its runtime refresh;
         // one worker owns it before the temporary tree is removed.
         let state = Arc::try_unwrap(state)
@@ -2879,6 +3022,7 @@ mod tests {
         let verifier = FakeVerifier::passing();
         let repair = tokio::spawn(async move {
             let inputs = RepairInputs {
+                guard: crate::sync::registry::AdmissionGuard::always(),
                 profile: &repair_profile,
                 state: repair_provider.state.as_ref(),
                 paths: &repair_paths,
@@ -2980,7 +3124,12 @@ mod tests {
             target,
             source,
         } = fixture("bucket-a").await;
-        let mut sync_root = SyncRootGuard::new(TEST_USER_SID, target, directory);
+        let mut sync_root = SyncRootGuard::new(
+            TEST_USER_SID,
+            target,
+            directory.path().join(TARGET_ROOT_NAME),
+            directory,
+        );
         // The provider opens this exact state itself for its runtime refresh;
         // one worker owns it before the temporary tree is removed.
         let state = Arc::try_unwrap(state)
@@ -3045,6 +3194,7 @@ mod tests {
         std::fs::remove_dir(&record.root_path).unwrap();
 
         let inputs = RepairInputs {
+            guard: crate::sync::registry::AdmissionGuard::always(),
             profile: &profile,
             state: provider.state.as_ref(),
             paths: &paths,
@@ -3105,7 +3255,12 @@ mod tests {
             target,
             source,
         } = fixture("bucket-a").await;
-        let mut sync_root = SyncRootGuard::new(TEST_USER_SID, target, directory);
+        let mut sync_root = SyncRootGuard::new(
+            TEST_USER_SID,
+            target,
+            directory.path().join(TARGET_ROOT_NAME),
+            directory,
+        );
         let state = Arc::try_unwrap(state)
             .unwrap_or_else(|_| panic!("repair fixture still has a state owner"));
         state.close().await.unwrap();
@@ -3137,6 +3292,7 @@ mod tests {
         let verifier = FakeVerifier::passing();
         let repair = tokio::spawn(async move {
             let inputs = RepairInputs {
+                guard: crate::sync::registry::AdmissionGuard::always(),
                 profile: &repair_profile,
                 state: repair_provider.state.as_ref(),
                 paths: &repair_paths,
@@ -3204,7 +3360,12 @@ mod tests {
             target,
             source,
         } = fixture("bucket-a").await;
-        let mut sync_root = SyncRootGuard::new(TEST_USER_SID, target, directory);
+        let mut sync_root = SyncRootGuard::new(
+            TEST_USER_SID,
+            target,
+            directory.path().join(TARGET_ROOT_NAME),
+            directory,
+        );
         let state = Arc::try_unwrap(state)
             .unwrap_or_else(|_| panic!("repair fixture still has a state owner"));
         state.close().await.unwrap();
@@ -3224,6 +3385,7 @@ mod tests {
         let repair_paths = paths.clone();
         let repair = tokio::spawn(async move {
             let inputs = RepairInputs {
+                guard: crate::sync::registry::AdmissionGuard::always(),
                 profile: &repair_profile,
                 state: repair_provider.state.as_ref(),
                 paths: &repair_paths,
@@ -3288,7 +3450,12 @@ mod tests {
             target,
             ..
         } = fixture("bucket-a").await;
-        let mut sync_root = SyncRootGuard::new(TEST_USER_SID, target, directory);
+        let mut sync_root = SyncRootGuard::new(
+            TEST_USER_SID,
+            target,
+            directory.path().join(TARGET_ROOT_NAME),
+            directory,
+        );
         let state = Arc::try_unwrap(state)
             .unwrap_or_else(|_| panic!("repair fixture still has a state owner"));
         state.close().await.unwrap();
@@ -3298,7 +3465,7 @@ mod tests {
         provider.switch_session_for_test(Some(profile.clone()));
         assert!(
             provider
-                .refresh_connection_runtime(&profile, target)
+                .refresh_connection_runtime(&profile, target, &crate::sync::registry::AdmissionGuard::always())
                 .await
                 .unwrap(),
             "the existing repair target starts with an active runtime"
@@ -3316,7 +3483,7 @@ mod tests {
         let repair_provider = provider.clone();
         let account_key = profile.account_key;
         let restore = tokio::spawn(async move {
-            RepairRuntime::restore_pause(&*repair_provider, account_key, target).await
+            RepairRuntime::restore_pause(&*repair_provider, account_key, target, &crate::sync::registry::AdmissionGuard::always()).await
         });
         tokio::time::timeout(std::time::Duration::from_secs(2), reached_rx)
             .await
@@ -3372,6 +3539,7 @@ mod tests {
             .await
             .unwrap();
         let inputs = RepairInputs {
+            guard: crate::sync::registry::AdmissionGuard::always(),
             profile: &fixture.profile,
             state: fixture.state.as_ref(),
             paths: &fixture.paths,
@@ -3420,7 +3588,12 @@ mod tests {
             target,
             source,
         } = fixture("bucket-resume-repair").await;
-        let mut sync_root = SyncRootGuard::new(TEST_USER_SID, target, directory);
+        let mut sync_root = SyncRootGuard::new(
+            TEST_USER_SID,
+            target,
+            directory.path().join(TARGET_ROOT_NAME),
+            directory,
+        );
         let state = Arc::try_unwrap(state)
             .unwrap_or_else(|_| panic!("repair fixture still has a state owner"));
         state.close().await.unwrap();
@@ -3464,6 +3637,7 @@ mod tests {
             .unwrap();
 
         let inputs = RepairInputs {
+            guard: crate::sync::registry::AdmissionGuard::always(),
             profile: &profile,
             state: provider.state.as_ref(),
             paths: &paths,
@@ -3536,7 +3710,12 @@ mod tests {
             target,
             source,
         } = fixture("bucket-reverse-refresh").await;
-        let mut sync_root = SyncRootGuard::new(TEST_USER_SID, target, directory);
+        let mut sync_root = SyncRootGuard::new(
+            TEST_USER_SID,
+            target,
+            directory.path().join(TARGET_ROOT_NAME),
+            directory,
+        );
         let state = Arc::try_unwrap(state)
             .unwrap_or_else(|_| panic!("repair fixture still has a state owner"));
         state.close().await.unwrap();
@@ -3545,6 +3724,7 @@ mod tests {
             .unwrap();
         provider.switch_session_for_test(Some(profile.clone()));
         let inputs = RepairInputs {
+            guard: crate::sync::registry::AdmissionGuard::always(),
             profile: &profile,
             state: provider.state.as_ref(),
             paths: &paths,
@@ -3582,7 +3762,7 @@ mod tests {
         let refresh_a_profile = profile.clone();
         let refresh_a = tokio::spawn(async move {
             refresh_a_provider
-                .refresh_connection_runtime(&refresh_a_profile, target)
+                .refresh_connection_runtime(&refresh_a_profile, target, &crate::sync::registry::AdmissionGuard::always())
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(10), reached_rx)
@@ -3599,7 +3779,7 @@ mod tests {
         .expect("repair B commits after A");
         assert!(
             provider
-                .refresh_connection_runtime(&profile, target)
+                .refresh_connection_runtime(&profile, target, &crate::sync::registry::AdmissionGuard::always())
                 .await
                 .unwrap(),
             "repair B's refresh completes before A's"
@@ -3675,7 +3855,12 @@ mod tests {
             target,
             source,
         } = fixture("bucket-a").await;
-        let mut sync_root = SyncRootGuard::new(TEST_USER_SID, target, directory);
+        let mut sync_root = SyncRootGuard::new(
+            TEST_USER_SID,
+            target,
+            directory.path().join(TARGET_ROOT_NAME),
+            directory,
+        );
         // The provider opens this exact state itself for its runtime refresh;
         // one worker owns it before the temporary tree is removed.
         let state = Arc::try_unwrap(state)
@@ -3698,6 +3883,7 @@ mod tests {
         let verifier = FakeVerifier::passing();
         let repair = tokio::spawn(async move {
             let inputs = RepairInputs {
+                guard: crate::sync::registry::AdmissionGuard::always(),
                 profile: &repair_profile,
                 state: repair_provider.state.as_ref(),
                 paths: &repair_paths,

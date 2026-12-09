@@ -47,6 +47,73 @@ public sealed class TypedSerializationTests
     }
 
     [Fact]
+    public void Activity_Progress_Splits_Durable_Completion_From_The_Send_Estimate()
+    {
+        var record = new ActivityRecord
+        {
+            ActivityId = Guid.Parse("11111111-1111-4111-8111-111111111111"),
+            ConnectionId = Guid.Parse("22222222-2222-4222-8222-222222222222"),
+            ItemName = "big.bin",
+            Direction = ActivityDirection.Upload,
+            Phase = ActivityPhase.Uploading,
+            BytesCompleted = 0,
+            BytesTotal = 129 * 1024 * 1024,
+            SendProgressBytes = 64 * 1024 * 1024,
+            StartedAt = "2026-01-01T00:00:00Z",
+        };
+
+        // The live send estimate is its own member: it never lands in the
+        // durable counter, even at a whole-payload estimate beside zero
+        // durable bytes (an ingestion boundary is not durable completion).
+        var text = Encoding.UTF8.GetString(ProtocolJson.SerializeCanonical(record));
+        Assert.Contains("\"bytes_completed\":\"0\"", text);
+        Assert.Contains("\"send_progress_bytes\":\"67108864\"", text);
+
+        // Optional: records without an estimate omit the member entirely.
+        var durable = record with { BytesCompleted = 129 * 1024 * 1024, SendProgressBytes = null };
+        text = Encoding.UTF8.GetString(ProtocolJson.SerializeCanonical(durable));
+        Assert.Contains("\"bytes_completed\":\"135266304\"", text);
+        Assert.DoesNotContain("send_progress_bytes", text);
+
+        // The strict decoder round-trips both shapes.
+        var parsed = ProtocolJson.Deserialize<ActivityRecord>(Encoding.UTF8.GetBytes(text));
+        Assert.Equal(129UL * 1024 * 1024, parsed.BytesCompleted);
+        Assert.Null(parsed.SendProgressBytes);
+        parsed = ProtocolJson.Deserialize<ActivityRecord>(
+            ProtocolJson.SerializeCanonical(record));
+        Assert.Equal(64UL * 1024 * 1024, parsed.SendProgressBytes);
+    }
+
+    [Fact]
+    public void ListActivity_OptIn_Flag_Is_Additive_And_Omitted_When_Unset()
+    {
+        // An un-opted request is exactly the IPC 1.0 shape: what a pre-feature
+        // provider's strict decoder sees is the request it always knew.
+        var oldShape = new ListActivityRequest
+        {
+            ConnectionId = Guid.Parse("22222222-2222-4222-8222-222222222222"),
+            Limit = 50,
+        };
+        var text = Encoding.UTF8.GetString(ProtocolJson.SerializeCanonical(oldShape));
+        Assert.DoesNotContain("include_send_progress", text);
+        Assert.Equal("{\"connection_id\":\"22222222-2222-4222-8222-222222222222\",\"limit\":50}", text);
+
+        // The opt-in is one additive member; both directions round-trip.
+        var opted = oldShape with { IncludeSendProgress = true };
+        text = Encoding.UTF8.GetString(ProtocolJson.SerializeCanonical(opted));
+        Assert.Contains("\"include_send_progress\":true", text);
+        Assert.True(
+            ProtocolJson.Deserialize<ListActivityRequest>(Encoding.UTF8.GetBytes(text))
+                .IncludeSendProgress);
+
+        // A request without the member (every old client, and any client that
+        // saw no feature advertisement) decodes as unset.
+        Assert.Null(
+            ProtocolJson.Deserialize<ListActivityRequest>(
+                ProtocolJson.SerializeCanonical(oldShape)).IncludeSendProgress);
+    }
+
+    [Fact]
     public void Enum_Members_Use_Snake_Case_Wire_Names()
     {
         var request = new GetStatusRequest();
@@ -143,6 +210,62 @@ public sealed class TypedSerializationTests
         Assert.Equal("Conflict", StatusDisplayText.Get(ConnectionState.Conflict));
         Assert.Equal("Disk full", StatusDisplayText.Get(ConnectionState.DiskFull));
         Assert.Equal("Write sync paused", StatusDisplayText.Get(ConnectionState.WriteSyncPaused));
+    }
+
+    [Fact]
+    public void InventoryUnstartedEvidenceRendersPendingDiscoveryOverTheLegacyPendingState()
+    {
+        // Old decoders only ever see the legacy state value; the typed Busy
+        // inventory-unstarted diagnostic carries the real display meaning.
+        var unstarted = new ProtocolError
+        {
+            Code = ProtocolErrorCode.Busy,
+            Message = StatusDisplayText.InventoryUnstartedMessage,
+        };
+        Assert.Equal(
+            "Pending discovery",
+            StatusDisplayText.Get(ConnectionState.PendingUpload, unstarted, 0));
+
+        // Secondary evidence or manual-action clauses appended to the
+        // diagnostic do not change the meaning: the primary clause decides.
+        var withCaveats = new ProtocolError
+        {
+            Code = ProtocolErrorCode.Busy,
+            Message = StatusDisplayText.InventoryUnstartedMessage
+                + "; bucket visibility is unknown; remove the old copy in the Hub",
+        };
+        Assert.Equal(
+            "Pending discovery",
+            StatusDisplayText.Get(ConnectionState.PendingUpload, withCaveats, 0));
+
+        // Genuine queued work keeps the ordinary wording even beside the
+        // standalone marker.
+        Assert.Equal(
+            "Pending upload",
+            StatusDisplayText.Get(ConnectionState.PendingUpload, unstarted, 2));
+
+        // Other evidence on the stand-in state and the bare state keep the
+        // ordinary wording.
+        var counters = new ProtocolError
+        {
+            Code = ProtocolErrorCode.Busy,
+            Message = "Connection work or storage counters could not be refreshed; last known aggregates are retained",
+        };
+        Assert.Equal(
+            "Pending upload",
+            StatusDisplayText.Get(ConnectionState.PendingUpload, counters, 0));
+        Assert.Equal("Pending upload", StatusDisplayText.Get(ConnectionState.PendingUpload, null, 0));
+
+        // The marker as secondary evidence of a real failure never rewrites
+        // that state's wording.
+        var failure = new ProtocolError
+        {
+            Code = ProtocolErrorCode.Timeout,
+            Message = "the round failed and was recorded; " + StatusDisplayText.InventoryUnstartedMessage,
+        };
+        Assert.Equal(
+            "Pending upload",
+            StatusDisplayText.Get(ConnectionState.PendingUpload, failure, 0));
     }
 
     [Fact]

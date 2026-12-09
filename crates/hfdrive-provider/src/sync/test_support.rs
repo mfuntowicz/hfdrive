@@ -159,7 +159,9 @@ fn version_metadata_parts(
         schema_version: format::SCHEMA_VERSION,
         workspace_id: workspace,
         version_id: version,
-        object_key: PayloadKey::new(UploadId::new()),
+        object_key: PayloadKey::new(
+            UploadId::from_uuid(*version.as_uuid()).expect("a UUID is never nil"),
+        ),
         size,
         sha256,
         xet_file_id: Some(
@@ -782,14 +784,7 @@ impl MemoryRemote {
         version_id: hfdrive_core::ids::VersionId,
         revision: OperationId,
     ) {
-        self.seed_present_agreement_at_revision(
-            path,
-            binding,
-            item_id,
-            version_id,
-            revision,
-            1,
-        );
+        self.seed_present_agreement_at_revision(path, binding, item_id, version_id, revision, 1);
     }
 
     pub(crate) fn seed_present_agreement_at_revision(
@@ -1079,12 +1074,22 @@ impl RemoteOps for MemoryRemote {
         candidate: PublicationCandidate,
         _: &CancellationToken,
     ) -> Result<PublishResult, RemoteError> {
-        let scripted = self
-            .answers
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("unexpected publication in an ordinary-memory scenario");
+        let scripted = self.answers.lock().unwrap().pop_front().unwrap_or_else(|| {
+            panic!(
+                "unexpected publication in an ordinary-memory scenario: {:?} names {:?}",
+                candidate
+                    .commit
+                    .changes
+                    .iter()
+                    .map(|change| (change.item_id, change.change, change.new_revision))
+                    .collect::<Vec<_>>(),
+                candidate
+                    .versions
+                    .iter()
+                    .map(|version| version.display.name.clone())
+                    .collect::<Vec<_>>()
+            )
+        });
         let evidence = publication_evidence(&candidate);
         self.published.lock().unwrap().push(evidence.clone());
         self.candidates.lock().unwrap().push(candidate.clone());

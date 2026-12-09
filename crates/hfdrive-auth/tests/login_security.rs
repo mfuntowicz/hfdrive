@@ -57,8 +57,8 @@ async fn await_authorization(manager: &AuthManager, session_id: Uuid) -> (String
     loop {
         {
             let snapshot = receiver.borrow().clone();
-            if let Some(session) = &snapshot.active_login {
-                if session.session_id == session_id {
+            if let Some(session) = &snapshot.active_login
+                && session.session_id == session_id {
                     if let Some(url) = &session.authorization_url {
                         let pairs = query_pairs(url);
                         return (
@@ -72,7 +72,6 @@ async fn await_authorization(manager: &AuthManager, session_id: Uuid) -> (String
                         "session ended before the authorization URL appeared"
                     );
                 }
-            }
         }
         receiver.changed().await.expect("watch alive");
     }
@@ -83,14 +82,13 @@ async fn await_user_code(manager: &AuthManager, session_id: Uuid) -> String {
     loop {
         {
             let snapshot = receiver.borrow().clone();
-            if let Some(session) = &snapshot.active_login {
-                if session.session_id == session_id {
+            if let Some(session) = &snapshot.active_login
+                && session.session_id == session_id {
                     if let Some(code) = &session.user_code {
                         return code.clone();
                     }
                     assert!(!session.state.is_terminal());
                 }
-            }
         }
         receiver.changed().await.expect("watch alive");
     }
@@ -211,7 +209,7 @@ async fn oversized_callback_head_is_rejected_without_consuming() {
     let (redirect, state, nonce) = await_authorization(&manager, session.session_id).await;
 
     let mut huge = format!("GET /oauth/callback?code=x&state={state} HTTP/1.1\r\nHost: h\r\n");
-    huge.push_str(&"X-Pad: ".to_owned());
+    huge.push_str("X-Pad: ");
     huge.push_str(&"a".repeat(24 * 1024));
     huge.push_str("\r\n\r\n");
     let response = raw_request(&redirect, &huge).await;

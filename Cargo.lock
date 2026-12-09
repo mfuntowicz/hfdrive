@@ -1474,8 +1474,6 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 [[package]]
 name = "hf-xet"
 version = "1.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdb202f8910aade02b4e235a24007b24645bac466607023588fde19aba0fe062"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1647,6 +1645,7 @@ dependencies = [
  "tempfile",
  "uuid",
  "windows",
+ "windows-collections",
  "windows-core",
 ]
 
@@ -4730,8 +4729,6 @@ dependencies = [
 [[package]]
 name = "xet-data"
 version = "1.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bee6a38a72ce254d6e9c952e6a1cc559258dbeee7af02c07e85fc09f2f99653"
 dependencies = [
  "async-trait",
  "bytes",

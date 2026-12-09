@@ -40,7 +40,8 @@ use uuid::Uuid;
 use windows::Storage::Provider::{
     StorageProviderHardlinkPolicy, StorageProviderHydrationPolicy,
     StorageProviderHydrationPolicyModifier, StorageProviderInSyncPolicy,
-    StorageProviderPopulationPolicy, StorageProviderSyncRootInfo, StorageProviderSyncRootManager,
+    StorageProviderItemPropertyDefinition, StorageProviderPopulationPolicy,
+    StorageProviderSyncRootInfo, StorageProviderSyncRootManager,
 };
 use windows::Storage::StorageFolder;
 use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
@@ -52,7 +53,11 @@ use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingl
 use windows::core::{GUID, HSTRING};
 use windows_future::AsyncStatus;
 
-/// The COM apartment states one `CoInitializeEx(COINIT_MULTITHREADED)` call
+/// The one custom-state property HF Drive publishes for every placeholder.
+pub(crate) const SYNC_STATUS_PROPERTY_ID: i32 = 1;
+/// Explorer's label for the custom-state column.
+pub(crate) const SYNC_STATUS_PROPERTY_NAME: &str = "Sync status";
+
 /// can produce. Pure data: the mapping from the raw HRESULT lives in
 /// [`ComInit::from_hresult`] and the guard's teardown scheduling in
 /// [`MtaGuard::from_state`], so both can be tested deterministically without
@@ -326,12 +331,25 @@ fn registration_context(id: &str) -> Result<windows::Storage::Streams::IBuffer, 
     context.DetachBuffer().map_err(|e| super::error_code(&e))
 }
 
-/// Register (or idempotently re-register) one sync root.
-pub(crate) fn register(request: &RegistrationRequest) -> Result<(), u32> {
+/// One prepared registration: the WinRT payload is fully built and its
+/// folder resolved before the caller's final admission check, so the
+/// mutation in [`register_prepared`] follows that check with no further
+/// waiting in between. Field order is load-bearing: `info` is declared first
+/// so its COM interface is released while the `_mta` apartment marker is
+/// still alive — including on refusal and error paths.
+pub(crate) struct PreparedRegistration {
+    info: StorageProviderSyncRootInfo,
+    _mta: MtaGuard,
+}
+
+/// Builds the registration payload for one sync root. Folder resolution is
+/// the slow part - it can wait for the shell to resolve the local folder -
+/// so it happens here and the caller revalidates its admission afterwards,
+/// immediately before [`register_prepared`] mutates anything.
+pub(crate) fn prepare(request: &RegistrationRequest) -> Result<PreparedRegistration, u32> {
     // COM initialization failure is returned before any WinRT call runs.
-    let _mta = MtaGuard::enter().map_err(|code| {
+    let mta = MtaGuard::enter().inspect_err(|&code| {
         tracing::warn!(code, "sync root COM initialization failed");
-        code
     })?;
     let (hydration, modifier, population, in_sync, hardlink) = map_policies(&request.policy);
     let info = StorageProviderSyncRootInfo::new().map_err(|e| {
@@ -343,9 +361,8 @@ pub(crate) fn register(request: &RegistrationRequest) -> Result<(), u32> {
             tracing::warn!(error = %e, "sync root SetId failed");
             super::error_code(&e)
         })?;
-    let folder = resolve_folder(&request.path).map_err(|code| {
+    let folder = resolve_folder(&request.path).inspect_err(|&code| {
         tracing::warn!(code, "sync root folder resolution failed");
-        code
     })?;
     info.SetPath(&folder).map_err(|e| super::error_code(&e))?;
     // CF_SYNC_ROOT_INFO_STANDARD exposes this context as SyncRootIdentity.
@@ -379,7 +396,26 @@ pub(crate) fn register(request: &RegistrationRequest) -> Result<(), u32> {
         .map_err(|e| super::error_code(&e))?;
     info.SetProviderId(GUID::from_u128(request.provider_guid.as_u128()))
         .map_err(|e| super::error_code(&e))?;
-    StorageProviderSyncRootManager::Register(&info).map_err(|e| super::error_code(&e))
+    let definitions = info
+        .StorageProviderItemPropertyDefinitions()
+        .map_err(|e| super::error_code(&e))?;
+    let status = StorageProviderItemPropertyDefinition::new().map_err(|e| super::error_code(&e))?;
+    status
+        .SetId(SYNC_STATUS_PROPERTY_ID)
+        .map_err(|e| super::error_code(&e))?;
+    status
+        .SetDisplayNameResource(&HSTRING::from(SYNC_STATUS_PROPERTY_NAME))
+        .map_err(|e| super::error_code(&e))?;
+    definitions
+        .Append(&status)
+        .map_err(|e| super::error_code(&e))?;
+    Ok(PreparedRegistration { _mta: mta, info })
+}
+
+/// Registers one prepared sync root. Nothing waits here: this is the WinRT
+/// mutation itself, immediately after the caller's last admission check.
+pub(crate) fn register_prepared(prepared: PreparedRegistration) -> Result<(), u32> {
+    StorageProviderSyncRootManager::Register(&prepared.info).map_err(|e| super::error_code(&e))
 }
 
 /// Unregister the sync root registered at `path` with the native
@@ -409,7 +445,10 @@ pub(crate) fn unregister_id(id: &str) -> Result<bool, u32> {
         Ok(()) => Ok(true),
         Err(error) => {
             let code = super::error_code(&error);
-            if matches!(code, 2 | 1168 | 0x8007_0002 | 0x8007_0021 | 0x8007_00A1) {
+            if matches!(
+                code,
+                2 | 33 | 161 | 1168 | 0x8007_0002 | 0x8007_0021 | 0x8007_00A1
+            ) {
                 Ok(false)
             } else {
                 Err(code)
@@ -448,6 +487,45 @@ pub(crate) fn sync_root_info_for_id(id: &str) -> Result<StorageProviderSyncRootI
         .map_err(|e| super::error_code(&e))
 }
 
+/// The exact codes that prove a WinRT registration record is absent rather
+/// than unreadable: `ERROR_FILE_NOT_FOUND`, `ERROR_ELEMENT_NOT_FOUND` (the
+/// documented transient answer right after a successful registration) and
+/// the raw `HRESULT_FROM_WIN32`/pathname forms of the same not-found answers.
+/// Every other code is a real failure and is surfaced, never guessed away.
+pub(crate) fn record_absent(code: u32) -> bool {
+    matches!(
+        code,
+        2 | 33 | 161 | 1168 | 0x8007_0002 | 0x8007_0021 | 0x8007_00A1
+    )
+}
+
+/// Whether the WinRT information lookup resolves this ID's registration
+/// record. The answer is presence only: the projected
+/// `StorageProviderSyncRootInfo` is dropped inside the apartment guard rather
+/// than handed to a caller whose own guard has already retired (the lifetime
+/// violation that keeps the full lookup out of the registration path). The
+/// lookup is documented transient — it answers `ERROR_ELEMENT_NOT_FOUND`
+/// right after a successful registration — so a `false` here is only ever
+/// half of a two-surface absence proof, never by itself a re-registration
+/// trigger.
+pub(crate) fn sync_root_record_present(id: &str) -> Result<bool, u32> {
+    let _mta = MtaGuard::enter()?;
+    match StorageProviderSyncRootManager::GetSyncRootInformationForId(&HSTRING::from(id)) {
+        Ok(info) => {
+            drop(info);
+            Ok(true)
+        }
+        Err(error) => {
+            let code = super::error_code(&error);
+            if record_absent(code) {
+                Ok(false)
+            } else {
+                Err(code)
+            }
+        }
+    }
+}
+
 /// Read one current-user root path from Windows' registration store without
 /// resolving a WinRT folder object. `IStorageFolder` resolution can crash
 /// when a registered folder was deleted.
@@ -483,7 +561,7 @@ pub(crate) fn recorded_root_path(id: &str, sid: &str) -> Result<Option<PathBuf>,
     if result.0 != 0 {
         return Err(result.0);
     }
-    if bytes < 2 || bytes > 65_536 || bytes % 2 != 0 {
+    if !(2..=65_536).contains(&bytes) || bytes % 2 != 0 {
         return Err(ERROR_INVALID_DATA.0);
     }
     let mut data = vec![0u16; bytes as usize / 2];
@@ -517,6 +595,149 @@ pub(crate) fn recorded_root_path(id: &str, sid: &str) -> Result<Option<PathBuf>,
         return Err(ERROR_INVALID_DATA.0);
     }
     Ok(Some(path))
+}
+
+/// Read the icon reference one current-user record stores, without expanding
+/// it (the raw REG_EXPAND_SZ text is what registration compares and writes).
+/// Absent record, absent value and unreadable value all surface as errors or
+/// `None` — never as a guessed icon.
+pub(crate) fn recorded_icon_resource(id: &str) -> Result<Option<String>, u32> {
+    use windows::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_INVALID_NAME,
+    };
+    use windows::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW,
+    };
+
+    if id.is_empty() || id.contains(['\\', '/', '\0']) {
+        return Err(ERROR_INVALID_NAME.0);
+    }
+    let key = HSTRING::from(format!(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\{id}"
+    ));
+    let value = HSTRING::from("IconResource");
+    let mut bytes = 0;
+    // SAFETY: both strings are terminated; the first call queries the size.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            &key,
+            &value,
+            RRF_NOEXPAND | RRF_RT_REG_EXPAND_SZ | RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut bytes),
+        )
+    };
+    if result == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if result.0 != 0 {
+        return Err(result.0);
+    }
+    if !(2..=65_536).contains(&bytes) || bytes % 2 != 0 {
+        return Err(ERROR_INVALID_DATA.0);
+    }
+    let mut data = vec![0u16; bytes as usize / 2];
+    // SAFETY: `bytes` is the exact capacity of the initialized buffer.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            &key,
+            &value,
+            RRF_NOEXPAND | RRF_RT_REG_EXPAND_SZ | RRF_RT_REG_SZ,
+            None,
+            Some(data.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if result == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if result.0 != 0 {
+        return Err(result.0);
+    }
+    let units = data
+        .get(..(bytes as usize / 2))
+        .ok_or(ERROR_INVALID_DATA.0)?;
+    let text = units.strip_suffix(&[0]).ok_or(ERROR_INVALID_DATA.0)?;
+    if bytes % 2 != 0 || text.contains(&0) {
+        return Err(ERROR_INVALID_DATA.0);
+    }
+    String::from_utf16(text)
+        .map(Some)
+        .map_err(|_| ERROR_INVALID_DATA.0)
+}
+/// Read the display name Windows recorded for one custom-state property.
+/// `StorageProviderSyncRootManager::Register` writes it under the root's
+/// `CustomStates\<id>` key; absence means the definition is not registered.
+pub(crate) fn recorded_custom_state_name(
+    id: &str,
+    property_id: i32,
+) -> Result<Option<String>, u32> {
+    use windows::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_INVALID_NAME,
+    };
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+
+    if id.is_empty() || id.contains(['\\', '/', '\0']) || property_id < 0 {
+        return Err(ERROR_INVALID_NAME.0);
+    }
+    let key = HSTRING::from(format!(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\{id}\CustomStates\{property_id}"
+    ));
+    let value = HSTRING::from("DisplayName");
+    let mut bytes = 0;
+    // SAFETY: both strings are terminated; the first call queries the size.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            &key,
+            &value,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut bytes),
+        )
+    };
+    if result == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if result.0 != 0 {
+        return Err(result.0);
+    }
+    if !(2..=65_536).contains(&bytes) || bytes % 2 != 0 {
+        return Err(ERROR_INVALID_DATA.0);
+    }
+    let mut data = vec![0u16; bytes as usize / 2];
+    // SAFETY: `bytes` is the exact capacity of the initialized buffer.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            &key,
+            &value,
+            RRF_RT_REG_SZ,
+            None,
+            Some(data.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if result == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if result.0 != 0 {
+        return Err(result.0);
+    }
+    let units = data
+        .get(..(bytes as usize / 2))
+        .ok_or(ERROR_INVALID_DATA.0)?;
+    let text = units.strip_suffix(&[0]).ok_or(ERROR_INVALID_DATA.0)?;
+    if bytes % 2 != 0 || text.contains(&0) {
+        return Err(ERROR_INVALID_DATA.0);
+    }
+    String::from_utf16(text)
+        .map(Some)
+        .map_err(|_| ERROR_INVALID_DATA.0)
 }
 
 /// Resolve a filesystem path to its WinRT folder object, waiting for the
@@ -752,6 +973,47 @@ mod tests {
             })
             .join()
             .unwrap_or_else(|_| panic!("MTA lifetime {lifetime} panicked"));
+        }
+    }
+    #[test]
+    fn prepared_registration_advertises_the_sync_status_property() {
+        let directory = tempfile::tempdir().unwrap();
+        let request = RegistrationRequest {
+            id: "HFDrive!S-1-5-21-1-2-3-1001!custom-state".to_owned(),
+            path: directory.path().to_path_buf(),
+            provider_guid: Uuid::new_v4(),
+            display: RootDisplay {
+                display_name: "HF Drive custom state test".to_owned(),
+                icon_resource: crate::cfapi::registration::ICON_RESOURCE.to_owned(),
+                version: "0.1.0".to_owned(),
+                allow_pinning: true,
+            },
+            policy: crate::cfapi::registration::SYNC_POLICY,
+        };
+        let prepared = prepare(&request).unwrap();
+        let definitions = prepared
+            .info
+            .StorageProviderItemPropertyDefinitions()
+            .unwrap();
+        assert_eq!(definitions.Size().unwrap(), 1);
+        let definition = definitions.GetAt(0).unwrap();
+        assert_eq!(definition.Id().unwrap(), SYNC_STATUS_PROPERTY_ID);
+        assert_eq!(
+            definition.DisplayNameResource().unwrap().to_string_lossy(),
+            SYNC_STATUS_PROPERTY_NAME
+        );
+    }
+    #[test]
+    fn absent_record_codes_cover_normalized_hresults() {
+        for code in [2, 33, 161, 1168] {
+            assert!(record_absent(code), "normalized absence code {code}");
+        }
+        for raw in [0x8007_0002u32, 0x8007_0021, 0x8007_00A1] {
+            let error = windows::core::Error::from_hresult(windows::core::HRESULT(raw as _));
+            assert!(
+                record_absent(crate::ffi::error_code(&error)),
+                "raw absence HRESULT {raw:#x}"
+            );
         }
     }
 }

@@ -57,15 +57,34 @@ const REVIEWED_INPUTS: [&str; 18] = [
     "entries",
 ];
 
+pub(crate) struct ConnectRegistryFinalization {
+    pub(crate) setup_id: SetupId,
+    pub(crate) replay: bool,
+    pub(crate) preview_id: SetupId,
+    pub(crate) root_path: std::path::PathBuf,
+    pub(crate) mode: StoredMode,
+    pub(crate) evidence_generation: u64,
+    pub(crate) probed_credential: Option<hfdrive_state::CredentialRef>,
+}
+
 impl Provider {
     pub(crate) async fn connect(
         &self,
         profile: &hfdrive_auth::AccountProfile,
         request: wire::ConnectRequest,
+        evidence: crate::storage::ReservationEvidence,
     ) -> Result<wire::ConnectResult, wire::ProtocolError> {
         // This is the account reserved by the IPC operation, not a fresh
         // capture of whichever interactive session happens to be current now.
         self.require_active_account(profile.account_key)?;
+        // The activation revision captured with the request's reservation is
+        // pinned from **entry**: every later boundary — the registry
+        // finalization, the public visibility persistence, the attachment and
+        // the publication/release — requires it alongside its own
+        // permit-scoped admission, so a same-account re-login during any wait
+        // makes the request obsolete before it leaves a finalized row,
+        // installs a runtime or releases one.
+        let activation_pin = evidence.activation_revision;
         let preview_id = SetupId::from_uuid(request.preview_id)
             .map_err(|_| invalid("A nonzero preview identifier is required"))?;
         let operation_id = OperationId::from_uuid(request.operation_id)
@@ -75,6 +94,13 @@ impl Provider {
         let setup = self.find_preview(profile.account_key, preview_id).await?;
         let setup_id = setup.setup_id;
         let connection = setup.connection_id;
+        // The disconnect marker revision was captured with the request's
+        // **original target reservation** — before the preview lookup, the
+        // root admission, the registry finalization and the installation
+        // gate — and is carried unchanged: a Disconnect landing in any of
+        // those waits carries a newer revision and wins there; this request
+        // never reads a fresh revision after waiting.
+        let admitted_marker = evidence.marker_revision;
         let mut accepted = setup.preview_json.clone().ok_or_else(|| {
             error(
                 wire::ProtocolErrorCode::NotFound,
@@ -278,12 +304,7 @@ impl Provider {
         // Public visibility is verified, before inventory/control reads or any
         // later planning failure can abandon that observation.
         let live = self
-            .read_live_namespace(
-                profile,
-                &setup,
-                registered,
-                accepted_visibility_revision,
-            )
+            .read_live_namespace(profile, &setup, registered, accepted_visibility_revision, activation_pin)
             .await?;
         if let Some(installed) = live.installed_visibility_revision {
             accepted_visibility_revision = installed;
@@ -378,12 +399,7 @@ impl Provider {
                 // confirmation still lands on that identity.
                 let dispatched = self
                     .state
-                    .dispatch_setup_binding(
-                        setup_id,
-                        preview_id,
-                        evidence_generation,
-                        operation_id,
-                    )
+                    .dispatch_setup_binding(setup_id, preview_id, evidence_generation, operation_id)
                     .await
                     .map_err(crate::operations::state_error)?;
                 if dispatched.is_none() {
@@ -404,11 +420,7 @@ impl Provider {
                     .await
                 {
                     self.state
-                        .settle_setup_binding_create(
-                            setup_id,
-                            operation_id,
-                            proven_noncreation,
-                        )
+                        .settle_setup_binding_create(setup_id, operation_id, proven_noncreation)
                         .await
                         .map_err(crate::operations::state_error)?;
                     return Err(failure);
@@ -482,17 +494,21 @@ impl Provider {
         let _engine_account = self
             .ensure_engine_account(engine, profile.account_key)
             .await?;
-        self.finalize_connect_registry_probed(
+        self.require_activation_pin(activation_pin)?;
+        self.finalize_connect_registry(
             profile.account_key,
-            setup_id,
-            replay,
-            preview_id,
-            root.clone(),
-            stored_mode,
-            evidence_generation,
-            probed_credential,
+            ConnectRegistryFinalization {
+                setup_id,
+                replay,
+                preview_id,
+                root_path: root.clone(),
+                mode: stored_mode,
+                evidence_generation,
+                probed_credential,
+            },
         )
         .await?;
+        self.require_activation_pin(activation_pin)?;
         let record = self
             .state
             .reconcile_connections()
@@ -535,8 +551,21 @@ impl Provider {
         self.require_active_account(profile.account_key)?;
         let (_activation, admission) = self.admit_account_commit(profile.account_key).await?;
         let account_key = profile.account_key;
+        let guard = admission.registration_guard(account_key, self.session_source());
+        // The guard also pins the activation revision captured with the
+        // reservation: a same-account re-login during any of the waits
+        // advances it and the request becomes obsolete before it installs,
+        // persists visibility or releases a runtime under a freshly captured
+        // revision.
+        let guard = evidence.pin_activation(&guard, self.auth.clone());
+        // The marker revision captured with the target reservation is carried
+        // unchanged here; the engine clears it under the lifecycle lock
+        // immediately before the runtime is published, and only at that exact
+        // revision: a marker a newer Disconnect rewrote wins and the
+        // provisional runtime is drained instead of published.
+        let release_guard = guard.clone();
         let connected = engine
-            .connect(
+            .connect_with_marker(
                 crate::sync::ConnectionConfig {
                     connection_id: connection,
                     workspace: record.binding.workspace_id,
@@ -566,12 +595,24 @@ impl Provider {
                         Err(crate::sync::EngineError::AccountChanged)
                     }
                 },
+                guard,
+                admitted_marker,
             )
             .await;
         // Installation's registration fence must not be held into the later
         // visibility persistence, which acquires its own admission permit.
         drop(_activation);
         connected.map_err(engine_failure)?;
+        // The explicit Connect admitted the pre-existing disconnect marker;
+        // a marker written by a **newer** Disconnect during this request wins
+        // here — the provisional runtime is left to that Disconnect's own
+        // teardown and the request reports the conflict.
+        if engine.is_disconnected(connection) {
+            return Err(error(
+                wire::ProtocolErrorCode::Conflict,
+                "the connection was disconnected while the connect was running",
+            ));
+        }
 
         // ---- The explicit initialization, then — and only then — resume ----
         if plan.initialize_head {
@@ -609,6 +650,7 @@ impl Provider {
                 accepted_visibility_revision,
                 request.accept_public_history,
             )),
+            &release_guard,
         )
         .await
     }
@@ -617,40 +659,41 @@ impl Provider {
     /// account's engine-admission lease. The post-lease check is deliberately
     /// at the durable effect: an A→B switch during lease acquisition or at this
     /// boundary rejects the request before changing A's setup or connection.
+    /// The current activation revision: test and evidence capture read it
+    /// without exposing the auth manager.
+    #[cfg(test)]
+    pub(crate) fn activation_revision(&self) -> u64 {
+        self.auth.activation_revision()
+    }
+
+    /// Requires the activation revision captured with the request's
+    /// reservation: a same-account re-login during any wait advances it and
+    /// makes the request obsolete at this boundary.
+    fn require_activation_pin(&self, expected: u64) -> Result<(), wire::ProtocolError> {
+        if self.auth.activation_revision() == expected {
+            Ok(())
+        } else {
+            Err(error(
+                wire::ProtocolErrorCode::Conflict,
+                "the active account changed while the request was running; retry from the active account",
+            ))
+        }
+    }
+
     pub(crate) async fn finalize_connect_registry(
         &self,
         account_key: hfdrive_core::ids::AccountKey,
-        setup_id: SetupId,
-        replay: bool,
-        preview_id: SetupId,
-        root_path: std::path::PathBuf,
-        mode: StoredMode,
-        evidence_generation: u64,
+        finalization: ConnectRegistryFinalization,
     ) -> Result<(), wire::ProtocolError> {
-        self.finalize_connect_registry_probed(
-            account_key,
+        let ConnectRegistryFinalization {
             setup_id,
             replay,
             preview_id,
             root_path,
             mode,
             evidence_generation,
-            None,
-        )
-        .await
-    }
-
-    async fn finalize_connect_registry_probed(
-        &self,
-        account_key: hfdrive_core::ids::AccountKey,
-        setup_id: SetupId,
-        replay: bool,
-        preview_id: SetupId,
-        root_path: std::path::PathBuf,
-        mode: StoredMode,
-        evidence_generation: u64,
-        probed_credential: Option<hfdrive_state::CredentialRef>,
-    ) -> Result<(), wire::ProtocolError> {
+            probed_credential,
+        } = finalization;
         #[cfg(test)]
         {
             self.hold_test_gate(&self.admission_gate).await;
@@ -811,19 +854,24 @@ impl Provider {
         account_key: hfdrive_core::ids::AccountKey,
         connection: ConnectionId,
         expected_revision: u64,
+        original: &crate::sync::registry::AdmissionGuard,
     ) -> Result<Option<u64>, wire::ProtocolError> {
         self.require_active_account(account_key)?;
         let (_activation, admission) = self.admit_account_commit(account_key).await?;
+        // The worker predicate carries the request's own admission: the
+        // verification-time Public observation is persisted under the
+        // admission the repair was authorized for, never a newer one.
+        let write_guard = original.clone();
         let worker_admission = admission.clone();
         let (installed_revision, _, quiesce_revision) = self
             .state
             .record_connected_visibility_if(connection, true, expected_revision, false, move || {
-                worker_admission.is_current()
+                worker_admission.is_current() && write_guard.is_admitted()
             })
             .await
             .map_err(crate::operations::state_error)?;
         self.require_active_account(account_key)?;
-        if !admission.is_current() {
+        if !admission.is_current() || !original.is_admitted() {
             return Err(error(
                 wire::ProtocolErrorCode::Conflict,
                 "The active account changed while the public visibility observation was being persisted",
@@ -842,8 +890,7 @@ impl Provider {
                     let (record, observed_release_revision) = account
                         .get_connection_for_runtime_release(connection)
                         .await?;
-                    let mut record =
-                        record.ok_or(crate::sync::EngineError::UnknownConnection)?;
+                    let mut record = record.ok_or(crate::sync::EngineError::UnknownConnection)?;
                     let release = hfdrive_state::acquire_runtime_release_permit().await;
                     if hfdrive_state::runtime_release_revision() != observed_release_revision {
                         record = account
@@ -880,12 +927,14 @@ impl Provider {
     /// lease is dropped before `connection_status` is measured, so the status
     /// residency walk can never block an unrelated Pause or SignOut behind
     /// the engine lease.
+    #[cfg(test)]
     pub(crate) async fn release_installed_connection(
         &self,
         account_key: hfdrive_core::ids::AccountKey,
         engine_account: tokio::sync::MutexGuard<'_, Option<hfdrive_core::ids::AccountKey>>,
         connection: ConnectionId,
         capability_evidence: Option<wire::ProbeStorageResult>,
+        original: &crate::sync::registry::AdmissionGuard,
     ) -> Result<wire::ConnectResult, wire::ProtocolError> {
         self.release_installed_connection_with_visibility(
             account_key,
@@ -893,10 +942,12 @@ impl Provider {
             connection,
             capability_evidence,
             None,
+            original,
         )
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn release_installed_connection_with_visibility(
         &self,
         account_key: hfdrive_core::ids::AccountKey,
@@ -904,6 +955,7 @@ impl Provider {
         connection: ConnectionId,
         capability_evidence: Option<wire::ProbeStorageResult>,
         replay_visibility: Option<bool>,
+        original: &crate::sync::registry::AdmissionGuard,
     ) -> Result<wire::ConnectResult, wire::ProtocolError> {
         let replay_visibility = match replay_visibility {
             Some(public) => {
@@ -934,6 +986,7 @@ impl Provider {
             connection,
             capability_evidence,
             replay_visibility,
+            original,
         )
         .await
     }
@@ -949,6 +1002,7 @@ impl Provider {
         connection: ConnectionId,
         capability_evidence: Option<wire::ProbeStorageResult>,
         replay_visibility: Option<(bool, u64, bool)>,
+        original: &crate::sync::registry::AdmissionGuard,
     ) -> Result<wire::ConnectResult, wire::ProtocolError> {
         let engine = self
             .engine
@@ -969,6 +1023,10 @@ impl Provider {
         )) = replay_visibility
         {
             let (_activation, admission) = self.admit_account_commit(account_key).await?;
+            // The visibility worker predicate carries the request's own
+            // admission: a same-account login after installation can never
+            // commit the consent this release already rejected.
+            let visibility_guard = original.clone();
             let recorded = self
                 .state
                 .record_connected_visibility_if(
@@ -976,7 +1034,7 @@ impl Provider {
                     public,
                     expected_revision,
                     accept_public_history,
-                    move || admission.is_current(),
+                    move || admission.is_current() && visibility_guard.is_admitted(),
                 )
                 .await
                 .map_err(crate::operations::state_error)?;
@@ -1011,8 +1069,18 @@ impl Provider {
         if pause_committed {
             engine
                 .pause_guarded(connection, || {
+                    // The closure runs under the engine's lifecycle lock,
+                    // immediately before the synchronous pause, and ends with
+                    // the request's own admission (which reads the revision
+                    // last): a same-account login while this request waited
+                    // can never let a stale Connect pause the runtime and
+                    // report success.
                     self.require_active_account(account_key)
-                        .map_err(|_| crate::sync::EngineError::AccountChanged)
+                        .map_err(|_| crate::sync::EngineError::AccountChanged)?;
+                    if !original.is_admitted() {
+                        return Err(crate::sync::EngineError::AccountChanged);
+                    }
+                    Ok(())
                 })
                 .await
                 .map_err(engine_failure)?;
@@ -1022,6 +1090,7 @@ impl Provider {
                 account_key,
                 connection,
                 accepted_release_revision,
+                original,
             )
             .await?;
         }
@@ -1041,6 +1110,7 @@ impl Provider {
         setup: &hfdrive_state::SetupRecord,
         registered: bool,
         expected_visibility_revision: u64,
+        activation_pin: u64,
     ) -> Result<LiveNamespace, wire::ProtocolError> {
         let cancel = &self.operations.cancellation;
         let control = self.native_control(profile.account_key);
@@ -1055,10 +1125,18 @@ impl Provider {
         };
         let installed_visibility_revision = if registered && visibility == wire::Visibility::Public
         {
+            // The visibility boundary requires the reservation's activation
+            // pin alongside the setup-time admission.
+            self.require_activation_pin(activation_pin)?;
+            let visibility_auth = self.auth.clone();
+            let visibility_guard = crate::sync::registry::AdmissionGuard::new(move || {
+                visibility_auth.activation_revision() == activation_pin
+            });
             self.persist_refused_public_observation(
                 profile.account_key,
                 setup.connection_id,
                 expected_visibility_revision,
+                &visibility_guard,
             )
             .await?
         } else {
@@ -1151,7 +1229,7 @@ impl Provider {
         }
     }
 
-    async fn find_preview(
+    pub(crate) async fn find_preview(
         &self,
         account: hfdrive_core::ids::AccountKey,
         preview_id: SetupId,

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::watch;
 
-use crate::sync::{RuntimeState, WatchFailure};
+use crate::sync::{HealthError, RuntimeState, WatchFailure};
 use crate::{Provider, StatusPublication, operations::error};
 
 #[derive(Clone, Copy)]
@@ -238,7 +238,9 @@ struct ProjectionDecision {
     capability: wire::CapabilityState,
     baseline: hfdrive_state::PublicationBaseline,
     watch: Option<WatchFailure>,
-    work_error: Option<String>,
+    /// The standing health error: a recorded failure or the pending-evidence
+    /// state of an unstarted inventory, projected by its own class.
+    work_error: Option<HealthError>,
     /// The exact manual removal instructions still awaiting settlement,
     /// re-read from the durable pending transitions on every projection.
     manual: Vec<String>,
@@ -258,7 +260,7 @@ impl ProjectionDecision {
                 &self.baseline,
                 counts,
                 self.watch,
-                self.work_error.as_deref(),
+                self.work_error.as_ref(),
             ),
             &self.manual,
         )
@@ -308,6 +310,7 @@ struct ProjectedConnection {
 }
 
 impl ProjectedConnection {
+    #[cfg(test)]
     fn merge_control(self, control: PublishedControl) -> wire::ConnectionStatus {
         self.merge_control_with_evidence(control).0
     }
@@ -377,7 +380,14 @@ impl ProjectedConnection {
         status.applied_commit = decision.baseline.applied_commit.map(|id| *id.as_uuid());
         status.observed_generation = observed_generation;
         let mut last_error = projection.last_error.clone();
-        if !aggregates_complete {
+        // The counter caveat is appended exactly once: a projection that
+        // already carries it (the cold-resume pending-discovery projection)
+        // must not show it twice.
+        if !aggregates_complete
+            && !last_error
+                .as_ref()
+                .is_some_and(|error| error.message.contains(COUNTS_EVIDENCE))
+        {
             add_evidence_error(&mut last_error, COUNTS_EVIDENCE);
         }
         if !residency_known {
@@ -589,12 +599,11 @@ impl Provider {
                 Err(scan_error) => {
                     {
                         let mut publication = self.lock_status_publication();
-                        if let Some(cached) = publication.evidence.get_mut(&connection) {
-                            if cached.account_key == Some(account_key)
-                                && cached.inflight_revision == revision
-                            {
-                                cached.inflight_revision = 0;
-                            }
+                        if let Some(cached) = publication.evidence.get_mut(&connection)
+                            && cached.account_key == Some(account_key)
+                            && cached.inflight_revision == revision
+                        {
+                            cached.inflight_revision = 0;
                         }
                     }
                     if self.scan_account_changed(account_generation, account_key) {
@@ -1805,7 +1814,7 @@ impl Provider {
                 wire::ProtocolErrorCode::LocalRootInvalid,
                 "The local folder or volume is unavailable; restore it to resume synchronization",
             ),
-            decision.work_error.as_deref(),
+            decision.work_error.as_ref(),
             decision.watch,
         );
         let projection = if root_available {
@@ -1828,7 +1837,14 @@ impl Provider {
         next_evidence.visibility_observation_revision = visibility_observation_revision;
         let state = projection.state;
         let mut last_error = projection.last_error.clone();
-        if !aggregates_complete {
+        // The counter caveat is appended exactly once: a projection that
+        // already carries it (the cold-resume pending-discovery projection)
+        // must not show it twice.
+        if !aggregates_complete
+            && !last_error
+                .as_ref()
+                .is_some_and(|error| error.message.contains(COUNTS_EVIDENCE))
+        {
             add_evidence_error(&mut last_error, COUNTS_EVIDENCE);
         }
         if !residency_known {
@@ -2360,22 +2376,26 @@ fn add_evidence_error(last_error: &mut Option<wire::ErrorObject>, evidence: &str
     }
 }
 
-/// Keeps runtime work and durable-watch failures visible even when conflict,
-/// pending, pause, capability, or root state supplies the primary projection.
+/// Keeps the standing health error and durable-watch failures visible even
+/// when conflict, pending, pause, capability, or root state supplies the
+/// primary projection. Recorded failures project first and keep their codes —
+/// a work failure's failure code, a durable watch failure's own — and the
+/// pending evidence of an unstarted inventory is appended last as secondary
+/// evidence, so it never displaces a real failure's code.
 fn with_work_diagnostics(
     mut projection: Projection,
-    work_error: Option<&str>,
+    work_error: Option<&HealthError>,
     watch: Option<WatchFailure>,
 ) -> Projection {
-    if let Some(message) = work_error {
+    if let Some(error) = work_error.filter(|error| error.is_failure()) {
         if projection.last_error.is_none() {
             projection.last_error = Some(wire::ErrorObject {
                 code: wire::ProtocolErrorCode::Timeout,
-                message: message.to_owned(),
+                message: error.message().to_owned(),
                 retry_after_ms: None,
             });
         } else {
-            add_evidence_error(&mut projection.last_error, message);
+            add_evidence_error(&mut projection.last_error, error.message());
         }
     }
     if matches!(watch, Some(WatchFailure::Persistence)) {
@@ -2390,6 +2410,17 @@ fn with_work_diagnostics(
                 &mut projection.last_error,
                 WatchFailure::Persistence.describe(),
             );
+        }
+    }
+    if let Some(error) = work_error.filter(|error| !error.is_failure()) {
+        if projection.last_error.is_none() {
+            projection.last_error = Some(wire::ErrorObject {
+                code: wire::ProtocolErrorCode::Busy,
+                message: error.message().to_owned(),
+                retry_after_ms: None,
+            });
+        } else {
+            add_evidence_error(&mut projection.last_error, error.message());
         }
     }
     projection
@@ -2528,6 +2559,15 @@ fn baseline_reconciled(baseline: &hfdrive_state::PublicationBaseline) -> bool {
 /// failure projects `UpToDate`. A stream-only watch issue is deliberately not
 /// folded in: the independent HEAD poll keeps reconciling and a proven
 /// healthy reconciliation is never erased by the event feed's condition.
+///
+/// The standing health error is projected by its class: a recorded failure
+/// keeps the failure path and its code, while the pending evidence of an
+/// unstarted inventory never does — it is unknown evidence, gated off
+/// `UpToDate`, carried on the legacy `PendingUpload` state with the typed
+/// `Busy` inventory-unstarted diagnostic naming it (surfaces render "pending
+/// discovery" from that evidence), never as a false `Offline`/`Timeout`
+/// failure before any listing ran. A recorded durable watch failure always
+/// outranks that pending evidence.
 fn decide_projection(
     runtime: RuntimeState,
     paused: bool,
@@ -2535,7 +2575,7 @@ fn decide_projection(
     baseline: &hfdrive_state::PublicationBaseline,
     counts: WorkCounts,
     watch: Option<WatchFailure>,
-    work_error: Option<&str>,
+    work_error: Option<&HealthError>,
 ) -> Projection {
     if !runtime.is_active() {
         let code = match runtime {
@@ -2557,7 +2597,9 @@ fn decide_projection(
             watch,
         );
     }
-    if work_error.is_some() && (!counts.complete || counts.conflict_files == 0) {
+    if work_error.is_some_and(HealthError::is_failure)
+        && (!counts.complete || counts.conflict_files == 0)
+    {
         // A completed conflict count is more specific, actionable state than a
         // recorded work error. Incomplete counts stay on the error path because
         // their last-known conflict total may be stale.
@@ -2581,9 +2623,29 @@ fn decide_projection(
                 WatchFailure::Persistence.describe(),
             );
         }
-        return Projection::offline(
-            wire::ProtocolErrorCode::Busy,
-            "Connection work or storage counters could not be refreshed; last known aggregates are retained",
+        if let Some(pending) = work_error.filter(|error| !error.is_failure()) {
+            // Cold resume or an incomplete walk: no counter read failed — the
+            // aggregates are simply not measured yet, or the remote tree is
+            // only partially known. Keep the pending-evidence projection and
+            // append the counter caveat as secondary evidence.
+            let mut last_error = Some(wire::ErrorObject {
+                code: wire::ProtocolErrorCode::Busy,
+                message: pending.message().to_owned(),
+                retry_after_ms: None,
+            });
+            add_evidence_error(&mut last_error, COUNTS_EVIDENCE);
+            return Projection {
+                state: wire::ConnectionState::PendingUpload,
+                last_error,
+            };
+        }
+        return with_work_diagnostics(
+            Projection::offline(
+                wire::ProtocolErrorCode::Busy,
+                "Connection work or storage counters could not be refreshed; last known aggregates are retained",
+            ),
+            work_error,
+            watch,
         );
     }
     if counts.conflict_files > 0 {
@@ -2600,6 +2662,27 @@ fn decide_projection(
             watch,
         );
     }
+    if matches!(watch, Some(WatchFailure::Persistence)) {
+        // A recorded durable watch failure outranks every pending-evidence
+        // projection and keeps its own code.
+        return Projection::offline(
+            wire::ProtocolErrorCode::Internal,
+            WatchFailure::Persistence.describe(),
+        );
+    }
+    if let Some(pending) = work_error.filter(|error| !error.is_failure()) {
+        // No remote listing has been observed yet, or the walk is incomplete:
+        // the remote tree is unknown, not failed. Keep the legacy
+        // `PendingUpload` state and carry the truthful pending message.
+        return Projection {
+            state: wire::ConnectionState::PendingUpload,
+            last_error: Some(wire::ErrorObject {
+                code: wire::ProtocolErrorCode::Busy,
+                message: pending.message().to_owned(),
+                retry_after_ms: None,
+            }),
+        };
+    }
     if !baseline_reconciled(baseline) {
         return with_work_diagnostics(
             Projection::offline(
@@ -2608,12 +2691,6 @@ fn decide_projection(
             ),
             work_error,
             watch,
-        );
-    }
-    if matches!(watch, Some(WatchFailure::Persistence)) {
-        return Projection::offline(
-            wire::ProtocolErrorCode::Internal,
-            WatchFailure::Persistence.describe(),
         );
     }
     if !counts.current {
@@ -3272,12 +3349,188 @@ mod tests {
             &reconciled(),
             clean(),
             None,
-            Some("the round failed and was recorded"),
+            Some(&HealthError::Work(
+                "the round failed and was recorded".to_owned(),
+            )),
         );
         assert_eq!(projection.state, wire::ConnectionState::Offline);
         let message = projection.last_error.expect("explanation");
         assert_eq!(message.message, "the round failed and was recorded");
         assert_eq!(message.code, wire::ProtocolErrorCode::Timeout);
+    }
+
+    /// An unstarted inventory is unknown evidence, never a recorded failure:
+    /// before any listing ran there is nothing to report as `Offline`/
+    /// `Timeout`. The projection stays inside the legacy wire vocabulary —
+    /// `PendingUpload`, spelled `pending_upload`, for old decoders — while the
+    /// typed `Busy` inventory-unstarted diagnostic carries the "pending
+    /// discovery" meaning, the missing remote evidence still gates
+    /// `UpToDate`, and a recorded durable watch failure keeps its own code
+    /// ahead of that pending evidence.
+    #[test]
+    fn unstarted_inventory_projects_the_legacy_pending_state_with_the_busy_diagnostic() {
+        let projection = decide_projection(
+            RuntimeState::Active,
+            false,
+            wire::CapabilityState::Writable,
+            &reconciled(),
+            clean(),
+            None,
+            Some(&HealthError::InventoryUnstarted),
+        );
+        assert_ne!(projection.state, wire::ConnectionState::UpToDate);
+        assert_eq!(projection.state, wire::ConnectionState::PendingUpload);
+        // Old decoders stay valid: the wire spelling is a pre-existing value.
+        assert_eq!(
+            serde_json::to_value(projection.state).unwrap(),
+            serde_json::json!("pending_upload"),
+        );
+        let error = projection.last_error.expect("unknown evidence is named");
+        assert_eq!(error.code, wire::ProtocolErrorCode::Busy);
+        assert_eq!(error.message, HealthError::INVENTORY_UNSTARTED);
+
+        // A recorded work failure keeps the failure pairing: only the
+        // unstarted inventory is projected as pending evidence.
+        let failure = decide_projection(
+            RuntimeState::Active,
+            false,
+            wire::CapabilityState::Writable,
+            &reconciled(),
+            clean(),
+            None,
+            Some(&HealthError::Work(
+                "the round failed and was recorded".to_owned(),
+            )),
+        );
+        assert_eq!(failure.state, wire::ConnectionState::Offline);
+        let error = failure.last_error.expect("the failure is named");
+        assert_eq!(error.code, wire::ProtocolErrorCode::Timeout);
+
+        // Pending local work stays the primary, actionable projection with
+        // the pending evidence kept visible beside it.
+        let pending = decide_projection(
+            RuntimeState::Active,
+            false,
+            wire::CapabilityState::Writable,
+            &reconciled(),
+            WorkCounts {
+                pending_files: 1,
+                dirty_files: 0,
+                conflict_files: 0,
+                complete: true,
+                current: true,
+            },
+            None,
+            Some(&HealthError::InventoryUnstarted),
+        );
+        assert_eq!(pending.state, wire::ConnectionState::PendingUpload);
+        let error = pending
+            .last_error
+            .expect("the unknown evidence stays visible");
+        assert_eq!(error.code, wire::ProtocolErrorCode::Busy);
+        assert!(
+            error.message.contains(HealthError::INVENTORY_UNSTARTED),
+            "{}",
+            error.message
+        );
+
+        // A recorded durable watch failure never loses its code to the
+        // unstarted inventory: it projects first and the pending evidence is
+        // appended as secondary evidence.
+        let watched = decide_projection(
+            RuntimeState::Active,
+            true,
+            wire::CapabilityState::Writable,
+            &reconciled(),
+            clean(),
+            Some(WatchFailure::Persistence),
+            Some(&HealthError::InventoryUnstarted),
+        );
+        assert_eq!(watched.state, wire::ConnectionState::WriteSyncPaused);
+        let error = watched
+            .last_error
+            .expect("the watch failure and the pending evidence");
+        assert_eq!(error.code, wire::ProtocolErrorCode::Internal);
+        assert!(
+            error.message.contains(WatchFailure::Persistence.describe()),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains(HealthError::INVENTORY_UNSTARTED),
+            "{}",
+            error.message
+        );
+
+        // Cold resume: aggregates are unmeasured but no counter read failed.
+        // Unmeasured counters never bury the unstarted inventory behind an
+        // `Offline` projection: the pending-discovery projection stands with
+        // the counter caveat appended as secondary evidence.
+        let cold = decide_projection(
+            RuntimeState::Active,
+            false,
+            wire::CapabilityState::Writable,
+            &reconciled(),
+            WorkCounts {
+                pending_files: 0,
+                dirty_files: 0,
+                conflict_files: 0,
+                complete: false,
+                current: false,
+            },
+            None,
+            Some(&HealthError::InventoryUnstarted),
+        );
+        assert_eq!(cold.state, wire::ConnectionState::PendingUpload);
+        let error = cold.last_error.expect("unstarted with the counter caveat");
+        assert_eq!(error.code, wire::ProtocolErrorCode::Busy);
+        assert!(
+            error.message.starts_with(HealthError::INVENTORY_UNSTARTED),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains(COUNTS_EVIDENCE), "{}", error.message);
+
+        // A real durable watch failure still outranks that projection, even
+        // with unmeasured counters.
+        let cold_watched = decide_projection(
+            RuntimeState::Active,
+            false,
+            wire::CapabilityState::Writable,
+            &reconciled(),
+            WorkCounts {
+                pending_files: 0,
+                dirty_files: 0,
+                conflict_files: 0,
+                complete: false,
+                current: false,
+            },
+            Some(WatchFailure::Persistence),
+            Some(&HealthError::InventoryUnstarted),
+        );
+        assert_eq!(cold_watched.state, wire::ConnectionState::Offline);
+        let error = cold_watched.last_error.expect("the watch failure");
+        assert_eq!(error.code, wire::ProtocolErrorCode::Internal);
+
+        // An unstarted inventory is never displayed `Offline`, even while the
+        // baseline is still unreconciled: the legacy pending state with the
+        // inventory-unstarted diagnostic covers both unknowns and readiness
+        // stays gated.
+        let fresh = decide_projection(
+            RuntimeState::Active,
+            false,
+            wire::CapabilityState::Writable,
+            &baseline(None, None),
+            clean(),
+            None,
+            Some(&HealthError::InventoryUnstarted),
+        );
+        assert_eq!(fresh.state, wire::ConnectionState::PendingUpload);
+        assert!(
+            fresh
+                .last_error
+                .is_some_and(|error| error.message == HealthError::INVENTORY_UNSTARTED),
+        );
     }
 
     #[test]
@@ -3295,7 +3548,9 @@ mod tests {
                 current: true,
             },
             Some(WatchFailure::Persistence),
-            Some("the publication round failed"),
+            Some(&HealthError::Work(
+                "the publication round failed".to_owned(),
+            )),
         );
         assert_eq!(projection.state, ConnectionState::Conflict);
         let error = projection.last_error.expect("both independent diagnostics");
@@ -3365,7 +3620,9 @@ mod tests {
             &reconciled(),
             clean(),
             None,
-            Some("the round failed and was recorded"),
+            Some(&HealthError::Work(
+                "the round failed and was recorded".to_owned(),
+            )),
         );
         assert_eq!(projection.state, wire::ConnectionState::WriteSyncPaused);
         assert_ne!(projection.state, wire::ConnectionState::UpToDate);
@@ -3397,7 +3654,9 @@ mod tests {
             &reconciled(),
             clean(),
             None,
-            Some("the round failed and was recorded"),
+            Some(&HealthError::Work(
+                "the round failed and was recorded".to_owned(),
+            )),
         );
         assert_eq!(inactive.state, wire::ConnectionState::Offline);
     }
@@ -3478,16 +3737,26 @@ mod tests {
         assert!(settled.last_error.is_none());
     }
 
+    struct AgreementSpec<'a> {
+        path: &'a str,
+        kind: hfdrive_core::path_agreement::TransitionKind,
+        desired: hfdrive_core::path_agreement::DesiredState,
+        pending: Option<Option<String>>,
+    }
+
     fn agreement_row(
         connection: ConnectionId,
         workspace: hfdrive_core::ids::WorkspaceId,
         root_item: hfdrive_core::ids::ItemId,
         revision: u64,
-        path: &str,
-        kind: TransitionKind,
-        desired: DesiredState,
-        pending: Option<Option<String>>,
+        spec: AgreementSpec<'_>,
     ) -> hfdrive_state::PathAgreementRow {
+        let AgreementSpec {
+            path,
+            kind,
+            desired,
+            pending,
+        } = spec;
         use hfdrive_core::path_agreement::{
             AgreedDeletion, AgreedState, AgreementBinding, PathAgreement, PendingTransition,
             TransitionEvidence,
@@ -3544,10 +3813,12 @@ mod tests {
             workspace,
             root_item,
             revision,
-            "docs/gone.txt",
-            TransitionKind::Delete,
-            DesiredState::Deleted,
-            manual_action.map(Some),
+            AgreementSpec {
+                path: "docs/gone.txt",
+                kind: TransitionKind::Delete,
+                desired: DesiredState::Deleted,
+                pending: manual_action.map(Some),
+            },
         )
     }
 
@@ -3562,13 +3833,15 @@ mod tests {
             workspace,
             root_item,
             1,
-            &format!("docs/automatic-{index}.txt"),
-            TransitionKind::Publish,
-            DesiredState::Content {
-                size: 0,
-                sha256: hfdrive_core::storage::Sha256Digest::of(b""),
+            AgreementSpec {
+                path: &format!("docs/automatic-{index}.txt"),
+                kind: TransitionKind::Publish,
+                desired: DesiredState::Content {
+                    size: 0,
+                    sha256: hfdrive_core::storage::Sha256Digest::of(b""),
+                },
+                pending: Some(None),
             },
-            Some(None),
         )
     }
 
@@ -3586,12 +3859,14 @@ mod tests {
             fixture.workspace,
             fixture.root_item,
             1,
-            &long,
-            TransitionKind::Delete,
-            DesiredState::Deleted,
-            Some(Some(
-                crate::sync::ordinary_work::MANUAL_DELETE_PATH.to_owned(),
-            )),
+            AgreementSpec {
+                path: &long,
+                kind: TransitionKind::Delete,
+                desired: DesiredState::Deleted,
+                pending: Some(Some(
+                    crate::sync::ordinary_work::MANUAL_DELETE_PATH.to_owned(),
+                )),
+            },
         );
         fixture.account.insert_path_agreement(delete).await.unwrap();
         let rename = agreement_row(
@@ -3599,14 +3874,16 @@ mod tests {
             fixture.workspace,
             fixture.root_item,
             1,
-            &renamed,
-            TransitionKind::RenameCleanup,
-            DesiredState::RenameCleanup {
-                destination: hfdrive_core::storage::OrdinaryPath::new(long.clone()).unwrap(),
+            AgreementSpec {
+                path: &renamed,
+                kind: TransitionKind::RenameCleanup,
+                desired: DesiredState::RenameCleanup {
+                    destination: hfdrive_core::storage::OrdinaryPath::new(long.clone()).unwrap(),
+                },
+                pending: Some(Some(
+                    crate::sync::ordinary_work::MANUAL_REMOVE_OLD_NAME.to_owned(),
+                )),
             },
-            Some(Some(
-                crate::sync::ordinary_work::MANUAL_REMOVE_OLD_NAME.to_owned(),
-            )),
         );
         fixture.account.insert_path_agreement(rename).await.unwrap();
 

@@ -60,7 +60,7 @@ impl SecuredDacl {
         };
         let acl_bytes = 8usize + ace_bytes(user_len) + ace_bytes(system_len) + 8;
         // Vec<u32> guarantees the DWORD alignment an ACL requires.
-        let mut acl_words = vec![0u32; (acl_bytes + 3) / 4];
+        let mut acl_words = vec![0u32; acl_bytes.div_ceil(4)];
         let acl_ptr = acl_words.as_mut_ptr() as *mut ACL;
         let flags = if inheritable {
             ACE_FLAGS(CONTAINER_INHERIT_ACE.0 | OBJECT_INHERIT_ACE.0)

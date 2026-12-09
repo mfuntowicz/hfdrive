@@ -48,7 +48,7 @@ fn policy() -> Result<IpcPolicy, HostError> {
         if let Some(path) = option_env!("HFDRIVE_DEV_DESKTOP_PATH") {
             policy = policy.with_dev_allow_path(std::path::PathBuf::from(path));
         }
-        return Ok(policy);
+        Ok(policy)
     }
     #[cfg(not(debug_assertions))]
     Ok(policy)

@@ -40,8 +40,38 @@ pub enum AdmissionError {
     VolumeChanged,
     #[error("windows registration failed")]
     Registration,
+    #[error("the active account changed while the registration waited")]
+    AccountChanged,
+    #[error("the teardown precondition no longer holds")]
+    TeardownRefused,
     #[error("durable state failed: {0}")]
     State(#[from] hfdrive_state::StateError),
+}
+
+/// The account-admission guard one registration effect and its settings
+/// write carry. It is rechecked inside the Windows registration fence
+/// immediately before the mutation (that wait is unbounded) and inside the
+/// state worker before the settings write, so a login that advances the
+/// activation revision while a request waits can neither register a root nor
+/// write settings. A healthy adoption with identical metadata performs
+/// neither: no mutation, no write.
+#[derive(Clone)]
+pub struct AdmissionGuard(std::sync::Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl AdmissionGuard {
+    pub fn new(check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(check))
+    }
+
+    /// Unconditionally admitted: for callers with no account admission to
+    /// revalidate (tests and pure registration flows).
+    pub fn always() -> Self {
+        Self::new(|| true)
+    }
+
+    pub fn is_admitted(&self) -> bool {
+        (self.0)()
+    }
 }
 
 /// Admission evidence for one candidate connection.
@@ -103,7 +133,7 @@ fn admit_root_internal(
 }
 
 /// Durable registration identity for one connection.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegistrationRecord {
     pub sync_root_id: String,
@@ -112,16 +142,27 @@ pub struct RegistrationRecord {
     pub registered: bool,
 }
 
-/// Persists the registration identity in the account settings scope.
+/// Persists the registration identity in the account settings scope. The
+/// write is guarded inside the state worker: a request whose account
+/// admission went stale while it waited writes nothing and reports
+/// [`AdmissionError::AccountChanged`].
 pub async fn persist_registration(
     state: &AccountStore,
     connection: ConnectionId,
     record: &RegistrationRecord,
+    admitted: impl FnOnce() -> bool + Send + 'static,
 ) -> Result<(), AdmissionError> {
     let scope = format!("connection/{connection}/registration");
     let value = serde_json::to_value(record).map_err(|_| AdmissionError::Registration)?;
-    state.set_settings(scope, value, None).await?;
-    Ok(())
+    if state
+        .set_settings_if(scope, value, None, admitted)
+        .await?
+        .is_some()
+    {
+        Ok(())
+    } else {
+        Err(AdmissionError::AccountChanged)
+    }
 }
 
 /// Loads the persisted registration identity.
@@ -134,8 +175,23 @@ pub async fn load_registration(
     Ok(row.and_then(|row| serde_json::from_value(row.value_json).ok()))
 }
 
+/// The Explorer display label every registration shares: the root's own
+/// directory name. The provider build version is only ever the version —
+/// passing it as the label would overwrite the user's Explorer label whenever
+/// a repair rewrites the record.
+pub fn connection_display_name(validated: &ValidatedRoot) -> String {
+    validated
+        .final_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "HF Drive".to_owned())
+}
+
 /// Registers (or idempotently adopts) the sync root for one validated
-/// connection and persists the identity evidence.
+/// connection and persists the identity evidence. The account guard runs
+/// inside the registration fence immediately before any WinRT mutation and
+/// inside the state worker before the settings write; a healthy adoption
+/// with identical metadata performs no mutation and no write at all.
 pub async fn register_connection(
     state: &AccountStore,
     connection: ConnectionId,
@@ -143,35 +199,85 @@ pub async fn register_connection(
     user_sid: &str,
     display_name: &str,
     version: &str,
+    guard: AdmissionGuard,
 ) -> Result<RegistrationRecord, AdmissionError> {
     let id = sync_root_id(user_sid, connection).map_err(|_| AdmissionError::Registration)?;
     let info = RegistrationInfo {
         connection,
         display_name: display_name.to_owned(),
-        icon_resource: std::env::current_exe()
-            .map(|path| format!("@{{{}}},-101", path.display()))
-            .unwrap_or_else(|_| "@{hfdrive-provider.exe},-101".to_owned()),
+        // The upgrade-stable system reference: a versioned application path
+        // (a packaged provider's `WindowsApps` folder) dies on upgrade and
+        // takes the shell record and icon with it.
+        icon_resource: registration::ICON_RESOURCE.to_owned(),
         version: version.to_owned(),
     };
-    registration::register_sync_root(validated, user_sid, &info)
-        .map_err(|_| AdmissionError::Registration)?;
+    registration::register_sync_root_guarded(validated, user_sid, &info, || {
+        if guard.is_admitted() {
+            Ok(())
+        } else {
+            Err(AdmissionError::AccountChanged)
+        }
+    })
+    .map_err(|failure| match failure {
+        registration::RegisterFailure::Guard(error) => error,
+        registration::RegisterFailure::Windows(_) => AdmissionError::Registration,
+    })?;
     let record = RegistrationRecord {
         sync_root_id: id,
         volume_guid: validated.volume.guid_path.clone(),
         volume_serial: validated.volume.serial_number,
         registered: true,
     };
-    persist_registration(state, connection, &record).await?;
+    // A healthy adoption with identical metadata is a pure no-op: the row
+    // already carries this identity and no write is needed. Only a record
+    // that actually changed reaches the guarded state-worker write.
+    if load_registration(state, connection).await?.as_ref() != Some(&record) {
+        persist_registration(state, connection, &record, move || guard.is_admitted()).await?;
+    }
     Ok(record)
 }
 
-/// Unregisters one connection's sync root. Idempotent.
+/// Unregisters one connection's sync root and returns the retirement proof
+/// gathered at `known_root` while the registration fence was still held.
+/// Idempotent.
 pub fn unregister_connection(
     user_sid: &str,
     connection: ConnectionId,
-) -> Result<(), AdmissionError> {
-    registration::unregister_sync_root(user_sid, connection)
-        .map_err(|_| AdmissionError::Registration)
+    known_root: &Path,
+) -> Result<RegistrationRetirement, AdmissionError> {
+    unregister_connection_if(user_sid, connection, known_root, |_| true)
+}
+
+/// [`unregister_connection`] with a teardown precondition, re-checked inside
+/// the registration fence immediately before anything is removed: a
+/// precondition that stopped holding while the request waited for the fence
+/// refuses the teardown ([`AdmissionError::TeardownRefused`]) and nothing is
+/// touched.
+    pub fn unregister_connection_if(
+    user_sid: &str,
+    connection: ConnectionId,
+    known_root: &Path,
+    proceed: impl FnMut(Option<bool>) -> bool,
+) -> Result<RegistrationRetirement, AdmissionError> {
+    let native_root_retired =
+        registration::unregister_sync_root_if(user_sid, connection, known_root, proceed)
+            .map_err(|_| AdmissionError::Registration)?;
+    native_root_retired
+        .map(|native_root_retired| RegistrationRetirement {
+            native_root_retired,
+        })
+        .ok_or(AdmissionError::TeardownRefused)
+}
+
+/// What the fenced unregistration proved about the connection's known root
+/// directory while the per-user registration fence was still held. Nothing
+/// else can register that directory until the fence is released, so a
+/// replacement registered afterwards can never be misattributed to this
+/// removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegistrationRetirement {
+    /// Whether the known directory is proven free of a live sync root.
+    pub native_root_retired: bool,
 }
 
 /// Checks one registration by stable ID without resolving a deleted folder.

@@ -20,7 +20,6 @@ autoexamples = false
 autotests = false
 autobenches = false
 description = "Client library for communicating with Hugging Face Xet storage servers.  Use through the hf-xet crate."
-homepage = "https://github.com/huggingface/xet-core"
 readme = "README.md"
 keywords = ["huggingface"]
 categories = [

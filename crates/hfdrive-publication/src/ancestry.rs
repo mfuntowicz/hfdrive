@@ -193,6 +193,8 @@ pub trait AncestrySource {
 /// [`AncestryProgress::Paused`]; cancellation is
 /// [`PublicationError::Cancelled`] and discards partial progress (reads are
 /// safe to repeat).
+// Keep the public recovery API's cursor, goal, stop rule, and bounds explicit.
+#[allow(clippy::too_many_arguments)]
 pub async fn walk_ancestry<R: AncestrySource + ?Sized>(
     source: &R,
     lease: &NativeLease,

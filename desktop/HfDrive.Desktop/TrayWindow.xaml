@@ -217,18 +217,31 @@
                                Foreground="{ThemeResource SystemFillColorCautionBrush}"
                                Visibility="{Binding HasWarningText, Mode=OneWay, Converter={StaticResource BoolToVisibility}}" />
 
-                    <!-- Folder selector when more than one connection exists. -->
+                    <!-- Folder selector when more than one connection exists, with the
+                         optional note in the same auto-sized row below it (row 2 —
+                         never row 0, where the issue banner draws). The container
+                         carries the layout margin but collapses when neither the
+                         selector nor the note shows, so it never reserves empty
+                         space between the banner and the tabs. -->
                     <StackPanel Grid.Row="2"
                                 Spacing="4"
                                 Margin="0,16"
-                                AutomationProperties.AutomationId="TrayConnections"
-                                AutomationProperties.Name="Synced folders"
-                                Visibility="{Binding HasConnectionSelector, Mode=OneWay, Converter={StaticResource BoolToVisibility}}">
-                        <TextBlock Text="Folder" Opacity="0.8" />
-                        <ComboBox ItemsSource="{x:Bind ViewModel.Connections, Mode=OneWay}"
-                                  SelectedItem="{x:Bind ViewModel.SelectedConnection, Mode=TwoWay}"
-                                  DisplayMemberPath="TitleDisplay"
-                                  HorizontalAlignment="Stretch" />
+                                Visibility="{Binding HasConnectionControls, Mode=OneWay, Converter={StaticResource BoolToVisibility}}">
+                        <StackPanel Spacing="4"
+                                    AutomationProperties.AutomationId="TrayConnections"
+                                    AutomationProperties.Name="Synced folders"
+                                    Visibility="{Binding HasConnectionSelector, Mode=OneWay, Converter={StaticResource BoolToVisibility}}">
+                            <TextBlock Text="Folder" Opacity="0.8" />
+                            <ComboBox ItemsSource="{x:Bind ViewModel.Connections, Mode=OneWay}"
+                                      SelectedItem="{x:Bind ViewModel.SelectedConnection, Mode=TwoWay}"
+                                      DisplayMemberPath="TitleDisplay"
+                                      HorizontalAlignment="Stretch" />
+                        </StackPanel>
+                        <TextBlock Text="{x:Bind ViewModel.SelectedConnection.NoteText, Mode=OneWay}"
+                                   Opacity="0.8"
+                                   TextWrapping="Wrap"
+                                   Visibility="{x:Bind ViewModel.HasConnectionNote, Mode=OneWay}"
+                                   AutomationProperties.Name="Connection note" />
                     </StackPanel>
 
                     <!-- Activity and committed history share an explicit tab grid. -->

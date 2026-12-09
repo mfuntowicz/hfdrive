@@ -312,21 +312,13 @@ impl CatalogPage {
 /// Non-destructive retention diagnostics. The type has no deletion method;
 /// remote garbage collection is not part of v1.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Default)]
 pub struct RetentionSnapshot {
     pub epoch: u64,
     pub retained_commits: u64,
     pub pending_upload_reservations: u64,
 }
 
-impl Default for RetentionSnapshot {
-    fn default() -> Self {
-        Self {
-            epoch: 0,
-            retained_commits: 0,
-            pending_upload_reservations: 0,
-        }
-    }
-}
 
 /// Checks the record carries the `hfdrive` format identifier and a readable
 /// schema version.
@@ -976,7 +968,7 @@ fn commit_members(commit: &CommitV1) -> Vec<(String, Value)> {
                 commit
                     .operation_ids
                     .iter()
-                    .map(|id| id_into_value(id))
+                    .map(id_into_value)
                     .collect(),
             ),
         ),
@@ -1443,7 +1435,7 @@ pub fn parse_index_key(key: &str) -> Result<IndexKey, FormatError> {
 
 fn decode_hex_segment(segment: &str) -> Result<Vec<u8>, FormatError> {
     if segment.is_empty()
-        || segment.len() % 2 != 0
+        || !segment.len().is_multiple_of(2)
         || !segment
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -1919,12 +1911,8 @@ mod tests {
     #[test]
     fn nesting_is_bounded() {
         let mut bytes = Vec::new();
-        for _ in 0..(MAX_DECODER_DEPTH + 2) {
-            bytes.push(b'[');
-        }
-        for _ in 0..(MAX_DECODER_DEPTH + 2) {
-            bytes.push(b']');
-        }
+        bytes.extend(std::iter::repeat_n(b'[', MAX_DECODER_DEPTH + 2));
+        bytes.extend(std::iter::repeat_n(b']', MAX_DECODER_DEPTH + 2));
         assert_eq!(decode_value(&bytes), Err(FormatError::TooDeep));
     }
 

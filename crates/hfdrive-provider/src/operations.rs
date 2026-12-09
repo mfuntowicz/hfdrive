@@ -66,7 +66,7 @@ impl Operations {
 
 /// Moving or dropping a reply transfers its post-reply action, not the mutation.
 /// A disconnected waiter cannot leave an accepted shutdown stranded indefinitely.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct AfterReply(pub(crate) Option<CancellationToken>);
 
 impl AfterReply {
@@ -83,6 +83,7 @@ impl Drop for AfterReply {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct DispatchReply {
     pub(crate) result: Result<ResponseResult, ProtocolError>,
     pub(crate) after: AfterReply,
@@ -236,6 +237,21 @@ impl Provider {
             Err(error) => return Err(error).into(),
         };
         let account_key = account.as_ref().map(|profile| profile.account_key);
+        // The target and its evidence are bound at the **actual reservation**
+        // — before the durable operation record, `mark_dispatched` and every
+        // later wait — and carried into the handler unchanged: a Disconnect
+        // that finishes after this point carries a newer marker revision and
+        // wins, and a same-account re-login advances the activation revision
+        // and makes the request obsolete before it installs or releases
+        // anything. A capture failure is validated before the operation
+        // exists, so there is no operation to fail and no effect to replay.
+        let evidence =
+            match crate::storage::ReservationEvidence::capture(self, &request, account.as_ref())
+                .await
+            {
+                Ok(evidence) => evidence,
+                Err(error) => return Err(error).into(),
+            };
         let reservation = BeginOperationRequest {
             operation_id,
             kind: request.method().to_owned(),
@@ -315,11 +331,10 @@ impl Provider {
                 (result, _) => result.into(),
             };
         }
-        if effect_class == EffectClass::External {
-            if let Err(error) = self.state.mark_dispatched(operation_id).await {
+        if effect_class == EffectClass::External
+            && let Err(error) = self.state.mark_dispatched(operation_id).await {
                 return Err(state_error(error)).into();
             }
-        }
         // The reserved account is final before any member effect: a test can
         // hold the mutation here to model a session switch in this window.
         #[cfg(test)]
@@ -327,7 +342,7 @@ impl Provider {
             self.hold_test_gate(&self.reservation_gate).await;
         }
         let mut outcome = self
-            .execute_mutation_action(request, account.as_ref())
+            .execute_mutation_action(request, account.as_ref(), evidence)
             .await;
         let persistence = match &outcome.reply.result {
             Ok(result) => match durable_result(result) {

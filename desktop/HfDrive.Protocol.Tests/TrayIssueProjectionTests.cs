@@ -1,3 +1,4 @@
+using System.Xml.Linq;
 using HfDrive.Desktop.ViewModels;
 using HfDrive.Protocol;
 using Xunit;
@@ -505,5 +506,353 @@ public sealed class TrayIssueProjectionTests
             conflicts: new[] { Conflict("notes.txt", ConflictResolution.KeepLocal) });
 
         Assert.Empty(rows);
+    }
+
+    // ── Unstarted-inventory evidence is neither healthy nor a failure ───
+
+    private static readonly ProtocolError UnstartedInventory = new()
+    {
+        Code = ProtocolErrorCode.Busy,
+        Message = TrayIssueProjection.InventoryUnstartedEvidence,
+    };
+
+    [Fact]
+    public void UnstartedInventoryEvidenceIsNeitherHealthyNorAHardFailure()
+    {
+        // The legacy-compatible projection: PendingUpload plus the typed Busy
+        // inventory-unstarted diagnostic carrying the actual meaning.
+        var pending = Drive(DriveA, state: ConnectionState.PendingUpload, lastError: UnstartedInventory);
+        var log = new TrayRequestErrorLog();
+
+        // Unknown evidence is not a failure: no issue card at all — in
+        // particular never the Offline "can't reach the remote services" one
+        // and never a critical "Provider error Busy".
+        Assert.False(TrayIssueProjection.IsPendingDiscoveryEvidence(null));
+        Assert.True(TrayIssueProjection.IsPendingDiscoveryEvidence(pending));
+        Assert.Empty(Issues(log, new[] { pending }));
+
+        // It is not "syncing is blocked" either …
+        Assert.False(TrayIssueProjection.IsSyncBlocked(
+            pending, log, SessionGeneration, Array.Empty<ConflictRecord>(), Array.Empty<ActivityRecord>()));
+
+        // … and the connection row never renders it as a critical
+        // "Provider error Busy" card, while a genuine error keeps its text.
+        Assert.Null(new TrayConnectionRow(pending).ErrorText);
+        Assert.NotNull(new TrayConnectionRow(Drive(DriveA, lastError: new ProtocolError
+        {
+            Code = ProtocolErrorCode.Timeout,
+            Message = "slow",
+        })).ErrorText);
+
+        // … and the empty queue names the unobserved remote bucket inventory
+        // (waiting for the first remote listing), not the local files and not
+        // a caught-up drive.
+        string text = TrayIssueProjection.ActivityStateText(
+            featureAvailable: true, responseAccepted: true, requestFailed: false,
+            activityCount: 0, activeCount: 0, syncBlocked: false, discoveryPending: true);
+        Assert.NotEqual("Nothing is syncing right now.", text);
+        Assert.Contains("remote bucket inventory", text);
+        Assert.DoesNotContain("local", text);
+    }
+
+    [Fact]
+    public void UnstartedInventoryEvidenceIsRecognizedOnAnyStateAndNeverHidesRealFailures()
+    {
+        var log = new TrayRequestErrorLog();
+
+        // The evidence carries the meaning whatever the primary state. On a
+        // blocked state the real blocker keeps precedence — its row shows and
+        // the evidence adds no failure card of its own.
+        var conflicted = Drive(DriveA, state: ConnectionState.Conflict, lastError: UnstartedInventory);
+        Assert.True(TrayIssueProjection.IsPendingDiscoveryEvidence(conflicted));
+        TrayIssueRow stateRow = Assert.Single(Issues(log, new[] { conflicted }));
+        Assert.Equal(TrayIssueKind.File, stateRow.Kind);
+        Assert.DoesNotContain(TrayIssueProjection.InventoryUnstartedEvidence, stateRow.Detail);
+
+        // A real recorded failure that carries the marker as secondary
+        // evidence keeps its own code and its card …
+        var watched = Drive(DriveA, state: ConnectionState.PendingUpload, lastError: new ProtocolError
+        {
+            Code = ProtocolErrorCode.Internal,
+            Message = $"watch lost; {TrayIssueProjection.InventoryUnstartedEvidence}",
+        });
+        Assert.False(TrayIssueProjection.IsPendingDiscoveryEvidence(watched));
+        Assert.Contains("Internal", Assert.Single(Issues(log, new[] { watched })).Detail);
+
+        // … and so do genuine Busy and Timeout diagnostics.
+        var reconciling = Drive(DriveA, lastError: new ProtocolError
+        {
+            Code = ProtocolErrorCode.Busy,
+            Message = "synchronization has not been reconciled with the remote yet",
+        });
+        var timedOut = Drive(DriveA, lastError: new ProtocolError { Code = ProtocolErrorCode.Timeout, Message = "slow" });
+        Assert.False(TrayIssueProjection.IsPendingDiscoveryEvidence(reconciling));
+        Assert.False(TrayIssueProjection.IsPendingDiscoveryEvidence(timedOut));
+        Assert.Single(Issues(log, new[] { reconciling }));
+        Assert.Single(Issues(log, new[] { timedOut }));
+
+        // Real sync blockers outrank the discovery text.
+        Assert.Contains("blocked", TrayIssueProjection.ActivityStateText(
+            featureAvailable: true, responseAccepted: true, requestFailed: false,
+            activityCount: 0, activeCount: 0, syncBlocked: true, discoveryPending: true));
+    }
+
+    [Fact]
+    public void AppendedActionableInstructionsStayVisible()
+    {
+        var log = new TrayRequestErrorLog();
+
+        // The provider can append an actionable manual-removal instruction to
+        // the inventory marker. Only the standalone diagnostic is harmless:
+        // the appended instruction is genuine evidence and keeps its card,
+        // with just the discovery clause stripped.
+        var instructed = Drive(DriveA, state: ConnectionState.PendingUpload, lastError: new ProtocolError
+        {
+            Code = ProtocolErrorCode.Busy,
+            Message = $"{TrayIssueProjection.InventoryUnstartedEvidence}; Delete \"stale.bin\" in the Hub",
+        });
+        Assert.False(TrayIssueProjection.IsPendingDiscoveryEvidence(instructed));
+
+        TrayIssueRow card = Assert.Single(Issues(log, new[] { instructed }));
+        Assert.Contains("Delete \"stale.bin\" in the Hub", card.Detail);
+        Assert.DoesNotContain("ordinary inventory", card.Detail);
+
+        // The connection row shows the instruction too — never the hidden
+        // whole-message treatment of the standalone case.
+        string rowText = new TrayConnectionRow(instructed).ErrorText!;
+        Assert.Contains("Delete \"stale.bin\" in the Hub", rowText);
+        Assert.DoesNotContain("ordinary inventory", rowText);
+
+        // EvidenceText is the shared display rule: the clause alone leaves
+        // nothing to show, the clause plus instruction leaves the instruction.
+        Assert.Null(TrayIssueProjection.EvidenceText(UnstartedInventory));
+        Assert.Equal("Delete \"stale.bin\" in the Hub",
+            TrayIssueProjection.EvidenceText(new ProtocolError
+            {
+                Code = ProtocolErrorCode.Busy,
+                Message = $"{TrayIssueProjection.InventoryUnstartedEvidence}; Delete \"stale.bin\" in the Hub",
+            }));
+    }
+
+    [Fact]
+    public void OfflineWithOnlyDiscoveryEvidenceStillShowsItsBanner()
+    {
+        var log = new TrayRequestErrorLog();
+
+        // The standalone discovery diagnostic renders no card, so it can
+        // never cover the Offline banner: the real blocker keeps precedence.
+        var offline = Drive(DriveA, state: ConnectionState.Offline, lastError: UnstartedInventory);
+        TrayIssueRow banner = Assert.Single(Issues(log, new[] { offline }));
+        Assert.Contains("can't reach", banner.Detail);
+
+        // An actually displayed error card does cover the banner.
+        var offlineError = Drive(DriveA, state: ConnectionState.Offline,
+            lastError: new ProtocolError { Code = ProtocolErrorCode.Timeout, Message = "slow" });
+        TrayIssueRow card = Assert.Single(Issues(log, new[] { offlineError }));
+        Assert.Contains("Timeout", card.Detail);
+    }
+
+    [Fact]
+    public void RequestSlotsGateDuplicateCursorRequestsPerConnectionAndKind()
+    {
+        var log = new TrayRequestErrorLog();
+        Assert.False(log.IsInFlight(DriveA, TrayRequestKind.History, SessionGeneration));
+
+        TrayRequestStamp first = log.BeginRequest(DriveA, TrayRequestKind.History, SessionGeneration);
+        Assert.True(log.IsInFlight(DriveA, TrayRequestKind.History, SessionGeneration));
+
+        // The gate is per connection and per request kind: neither another
+        // drive's cursor nor another listing blocks.
+        Assert.False(log.IsInFlight(DriveB, TrayRequestKind.History, SessionGeneration));
+        Assert.False(log.IsInFlight(DriveA, TrayRequestKind.Conflicts, SessionGeneration));
+
+        // A superseded request's end may not release the newer one …
+        TrayRequestStamp newer = log.BeginRequest(DriveA, TrayRequestKind.History, SessionGeneration);
+        log.EndRequest(first);
+        Assert.True(log.IsInFlight(DriveA, TrayRequestKind.History, SessionGeneration));
+        log.EndRequest(newer);
+        Assert.False(log.IsInFlight(DriveA, TrayRequestKind.History, SessionGeneration));
+
+        // … and an older session generation never reports in flight.
+        Assert.False(log.IsInFlight(DriveA, TrayRequestKind.History, SessionGeneration + 1));
+    }
+
+    [Fact]
+    public void MarkerInsideAFilenameIsOpaqueText()
+    {
+        // The provider composes join clauses; a filename may contain the real
+        // marker literally. Only a marker the clause owns (the first or the
+        // last whole clause) is stripped; this message carries the actual
+        // marker inside the quoted filename and nothing else, so it stays
+        // verbatim — never misread as a standalone marker.
+        string text = $"Could not delete \"a; {TrayIssueProjection.InventoryUnstartedEvidence}; b.txt\" in the Hub";
+        Assert.Equal(text, TrayIssueProjection.DisplayEvidence(text));
+        Assert.Equal(text, TrayIssueProjection.EvidenceText(new ProtocolError { Code = default, Message = text }));
+    }
+
+    [Fact]
+    public void ConnectionNoteDrawsBelowTheIssueBannerEvenWithoutASelector()
+    {
+        // The note lives in the always-visible auto-sized selector row. With a
+        // single drive (no selector) it must still draw below the
+        // connection-issue banner: a note without a row container of its own
+        // fell back to row 0 and drew over the banner.
+        XDocument window = XDocument.Load(Path.Combine(
+            RepoPaths.RepositoryRoot, "desktop", "HfDrive.Desktop", "TrayWindow.xaml"));
+        XElement note = window.Descendants()
+            .Single(element => (string?)element.Attribute("AutomationProperties.Name") == "Connection note");
+        XElement banner = window.Descendants()
+            .Single(element => (string?)element.Attribute("AutomationProperties.AutomationId") == "TrayConnectionIssue");
+
+        // The note's row container is another child of the banner's grid …
+        XElement container = note;
+        while (container.Parent is { } parent && parent != banner.Parent) container = parent;
+        Assert.Same(banner.Parent, container.Parent);
+        int bannerRow = int.Parse((string?)banner.Attribute("Grid.Row") ?? "0");
+        int noteRow = int.Parse((string?)container.Attribute("Grid.Row") ?? "0");
+        Assert.True(noteRow > bannerRow, "the connection note must draw below the issue banner");
+
+        // … and that container is not gated by the selector alone: a single
+        // drive (no selector) still shows both note and banner.
+        for (XElement? element = note; element is not null && element != banner.Parent; element = element.Parent)
+            Assert.DoesNotContain("HasConnectionSelector", (string?)element.Attribute("Visibility") ?? string.Empty);
+
+        // The container carries the layout margin but collapses when neither
+        // the selector nor the note shows, so it never reserves empty space
+        // between the banner and the tabs.
+        Assert.NotNull((string?)container.Attribute("Margin"));
+        Assert.Contains("HasConnectionControls", (string?)container.Attribute("Visibility") ?? string.Empty);
+    }
+
+    [Fact]
+    public void MarkerRemovalPreservesEveryOtherCharacter()
+    {
+        // The removal is exactly the marker clause plus one adjacent
+        // separator — every other character survives, including an empty
+        // clause inside an instruction filename.
+        Assert.Equal("Delete a; ; b.txt in the Hub",
+            TrayIssueProjection.DisplayEvidence($"{TrayIssueProjection.InventoryUnstartedEvidence}; Delete a; ; b.txt in the Hub"));
+        Assert.Equal("watch lost",
+            TrayIssueProjection.DisplayEvidence($"watch lost; {TrayIssueProjection.InventoryUnstartedEvidence}"));
+        Assert.Equal("a; b",
+            TrayIssueProjection.DisplayEvidence($"{TrayIssueProjection.InventoryUnstartedEvidence}; a; b"));
+        // The marker glued into a longer clause is not the marker clause …
+        Assert.Equal($"x; {TrayIssueProjection.InventoryUnstartedEvidence}y",
+            TrayIssueProjection.DisplayEvidence($"x; {TrayIssueProjection.InventoryUnstartedEvidence}y"));
+        // … and the marker literal inside an instruction filename is opaque
+        // path text: only the provider-owned clause is removed, without
+        // rescanning the surviving instruction.
+        Assert.Equal($"Delete \"a; {TrayIssueProjection.InventoryUnstartedEvidence}; b.txt\" in the Hub",
+            TrayIssueProjection.DisplayEvidence(
+                $"{TrayIssueProjection.InventoryUnstartedEvidence}; Delete \"a; {TrayIssueProjection.InventoryUnstartedEvidence}; b.txt\" in the Hub"));
+        Assert.Equal(string.Empty,
+            TrayIssueProjection.DisplayEvidence(TrayIssueProjection.InventoryUnstartedEvidence));
+    }
+
+    [Fact]
+    public void GenuineErrorWithNoDisplayableTextKeepsItsCardAndGuidance()
+    {
+        var log = new TrayRequestErrorLog();
+
+        // Only the standalone typed discovery diagnostic is suppressed: a
+        // genuine error keeps its card, code and guidance even when its
+        // message is empty or carries only the marker clause.
+        var silent = Drive(DriveA, state: ConnectionState.PendingUpload,
+            lastError: new ProtocolError { Code = ProtocolErrorCode.PermissionDenied, Message = string.Empty });
+        TrayIssueRow card = Assert.Single(Issues(log, new[] { silent }));
+        Assert.Contains("PermissionDenied", card.Detail);
+        Assert.Contains("bucket permissions", card.Detail);
+
+        var markerOnly = Drive(DriveA, state: ConnectionState.PendingUpload,
+            lastError: new ProtocolError { Code = ProtocolErrorCode.PermissionDenied, Message = TrayIssueProjection.InventoryUnstartedEvidence });
+        TrayIssueRow guided = Assert.Single(Issues(log, new[] { markerOnly }));
+        Assert.Contains("bucket permissions", guided.Detail);
+    }
+
+    [Fact]
+    public void IdenticalTypedErrorsFromEverySourceMergeIntoOneCard()
+    {
+        var log = new TrayRequestErrorLog();
+        string raw = $"the round failed; {TrayIssueProjection.InventoryUnstartedEvidence}";
+        FailedRequest(log, TrayRequestKind.History, Error(ProtocolErrorCode.Timeout, raw));
+        var connection = Drive(DriveA, state: ConnectionState.PendingUpload,
+            lastError: new ProtocolError { Code = ProtocolErrorCode.Timeout, Message = raw });
+
+        // One logical typed error reported by two sources is one card — the
+        // group keys on the original typed identity, and the merged detail
+        // strips the discovery clause only at format time.
+        TrayIssueRow card = Assert.Single(Issues(log, new[] { connection }));
+        Assert.Contains("the round failed", card.Detail);
+        Assert.DoesNotContain("ordinary inventory", card.Detail);
+    }
+
+    [Fact]
+    public void GenuineSecondaryErrorsKeepTheirCardAndBlock()
+    {
+        var log = new TrayRequestErrorLog();
+
+        // A manual action appended beside the caveats is a genuine secondary
+        // error: it keeps its card and still blocks.
+        var action = Drive(DriveA, state: ConnectionState.PendingUpload,
+            lastError: new ProtocolError
+            {
+                Code = ProtocolErrorCode.Busy,
+                Message = $"{TrayIssueProjection.InventoryUnstartedEvidence}; {TrayIssueProjection.CountsEvidence}; Delete \"old.bin\" in the Hub",
+            });
+        Assert.False(TrayIssueProjection.IsInformationalEvidence(action));
+        Assert.Single(Issues(log, new[] { action }));
+        Assert.True(TrayIssueProjection.IsSyncBlocked(action, log, SessionGeneration,
+            Array.Empty<ConflictRecord>(), Array.Empty<ActivityRecord>()));
+    }
+
+    [Fact]
+    public void CountsCaveatBesideTheInventoryMarkerIsInformationalNotABlocker()
+    {
+        var log = new TrayRequestErrorLog();
+
+        // Cold resume: the inventory marker plus the unmeasured-counter caveat
+        // and zero queued work.
+        var cold = Drive(DriveA, state: ConnectionState.PendingUpload,
+            lastError: new ProtocolError
+            {
+                Code = ProtocolErrorCode.Busy,
+                Message = $"{TrayIssueProjection.InventoryUnstartedEvidence}; {TrayIssueProjection.CountsEvidence}",
+            });
+
+        // The label follows the exact rule and the caveat stays visible on the
+        // bound note (the selector reads NoteText) as a plain informational
+        // note …
+        Assert.Equal("Pending discovery", StatusDisplayText.Get(cold));
+        Assert.True(TrayIssueProjection.IsInformationalEvidence(cold));
+        string note = new TrayConnectionRow(cold).NoteText!;
+        Assert.Contains("Pending discovery", note);
+        Assert.Contains("counters", note);
+        Assert.DoesNotContain("Provider error", note);
+        // … and it is no blocker: no issue card, no sync-blocked claim.
+        Assert.Empty(Issues(log, new[] { cold }));
+        Assert.False(TrayIssueProjection.IsSyncBlocked(cold, log, SessionGeneration,
+            Array.Empty<ConflictRecord>(), Array.Empty<ActivityRecord>()));
+    }
+
+    [Fact]
+    public void InvalidatedSlotsRetireInFlightRequests()
+    {
+        var log = new TrayRequestErrorLog();
+        TrayRequestStamp first = log.BeginRequest(DriveA, TrayRequestKind.History, SessionGeneration);
+        log.RecordFailure(first, Error(ProtocolErrorCode.PermissionDenied, "denied"));
+        TrayRequestStamp stale = log.BeginRequest(DriveA, TrayRequestKind.History, SessionGeneration);
+        log.Invalidate(DriveA, TrayRequestKind.History);
+
+        // The recorded failure survives the rotation: only an applied success
+        // clears it, so the PermissionDenied card is never erased early.
+        TrayIssueRow card = Assert.Single(Issues(log, new[] { Drive(DriveA) }));
+        Assert.Contains("denied", card.Detail);
+
+        // The retired response is dead: it may not report in flight, record
+        // its failure or take over the fresh load's state.
+        Assert.False(log.IsInFlight(DriveA, TrayRequestKind.History, SessionGeneration));
+        Assert.False(log.IsCurrent(stale));
+        log.RecordFailure(stale, Error(ProtocolErrorCode.Timeout, "late"));
+        Assert.Single(log.FailuresFor(DriveA, SessionGeneration));
     }
 }

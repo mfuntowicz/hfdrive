@@ -658,18 +658,19 @@ impl Provider {
         // even when any of those later steps fails. No user pause intent is
         // rewritten; the returned revision lets the candidate preview continue
         // from the safety observation it just installed.
-        let installed_visibility_revision = if persisted_connection.is_some()
-            && visibility == wire::Visibility::Public
-        {
-            self.persist_refused_public_observation(
-                profile.account_key,
-                connection,
-                reviewed_visibility_revision,
-            )
-            .await?
-        } else {
-            None
-        };
+        let installed_visibility_revision =
+            if persisted_connection.is_some() && visibility == wire::Visibility::Public {
+                self.persist_refused_public_observation(
+                    profile.account_key,
+                    connection,
+                    reviewed_visibility_revision,
+                    // The setup-time admission.
+                    &self.admission_guard(profile.account_key),
+                )
+                .await?
+            } else {
+                None
+            };
         // A complete paginated inventory plus two bounded control reads decide
         // Enable versus Connect. Nothing here mutates the bucket: a nonempty
         // ordinary bucket is valid, and reserved-root conflicts or foreign
@@ -698,22 +699,20 @@ impl Provider {
                 .map_err(|rejection| crate::setup_namespace::namespace_rejection(&rejection))?;
         // The reviewed owner/bucket/workspace must be exactly the one the
         // remote records name; nothing is silently reassigned.
-        if let Some(record) = state.binding_record() {
-            if !record.covers(&setup.binding) {
+        if let Some(record) = state.binding_record()
+            && !record.covers(&setup.binding) {
                 return Err(error(
                     wire::ProtocolErrorCode::Conflict,
                     "The reserved namespace holds a binding record for a different bucket or workspace",
                 ));
             }
-        }
-        if let crate::setup_namespace::WorkspaceState::Established { head, .. } = &state {
-            if head.workspace_id != setup.binding.workspace_id {
+        if let crate::setup_namespace::WorkspaceState::Established { head, .. } = &state
+            && head.workspace_id != setup.binding.workspace_id {
                 return Err(error(
                     wire::ProtocolErrorCode::Conflict,
                     "The prefix holds a different managed workspace; ordinary drives are never imported or relabeled",
                 ));
             }
-        }
         let enable = state.enable();
         let established = reviewed_workspace_was_established(
             setup.status == SetupStatus::Connected || registration_established,
@@ -1539,7 +1538,7 @@ fn local_probe_run_id(setup: &SetupRecord) -> GenerationId {
         .and_then(|preview| preview.get("probe_run_id"))
         .and_then(serde_json::Value::as_str)
         .and_then(|value| value.parse::<GenerationId>().ok())
-        .unwrap_or_else(GenerationId::new)
+        .unwrap_or_default()
 }
 
 /// The bootstrap identities a previous preview persisted for this setup.
@@ -2863,11 +2862,11 @@ mod tests {
             local_fingerprint(&[b.clone(), a.clone()], true)
         );
         assert_ne!(
-            local_fingerprint(&[a.clone()], true),
+            local_fingerprint(std::slice::from_ref(&a), true),
             local_fingerprint(&[b], true)
         );
         assert_ne!(
-            local_fingerprint(&[a.clone()], true),
+            local_fingerprint(std::slice::from_ref(&a), true),
             local_fingerprint(&[a], false)
         );
     }

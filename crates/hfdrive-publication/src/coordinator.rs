@@ -228,24 +228,22 @@ pub trait PublicationNative: Send + Sync {
 
 /// The staged upload chain of the native store, keeping all three durable
 /// checkpoints instead of the one-shot convenience.
-fn staged_upload<T: TokenSource>(
+async fn staged_upload<T: TokenSource>(
     store: &NativeBucketStore<T>,
     lease: &NativeLease,
     target: ImmutableKey,
     source: UploadSource,
     cancel: &CancellationToken,
-) -> impl Future<Output = Result<UploadEvidence, NativeError>> + Send {
-    async move {
-        let staged = store.begin_upload(lease, target, source)?;
-        let (ingested, ingestion) = staged.ingest(cancel).await?;
-        let (committed, cas) = ingested.commit_cas(cancel).await?;
-        let bound = committed.bind(cancel).await?;
-        Ok(UploadEvidence {
-            ingestion,
-            cas,
-            bound,
-        })
-    }
+) -> Result<UploadEvidence, NativeError> {
+    let staged = store.begin_upload(lease, target, source)?;
+    let (ingested, ingestion) = staged.ingest(cancel).await?;
+    let (committed, cas) = ingested.commit_cas(cancel).await?;
+    let bound = committed.bind(cancel).await?;
+    Ok(UploadEvidence {
+        ingestion,
+        cas,
+        bound,
+    })
 }
 
 impl<T: TokenSource> PublicationNative for NativeBucketStore<T> {
@@ -386,44 +384,38 @@ impl PublicationStore for S3Transport {
         S3Transport::binding(self)
     }
 
-    fn read_head(
+    async fn read_head(
         &self,
         lease: &NativeLease,
         cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<HeadVersion, PublicationError>> + Send {
-        async move {
-            let record = S3Transport::read_head(self, lease, cancel).await?;
-            let head = decode_head(record.body())?;
-            Ok(HeadVersion {
-                head,
-                etag: record.etag().clone(),
-            })
-        }
+    ) -> Result<HeadVersion, PublicationError> {
+        let record = S3Transport::read_head(self, lease, cancel).await?;
+        let head = decode_head(record.body())?;
+        Ok(HeadVersion {
+            head,
+            etag: record.etag().clone(),
+        })
     }
 
-    fn create_head(
+    async fn create_head(
         &self,
         lease: &NativeLease,
         head: &HeadV1,
         cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<PublishOutcome, PublicationError>> + Send {
-        async move {
-            let body = HeadRecord::new(to_head_bytes(head)?)?;
-            S3Transport::create_head(self, lease, body, cancel).await
-        }
+    ) -> Result<PublishOutcome, PublicationError> {
+        let body = HeadRecord::new(to_head_bytes(head)?)?;
+        S3Transport::create_head(self, lease, body, cancel).await
     }
 
-    fn replace_head(
+    async fn replace_head(
         &self,
         lease: &NativeLease,
         expected: &OpaqueEtag,
         head: &HeadV1,
         cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<PublishOutcome, PublicationError>> + Send {
-        async move {
-            let body = HeadRecord::new(to_head_bytes(head)?)?;
-            S3Transport::replace_head(self, lease, expected, body, cancel).await
-        }
+    ) -> Result<PublishOutcome, PublicationError> {
+        let body = HeadRecord::new(to_head_bytes(head)?)?;
+        S3Transport::replace_head(self, lease, expected, body, cancel).await
     }
 
     fn read_metadata(

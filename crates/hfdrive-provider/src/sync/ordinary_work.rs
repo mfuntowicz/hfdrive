@@ -118,7 +118,7 @@ impl Occupancy {
     /// Builds the index of one catalog view, resolving every item's exact
     /// path from its ancestry. Existing path identities and tombstones keep
     /// their exact paths; nothing is rewritten here.
-    fn from_view(view: &CatalogView, root_item: ItemId) -> Result<Self, OrdinaryError> {
+    pub(crate) fn from_view(view: &CatalogView, root_item: ItemId) -> Result<Self, OrdinaryError> {
         let missing =
             |item: ItemId| OrdinaryError::Plan(format!("catalog item {item} has missing ancestry"));
         let mut occupancy = Occupancy::default();
@@ -153,7 +153,7 @@ impl Occupancy {
 
     /// The occupant of one exact path: the live item when one shares the path
     /// with a tombstone, the tombstone otherwise.
-    fn get(&self, path: &OrdinaryPath) -> Option<&ItemState> {
+    pub(crate) fn get(&self, path: &OrdinaryPath) -> Option<&ItemState> {
         self.live.get(path).or_else(|| self.historical.get(path))
     }
 
@@ -1035,7 +1035,7 @@ async fn retain<R: RemoteOps>(
                 _ => OrdinaryError::Remote(RemoteError::Transport),
             })?;
         journal.ingested = Some(ctx.remote.ingest_payload(snapshot, ctx.cancel).await?);
-        crate::sync::publish::save_journal(
+        if let Err(error) = crate::sync::publish::save_journal(
             ctx.state,
             ctx.connection,
             operation,
@@ -1043,7 +1043,15 @@ async fn retain<R: RemoteOps>(
             TransferState::InProgress,
         )
         .await
-        .map_err(journal_error)?;
+        {
+            // The stage handed its live SDK session to the park: settle it —
+            // aborting (and draining) unless it is quiescent — before this
+            // failure unwinds and the provider permit is released. This is
+            // the same checkpoint-save-and-settle operation the publisher
+            // runs on its own failed handoff.
+            ctx.remote.settle_parked_ingest(snapshot).await;
+            return Err(journal_error(error));
+        }
     }
     if journal.cas_committed.is_none() {
         let ingested = journal.ingested.as_ref().ok_or(OrdinaryError::Format)?;
@@ -1490,6 +1498,11 @@ pub(crate) async fn collect_ordinary<R: RemoteOps>(
     candidates.extend(rows.keys().cloned());
     candidates.extend(committed_paths.keys().cloned());
 
+    // Keep the committed identity/content proof immutable. The working index
+    // below is overlaid with verified imports as collection visits paths, but
+    // a rename cleanup's intended destination is the content HEAD committed —
+    // never a peer replacement imported earlier in this same pass.
+    let historical_paths = committed_paths.clone();
     // The working path/identity map overlay ops are built against: the
     // committed catalog plus this pass's already-built deltas.
     let mut paths = std::mem::take(&mut committed_paths);
@@ -1556,6 +1569,7 @@ pub(crate) async fn collect_ordinary<R: RemoteOps>(
             work,
             state,
             complete,
+            &historical_paths,
             &mut paths,
             &mut overlay,
         )
@@ -1585,6 +1599,7 @@ async fn step_path<R: RemoteOps>(
     work: Option<AgreementWork>,
     committed: Option<ItemState>,
     complete: bool,
+    historical_paths: &Occupancy,
     paths: &mut Occupancy,
     overlay: &mut OrdinaryOverlay,
 ) -> Result<(), OrdinaryError> {
@@ -1594,13 +1609,34 @@ async fn step_path<R: RemoteOps>(
         && let Some(pending) = work.record.pending.clone()
     {
         return step_pending(
-            ctx, path, listed, work, &pending, committed, complete, paths, overlay,
+            ctx,
+            path,
+            listed,
+            work,
+            &pending,
+            committed,
+            complete,
+            historical_paths,
+            paths,
+            overlay,
         )
         .await;
     }
 
     match listed {
-        Some(entry) => step_present(ctx, path, entry, work, committed, paths, overlay).await,
+        Some(entry) => {
+            step_present(
+                ctx,
+                path,
+                entry,
+                work,
+                committed,
+                historical_paths,
+                paths,
+                overlay,
+            )
+            .await
+        }
         None => {
             if !complete {
                 // A gap in an incomplete listing never deletes anything.
@@ -1617,6 +1653,7 @@ async fn step_path<R: RemoteOps>(
                         &synthetic_entry(path, object.size),
                         work,
                         committed,
+                        historical_paths,
                         paths,
                         overlay,
                     )
@@ -1671,7 +1708,7 @@ fn agreement_binds_committed(agreed: &AgreedState, committed: Option<&ItemState>
 /// never retired by this proof — Adopt, Publish and Restore pendings stay
 /// authoritative — and a live occupant at the path hides nothing into a
 /// deletion.
-fn historical_agreement_deletion(
+pub(crate) fn historical_agreement_deletion(
     path: &OrdinaryPath,
     work: &AgreementWork,
     committed: Option<&ItemState>,
@@ -1794,14 +1831,16 @@ async fn settle_proved_deletion<R: RemoteOps>(
 ) -> Result<AgreementWork, OrdinaryError> {
     if ctx.writable {
         ordinary_agreement::settle_deleted(
-            ctx.state,
-            ctx.remote,
-            ctx.connection,
+            &ordinary_agreement::AgreementContext::new(
+                ctx.state,
+                ctx.remote,
+                ctx.connection,
+                ctx.cancel,
+            ),
             &ctx.binding,
             path,
             work,
             deletion,
-            ctx.cancel,
         )
         .await
     } else {
@@ -1824,6 +1863,7 @@ async fn step_present<R: RemoteOps>(
     entry: &OrdinaryEntry,
     work: Option<AgreementWork>,
     committed: Option<ItemState>,
+    historical_paths: &Occupancy,
     paths: &mut Occupancy,
     overlay: &mut OrdinaryOverlay,
 ) -> Result<(), OrdinaryError> {
@@ -1833,11 +1873,118 @@ async fn step_present<R: RemoteOps>(
     // retires the old path agreement, even when a historical tombstone is the
     // only occupant at that path; do not require another absent scan (which
     // the recreation would otherwise make impossible) before importing it.
-    let historical_deletion = work
-        .as_ref()
-        .and_then(|work| historical_agreement_deletion(path, work, committed.as_ref(), paths));
+    let historical_deletion = work.as_ref().and_then(|work| {
+        historical_agreement_deletion(path, work, committed.as_ref(), historical_paths)
+    });
     if let Some(deletion) = historical_deletion {
         let current = work.as_ref().ok_or(OrdinaryError::Format)?;
+        let retired = match &current.record.agreed {
+            AgreedState::Present(content) => Some(content.clone()),
+            AgreedState::Deleted(_) => None,
+        };
+        // Settlement retires the durable digest, so it needs the same proof a
+        // removal request needs: verified **replacement** bytes (a size
+        // disagreement already proves different content) or verified absence
+        // (settled by the absent pass). An unchanged old name still holding
+        // exactly the retired agreement's bytes is merely awaiting its manual
+        // removal after the committed move owns those bytes at their new name:
+        // its durable agreement keeps that digest for every later pass and
+        // every other device — never settled to Deleted, never re-imported.
+        // The verified source evidence is retained with the obligation: the
+        // digest-proving GET's exact bytes and validator, so a later writable
+        // pass recognizes the unchanged old name instead of importing it as
+        // changed content.
+        let unchanged = match &retired {
+            Some(content) if entry.size == content.size => {
+                match verify_destination(ctx, path, content.size, &content.sha256).await? {
+                    DestinationCheck::Matched(object) => Some((object, content.clone())),
+                    DestinationCheck::Different(_) | DestinationCheck::Absent => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some((proved, content)) = unchanged {
+            // The old name still holds exactly the retired bytes: persist the
+            // cleanup obligation now. The rename's source was observed absent
+            // before its instruction could install, and without this durable
+            // obligation the historical presence evidence would read as a
+            // current location claim — a later same-byte recreation would
+            // move the item back and undo the committed rename.
+            let destination = historical_paths
+                .live_location(deletion.item_id)
+                .filter(|(destination, _)| *destination != path)
+                .map(|(destination, state)| (destination.clone(), state.clone()));
+            // The removal instruction names the new name as the safe copy: it
+            // is exposed only while that destination provably still carries
+            // the moved content. A vanished (or changed) destination must
+            // never have the user remove what may be their only copy. The
+            // intended destination content is recorded with the obligation,
+            // so every later pass verifies against exactly these bytes, never
+            // against whatever a replacement leaves there.
+            let destination_expected = match &destination {
+                Some((_, state)) => match (state.content_size, state.content_sha256) {
+                    (Some(size), Some(sha256)) if !state.deleted => Some((size, sha256)),
+                    _ => None,
+                },
+                None => None,
+            };
+            let destination_safe = match (&destination, destination_expected) {
+                (Some((destination, _)), Some((size, sha256))) => matches!(
+                    verify_destination(ctx, destination, size, &sha256).await?,
+                    DestinationCheck::Matched(_)
+                ),
+                (Some(_), None) => false,
+                (None, _) => true,
+            };
+            let (kind, desired, action) = match &destination {
+                Some((destination, _)) => (
+                    TransitionKind::RenameCleanup,
+                    DesiredState::RenameCleanup {
+                        destination: destination.clone(),
+                    },
+                    MANUAL_REMOVE_OLD_NAME,
+                ),
+                _ => (
+                    TransitionKind::Delete,
+                    DesiredState::Deleted,
+                    MANUAL_DELETE_PATH,
+                ),
+            };
+            ordinary_agreement::record_pending(
+                ctx.state,
+                ctx.remote,
+                ctx.connection,
+                &ctx.binding,
+                path,
+                Some(current),
+                deletion.item_id,
+                kind,
+                desired,
+                TransitionEvidence {
+                    // The intended destination content is durable cleanup
+                    // evidence: later passes verify the removal instruction
+                    // against exactly these bytes, never against whatever a
+                    // replacement left at the destination.
+                    candidate: destination_expected.map(|(size, sha256)| CandidateEvidence {
+                        upload_id: None,
+                        size,
+                        sha256,
+                    }),
+                    destination: Some(ordinary_agreement::destination(&proved, content.sha256)),
+                },
+                destination_safe.then(|| action.to_owned()),
+                None,
+                Some(deletion.revision),
+                ctx.cancel,
+            )
+            .await?;
+            overlay.guards.insert(
+                path.clone(),
+                Some(ordinary_agreement::destination(&proved, content.sha256)),
+            );
+            overlay.drift += 1;
+            return Ok(());
+        }
         match settle_proved_deletion(ctx, path, current, &deletion).await {
             Ok(settled) => work = Some(settled),
             Err(OrdinaryError::Stale) => {
@@ -2391,6 +2538,38 @@ async fn import_ordinary<R: RemoteOps>(
     staging
         .display_name
         .get_or_insert_with(|| path.name().to_owned());
+    // The verified bytes are exactly this device's own dispatched key write:
+    // while its publication is unresolved the write stays bound to that
+    // operation's resolution — never imported as a peer edit (which would mint
+    // a fresh catalog identity over the settled HEAD) and never re-emitted as
+    // a catalog mutation. A resolved write's superseded bytes are repaired by
+    // the pending-transition path, not adopted here. Different bytes are a
+    // genuine peer edit and import normally. The take this call staged can
+    // never join a transition now: release it unless the recovery journal
+    // already owns it, so no staged bytes are orphaned.
+    if let Some(current) = work.as_ref()
+        && own_dispatched_write(ctx, current, snapshot.size, &snapshot.sha256)
+            .await?
+            .is_some()
+    {
+        if let Some(snapshot_id) = staging.snapshot_id
+            && !work.as_ref().is_some_and(|current| {
+                current.staging.as_ref().is_some_and(|staging| {
+                    staging.owns_snapshot(snapshot_id)
+                        || staging
+                            .pre_cas_replacement
+                            .as_deref()
+                            .is_some_and(|staging| staging.owns_snapshot(snapshot_id))
+                })
+            })
+        {
+            ordinary_agreement::retire_staged_snapshot(ctx.state, ctx.connection, snapshot_id)
+                .await;
+            staging.snapshot_id = None;
+        }
+        overlay.drift += 1;
+        return Ok(());
+    }
     // 2. Record the pending transition (durable operation identity, staged
     //    candidate) before any external retain effect. The installation binds
     //    to the agreement revision this decision was made against.
@@ -2787,9 +2966,10 @@ fn quarantine_component(
     let folded = hfdrive_core::names::collision_key(key.as_str());
     for path in tree.files.keys().chain(paths.keys()) {
         let candidate = hfdrive_core::names::collision_key(path.as_str());
-        if candidate.strip_prefix(folded.as_slice()).is_some_and(|rest| {
-            rest.first() == Some(&b'/')
-        }) {
+        if candidate
+            .strip_prefix(folded.as_slice())
+            .is_some_and(|rest| rest.first() == Some(&b'/'))
+        {
             quarantined.insert(path.clone());
         }
     }
@@ -2806,9 +2986,10 @@ pub(crate) fn path_is_quarantined(
         return true;
     }
     let folded_path = hfdrive_core::names::collision_key(path.as_str());
-    if quarantined.iter().any(|blocked| {
-        hfdrive_core::names::collision_key(blocked.as_str()) == folded_path
-    }) {
+    if quarantined
+        .iter()
+        .any(|blocked| hfdrive_core::names::collision_key(blocked.as_str()) == folded_path)
+    {
         return true;
     }
     let depth = path.as_str().matches('/').count() + 1;
@@ -2816,9 +2997,9 @@ pub(crate) fn path_is_quarantined(
         path_prefix(path, components).is_some_and(|prefix| {
             let folded = hfdrive_core::names::collision_key(prefix.as_str());
             quarantined.contains(&prefix)
-                || quarantined.iter().any(|blocked| {
-                    hfdrive_core::names::collision_key(blocked.as_str()) == folded
-                })
+                || quarantined
+                    .iter()
+                    .any(|blocked| hfdrive_core::names::collision_key(blocked.as_str()) == folded)
         })
     })
 }
@@ -2947,6 +3128,7 @@ async fn step_pending<R: RemoteOps>(
     pending: &PendingTransition,
     committed: Option<ItemState>,
     complete: bool,
+    historical_paths: &Occupancy,
     paths: &mut Occupancy,
     overlay: &mut OrdinaryOverlay,
 ) -> Result<(), OrdinaryError> {
@@ -3067,18 +3249,43 @@ async fn step_pending<R: RemoteOps>(
                     // A Hub edit arrived after the `HEAD` commit carried
                     // these bytes: the observed content is the ordinary truth
                     // and is adopted under a fresh transition — never drifted
-                    // past forever.
-                    DestinationCheck::Different(_) => {
-                        import_ordinary(
-                            ctx,
-                            path,
-                            listed,
-                            Some(work.clone()),
-                            committed,
-                            paths,
-                            overlay,
-                        )
-                        .await?;
+                    // past forever. But bytes this transition's own recorded
+                    // evidence proves (the dead write the repair replaces)
+                    // are never a peer edit: the settled content is re-driven
+                    // under that recorded validator while the key proves them.
+                    DestinationCheck::Different(observed) => {
+                        let own = pending
+                            .evidence
+                            .destination
+                            .as_ref()
+                            .filter(|destination| {
+                                destination.size == observed.size
+                                    && destination.validator == observed.validator
+                            })
+                            .map(|destination| (destination.size, destination.sha256));
+                        if let Some((_, own_sha256)) = own {
+                            repair_superseded_write(
+                                ctx,
+                                path,
+                                work,
+                                state,
+                                &observed,
+                                &own_sha256,
+                                overlay,
+                            )
+                            .await?;
+                        } else {
+                            import_ordinary(
+                                ctx,
+                                path,
+                                listed,
+                                Some(work.clone()),
+                                committed,
+                                paths,
+                                overlay,
+                            )
+                            .await?;
+                        }
                     }
                     // A Hub removal arrived after the `HEAD` commit carried
                     // these bytes: reconcile it exactly like a directly
@@ -3176,6 +3383,162 @@ async fn step_pending<R: RemoteOps>(
                 };
                 let work = recovered.as_ref().unwrap_or(work);
                 let staging = work.staging.clone().ok_or(OrdinaryError::Format)?;
+                // The observed bytes are exactly this device's own dispatched
+                // key write. While its publication is unresolved the write
+                // stays bound to that operation's resolution — never
+                // re-imported as a peer edit and never re-emitted as a catalog
+                // mutation. Once the operation resolved, the committed catalog
+                // decides what the key must hold: its content carried means the
+                // write settled (bookkeeping only), while proven different
+                // content is a supersession — the dead write is replaced by
+                // that settled content under the very validator that proved
+                // it. A key carrying different observed bytes is a genuine
+                // peer edit and imports normally.
+                match own_dispatched_write(ctx, work, desired_size, &desired_sha256).await? {
+                    None => {}
+                    Some(own) => {
+                        let carried = live.as_ref().is_some_and(|state| {
+                            state.content_size == Some(desired_size)
+                                && state.content_sha256 == Some(desired_sha256)
+                        });
+                        match (own, carried) {
+                            (OwnWrite::Unresolved, _) => {
+                                // Bound to its own operation's resolution.
+                                overlay.drift += 1;
+                                return Ok(());
+                            }
+                            (OwnWrite::Resolved, true) => {
+                                // Verified byte agreement with the committed
+                                // binding settles first: equal bytes under a
+                                // re-bound version/revision settle onto that
+                                // current binding instead of drifting forever.
+                                if let Some(state) = live.as_ref() {
+                                    match settle_adopted(
+                                        ctx,
+                                        path,
+                                        work,
+                                        state,
+                                        desired_size,
+                                        desired_sha256,
+                                        &proven.validator,
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => {}
+                                        Err(OrdinaryError::Stale) => overlay.drift += 1,
+                                        Err(error) => return Err(error),
+                                    }
+                                } else {
+                                    overlay.drift += 1;
+                                }
+                                return Ok(());
+                            }
+                            (OwnWrite::Resolved, false) => {
+                                if let Some(state) = live.as_ref().filter(|state| {
+                                    state.kind == ItemKind::File
+                                        && state.content_size.is_some()
+                                        && state.content_sha256.is_some()
+                                }) {
+                                    repair_superseded_write(
+                                        ctx,
+                                        path,
+                                        work,
+                                        state,
+                                        &proven,
+                                        &desired_sha256,
+                                        overlay,
+                                    )
+                                    .await?;
+                                } else {
+                                    // No live occupant at the old path is not
+                                    // deletion proof: HEAD may have moved this
+                                    // identity while its resolved ordinary write
+                                    // remained behind. Classify by the pending
+                                    // item's identity in the immutable committed
+                                    // namespace, never by the old path's absence.
+                                    let item_id = agreed_item_id(&work.record.agreed);
+                                    let destination = historical_paths
+                                        .live_location(item_id)
+                                        .filter(|(destination, state)| {
+                                            *destination != path && state.kind == ItemKind::File
+                                        })
+                                        .map(|(destination, state)| {
+                                            (destination.clone(), state.clone())
+                                        });
+                                    let cleanup = if let Some((destination, state)) = destination {
+                                        let expected =
+                                            match (state.content_size, state.content_sha256) {
+                                                (Some(size), Some(sha256)) => Some((size, sha256)),
+                                                _ => None,
+                                            };
+                                        let safe = match expected {
+                                            Some((size, sha256)) => matches!(
+                                                verify_destination(
+                                                    ctx,
+                                                    &destination,
+                                                    size,
+                                                    &sha256,
+                                                )
+                                                .await?,
+                                                DestinationCheck::Matched(_)
+                                            ),
+                                            None => false,
+                                        };
+                                        Some((
+                                            TransitionKind::RenameCleanup,
+                                            DesiredState::RenameCleanup { destination },
+                                            expected.map(|(size, sha256)| CandidateEvidence {
+                                                upload_id: None,
+                                                size,
+                                                sha256,
+                                            }),
+                                            safe.then(|| MANUAL_REMOVE_OLD_NAME.to_owned()),
+                                        ))
+                                    } else if historical_paths.deleted_at(path, item_id).is_some() {
+                                        // Only this identity's actual tombstone
+                                        // authorizes plain deletion cleanup.
+                                        Some((
+                                            TransitionKind::Delete,
+                                            DesiredState::Deleted,
+                                            None,
+                                            Some(MANUAL_DELETE_PATH.to_owned()),
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((kind, desired, candidate, action)) = cleanup {
+                                        ordinary_agreement::record_pending(
+                                            ctx.state,
+                                            ctx.remote,
+                                            ctx.connection,
+                                            &ctx.binding,
+                                            path,
+                                            Some(work),
+                                            item_id,
+                                            kind,
+                                            desired,
+                                            TransitionEvidence {
+                                                candidate,
+                                                destination: Some(ordinary_agreement::destination(
+                                                    &proven,
+                                                    desired_sha256,
+                                                )),
+                                            },
+                                            action,
+                                            None,
+                                            Some(pending.operation_id),
+                                            ctx.cancel,
+                                        )
+                                        .await?;
+                                    } else {
+                                        overlay.drift += 1;
+                                    }
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
                 match ordinary_agreement::bound_object(pending, &staging) {
                     // The staging is bound to this exact transition
                     // (operation, upload, size and digest all match its
@@ -3374,15 +3737,17 @@ async fn settle_adopted<R: RemoteOps>(
         revision: state.content_operation,
     };
     ordinary_agreement::settle_present(
-        ctx.state,
-        ctx.remote,
-        ctx.connection,
+        &ordinary_agreement::AgreementContext::new(
+            ctx.state,
+            ctx.remote,
+            ctx.connection,
+            ctx.cancel,
+        ),
         &ctx.binding,
         path,
         work,
         &content,
         work.staging.as_ref(),
-        ctx.cancel,
     )
     .await
     .map(|_| ())
@@ -3415,17 +3780,19 @@ async fn settle_observed_reality<R: RemoteOps>(
                     .pending
                     .as_ref()
                     .map(|pending| pending.operation_id)
-                    .unwrap_or_else(OperationId::new),
+                    .unwrap_or_default(),
             };
             match ordinary_agreement::settle_deleted(
-                ctx.state,
-                ctx.remote,
-                ctx.connection,
+                &ordinary_agreement::AgreementContext::new(
+                    ctx.state,
+                    ctx.remote,
+                    ctx.connection,
+                    ctx.cancel,
+                ),
                 &ctx.binding,
                 path,
                 work,
                 &deletion,
-                ctx.cancel,
             )
             .await
             {
@@ -3457,15 +3824,17 @@ async fn settle_observed_reality<R: RemoteOps>(
                         revision: state.content_operation,
                     };
                     match ordinary_agreement::settle_present(
-                        ctx.state,
-                        ctx.remote,
-                        ctx.connection,
+                        &ordinary_agreement::AgreementContext::new(
+                            ctx.state,
+                            ctx.remote,
+                            ctx.connection,
+                            ctx.cancel,
+                        ),
                         &ctx.binding,
                         path,
                         work,
                         &content,
                         work.staging.as_ref(),
-                        ctx.cancel,
                     )
                     .await
                     {
@@ -4356,7 +4725,7 @@ pub(crate) async fn publish_ordinary<R: RemoteOps>(
     let mut replaces: Vec<KeyWrite> = Vec::new();
     let mut unproven_creates = 0usize;
     for job in &jobs {
-        let write = match plan_ordinary_key(ctx, job, overlay, &mut publication).await {
+        let write = match plan_ordinary_key(ctx, job, None, overlay, &mut publication).await {
             Ok(Some(write)) => write,
             Ok(None) => continue,
             // A CAS race on the path's agreement record (or a stale agreement
@@ -4393,7 +4762,7 @@ pub(crate) async fn publish_ordinary<R: RemoteOps>(
     for write in creates {
         let before = publication.unlanded;
         match dispatch_ordinary_key(ctx, &write, captured, &mut publication).await {
-            Ok(()) => {}
+            Ok(_) => {}
             // A CAS race on the path's agreement record replans; the write is
             // not dispatched and the commit stays blocked.
             Err(OrdinaryError::Stale) => publication.unlanded += 1,
@@ -4417,7 +4786,7 @@ pub(crate) async fn publish_ordinary<R: RemoteOps>(
     } else {
         for write in replaces {
             match dispatch_ordinary_key(ctx, &write, captured, &mut publication).await {
-                Ok(()) => {}
+                Ok(_) => {}
                 // A CAS race on the path's agreement record replans; the write
                 // is not dispatched and the commit stays blocked.
                 Err(OrdinaryError::Stale) => publication.unlanded += 1,
@@ -4836,6 +5205,7 @@ struct KeyWrite {
 async fn plan_ordinary_key<R: RemoteOps>(
     ctx: &OrdinaryContext<'_, R>,
     job: &KeyJob,
+    decided: Option<&AgreementWork>,
     overlay: &OrdinaryOverlay,
     publication: &mut OrdinaryPublication,
 ) -> Result<Option<KeyWrite>, OrdinaryError> {
@@ -4858,7 +5228,7 @@ async fn plan_ordinary_key<R: RemoteOps>(
     if path_is_quarantined(path, &overlay.quarantined) || overlay.replan.contains(path) {
         return Err(OrdinaryError::Stale);
     }
-    let previous = ordinary_agreement::load(
+    let current = ordinary_agreement::load(
         ctx.state,
         ctx.remote,
         ctx.connection,
@@ -4867,6 +5237,25 @@ async fn plan_ordinary_key<R: RemoteOps>(
         ctx.cancel,
     )
     .await?;
+    let previous = match decided {
+        Some(decided) => {
+            // A repair's destination guard and its agreement CAS authorize
+            // different facts. The guard proves which ordinary bytes may be
+            // replaced; only the original agreement revision authorizes
+            // installing this repair's pending record. If a peer advanced the
+            // agreement after collection, replan instead of installing over
+            // the freshly loaded peer record — even when a same-representation
+            // destination ETag would still accept the old write guard.
+            if current
+                .as_ref()
+                .is_none_or(|current| current.record != decided.record)
+            {
+                return Err(OrdinaryError::Stale);
+            }
+            Some(decided.clone())
+        }
+        None => current,
+    };
 
     // Unchanged: the agreed content is exactly the final content and the key
     // still carries its agreed validator. No write, no new validator.
@@ -4996,7 +5385,7 @@ async fn dispatch_ordinary_key<R: RemoteOps>(
     write: &KeyWrite,
     captured: &BTreeMap<UploadId, StableSnapshot>,
     publication: &mut OrdinaryPublication,
-) -> Result<(), OrdinaryError> {
+) -> Result<Option<AgreementWork>, OrdinaryError> {
     let KeyWrite {
         path,
         item_id,
@@ -5133,7 +5522,11 @@ async fn dispatch_ordinary_key<R: RemoteOps>(
     if let Some(snapshot_id) = unowned_snapshot {
         ordinary_agreement::retire_staged_snapshot(ctx.state, ctx.connection, snapshot_id).await;
     }
-    outcome
+    outcome?;
+    // The exact revision this write installed travels with its result: a
+    // settlement later proves against it and never against a peer's newer
+    // record.
+    Ok(installed)
 }
 
 /// Persists the exact write source before dispatch. If the agreement mirror
@@ -5175,6 +5568,164 @@ async fn remember_validator<R: RemoteOps>(
     // than letting one finished batch member consume the next member's budget.
     staging.snapshot_id = None;
     ordinary_agreement::record_staging(ctx.state, ctx.connection, path, work, &staging).await?;
+    Ok(())
+}
+
+/// The resolution state of this device's own dispatched ordinary-key write.
+#[derive(Clone, Copy)]
+enum OwnWrite {
+    /// The publication is still resolving: the write stays bound to its
+    /// operation's outcome and is never re-imported or re-emitted.
+    Unresolved,
+    /// The row settled (completion retains its object binding): the write's
+    /// own operation has conclusively resolved, so the committed catalog
+    /// decides what the key must hold.
+    Resolved,
+}
+
+/// The disposition of the observed key bytes that are exactly this device's
+/// own dispatched ordinary-key write (its staged object matches the bytes and
+/// its operation row still binds them). `None` means the bytes are not that
+/// write — a key carrying different bytes is a genuinely peer-written object
+/// and imports normally. A write whose content the committed catalog carries
+/// settles before this proof is consulted.
+async fn own_dispatched_write<R: RemoteOps>(
+    ctx: &OrdinaryContext<'_, R>,
+    work: &AgreementWork,
+    size: u64,
+    sha256: &Sha256Digest,
+) -> Result<Option<OwnWrite>, OrdinaryError> {
+    let Some(staging) = work.staging.as_ref() else {
+        return Ok(None);
+    };
+    let Some(object) = staging.object.as_ref() else {
+        return Ok(None);
+    };
+    if object.size != size || object.sha256 != *sha256 {
+        return Ok(None);
+    }
+    let Some(catalog_operation) = staging.catalog_operation else {
+        return Ok(None);
+    };
+    let Ok(operation) = OperationId::from_uuid(catalog_operation) else {
+        return Ok(None);
+    };
+    let row = ctx.state.outbox_entry(ctx.connection, operation).await?;
+    Ok(row
+        .filter(|row| {
+            row.object_ref
+                .as_ref()
+                .is_some_and(|bound| bound.size == size && bound.sha256 == *sha256)
+        })
+        .map(|row| {
+            if row.state == hfdrive_state::OutboxState::Complete {
+                OwnWrite::Resolved
+            } else {
+                OwnWrite::Unresolved
+            }
+        }))
+}
+
+/// Replaces this device's proven dead write at the key with the settled
+/// committed content — guarded by the exact validator that proved the dead
+/// bytes, so a peer's intervening write is never overwritten — then verifies
+/// the destination and settles the agreement onto the settled record. The
+/// dead write's own payload stays retained history; nothing is deleted.
+#[allow(clippy::too_many_arguments)]
+async fn repair_superseded_write<R: RemoteOps>(
+    ctx: &OrdinaryContext<'_, R>,
+    path: &OrdinaryPath,
+    work: &AgreementWork,
+    state: &ItemState,
+    proven: &OrdinaryObject,
+    proven_sha256: &Sha256Digest,
+    overlay: &mut OrdinaryOverlay,
+) -> Result<(), OrdinaryError> {
+    let (Some(version_id), Some(size), Some(sha256)) = (
+        state.content_version_id,
+        state.content_size,
+        state.content_sha256,
+    ) else {
+        overlay.drift += 1;
+        return Ok(());
+    };
+    let record =
+        crate::sync::remote::version_record(ctx.remote, ctx.workspace, version_id, ctx.cancel)
+            .await?;
+    let object = ObjectRef {
+        key: record.object_key,
+        sha256: record.sha256,
+        size: record.size,
+        xet_file_id: record.xet_file_id.ok_or(RemoteError::InvalidResponse)?,
+    };
+    // The guard captured while this pass proved the dead bytes authorizes
+    // exactly this replacement.
+    overlay.guards.insert(
+        path.clone(),
+        Some(ordinary_agreement::destination(proven, *proven_sha256)),
+    );
+    let job = KeyJob {
+        path: path.clone(),
+        item_id: state.item_id,
+        version_id,
+        size,
+        sha256,
+        object,
+        kind: TransitionKind::Publish,
+        operation: state.item_revision,
+        display: Some(record.display),
+        prior_path: None,
+        ancestor_move: None,
+    };
+    let mut publication = OrdinaryPublication::default();
+    let installed = match plan_ordinary_key(ctx, &job, Some(work), overlay, &mut publication).await
+    {
+        Ok(Some(write)) => {
+            dispatch_ordinary_key(ctx, &write, &BTreeMap::new(), &mut publication).await?
+        }
+        // The key already holds exactly the settled content: nothing to write.
+        Ok(None) => None,
+        // A stale agreement binding (or a lost guard race) replans: both
+        // versions stay untouched and the next pass re-proves.
+        Err(OrdinaryError::Stale) => {
+            overlay.drift += 1;
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    // Verify the destination and settle: the digest-proving GET is the same
+    // settlement proof the adoption path uses. The settlement carries the
+    // exact revision this repair installed — if a peer installed newer
+    // pending work between the write and this proof, the CAS refuses (never
+    // erasing the peer's transition) and the path defers to a later pass.
+    match verify_destination(ctx, path, size, &sha256).await? {
+        DestinationCheck::Matched(matched) => {
+            overlay.guards.insert(
+                path.clone(),
+                Some(ordinary_agreement::destination(&matched, sha256)),
+            );
+            let Some(installed) = installed else {
+                overlay.drift += 1;
+                return Ok(());
+            };
+            match settle_adopted(
+                ctx,
+                path,
+                &installed,
+                state,
+                size,
+                sha256,
+                &matched.validator,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(OrdinaryError::Stale) => overlay.drift += 1,
+                Err(error) => return Err(error),
+            }
+        }
+        _ => overlay.drift += 1,
+    }
     Ok(())
 }
 
@@ -5234,7 +5785,7 @@ async fn record_publish_pending<R: RemoteOps>(
         Some(staging) => staging.clone(),
         None => ordinary_agreement::staging(
             OperationId::new(),
-            upload_id.unwrap_or_else(UploadId::new),
+            upload_id.unwrap_or_default(),
             version_id,
         ),
     };
@@ -5385,6 +5936,7 @@ mod tests {
         reupload_verify: Mutex<BTreeMap<String, Vec<u8>>>,
         denied_reads: Mutex<BTreeSet<String>>,
         raced_records: Mutex<BTreeSet<String>>,
+        record_after_write: Mutex<BTreeMap<String, (Bytes, String)>>,
         opens: Mutex<BTreeMap<String, usize>>,
         etag: AtomicU64,
         stop_after: AtomicU64,
@@ -5505,10 +6057,6 @@ mod tests {
         /// as read-only): its copy can not be proven at its key this round.
         fn deny_read_of(&self, key: &str) {
             self.denied_reads.lock().unwrap().insert(key.to_owned());
-        }
-
-        fn allow_read_of(&self, key: &str) {
-            self.denied_reads.lock().unwrap().remove(key);
         }
 
         /// The next control-record write of one exact path loses its CAS
@@ -5893,7 +6441,7 @@ mod tests {
                     .as_str()
                     .strip_prefix("page:")
                     .and_then(|rest| rest.parse::<usize>().ok())
-                    .ok_or_else(|| RemoteError::InvalidResponse)?,
+                    .ok_or(RemoteError::InvalidResponse)?,
             };
             let objects = self.bucket.objects.lock().unwrap();
             let hidden = self.bucket.hidden.lock().unwrap();
@@ -6168,6 +6716,24 @@ mod tests {
                     content_id,
                 },
             );
+            if let Some((bytes, validator)) = self
+                .bucket
+                .record_after_write
+                .lock()
+                .unwrap()
+                .remove(path.as_str())
+            {
+                // A peer's already-CASed agreement lands after this device's
+                // ordinary PUT but before its destination proof and settlement.
+                let key = hfdrive_core::path_agreement::entry_key(path)
+                    .as_str()
+                    .to_owned();
+                self.bucket
+                    .records
+                    .lock()
+                    .unwrap()
+                    .insert(key, (bytes, validator));
+            }
             if lose {
                 // The effect landed but its answer was lost: unknown until
                 // the destination bytes decide.
@@ -6494,7 +7060,7 @@ mod tests {
             schema_version: hfdrive_core::format::SCHEMA_VERSION,
             workspace_id: workspace,
             version_id: version,
-            object_key: object.key.clone(),
+            object_key: object.key,
             size: object.size,
             sha256: object.sha256,
             xet_file_id: Some(object.xet_file_id.clone()),
@@ -6553,6 +7119,765 @@ mod tests {
                 .is_none()
         );
         next
+    }
+
+    struct ResolvedWriteScenario {
+        fixture: TestConnection,
+        remote: EngineRemote,
+        scheduler: Scheduler,
+        cancel: CancellationToken,
+        path: OrdinaryPath,
+        item: ItemState,
+        operation: OperationId,
+        version: VersionId,
+        object: ObjectRef,
+    }
+
+    /// A resolved local content operation whose ordinary key still holds its
+    /// dispatched bytes and whose shared Publish transition has not settled.
+    /// The committed catalog is supplied by each test, covering re-binding,
+    /// repair, deletion and CAS-race branches from the same durable state.
+    async fn resolved_write_scenario(bytes: &[u8]) -> ResolvedWriteScenario {
+        let fixture = connection_fixture().await;
+        let remote = EngineRemote::default();
+        let scheduler = Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let root = view(vec![root_state(fixture.root_item)]);
+        let ctx = context(&fixture, &remote, &scheduler, &cancel, true);
+        let adopted = adopt(&fixture, &ctx, &remote, &root, "a.txt", bytes).await;
+        let item = state_at(&adopted, fixture.root_item, "a.txt");
+        let path = path("a.txt");
+        let decided = ordinary_agreement::load(
+            ctx.state,
+            ctx.remote,
+            ctx.connection,
+            &ctx.binding,
+            &path,
+            ctx.cancel,
+        )
+        .await
+        .unwrap();
+        let operation = OperationId::new();
+        let version = VersionId::new();
+        let object = seed_payload(&remote.bucket, bytes);
+        let mut staging = ordinary_agreement::staging(operation, object.key.upload_id(), version);
+        staging.object = Some(object.clone());
+        staging.validator = Some(remote.bucket.etag("a.txt"));
+        staging.item_id = Some(*item.item_id.as_uuid());
+        staging.catalog_operation = Some(*operation.as_uuid());
+        ordinary_agreement::record_pending(
+            ctx.state,
+            ctx.remote,
+            ctx.connection,
+            &ctx.binding,
+            &path,
+            decided.as_ref(),
+            item.item_id,
+            TransitionKind::Publish,
+            DesiredState::Content {
+                size: bytes.len() as u64,
+                sha256: Sha256Digest::of(bytes),
+            },
+            TransitionEvidence {
+                candidate: Some(ordinary_agreement::candidate(
+                    bytes.len() as u64,
+                    Sha256Digest::of(bytes),
+                    object.key.upload_id(),
+                )),
+                destination: Some(DestinationEvidence {
+                    size: bytes.len() as u64,
+                    sha256: Sha256Digest::of(bytes),
+                    validator: remote.bucket.etag("a.txt"),
+                }),
+            },
+            None,
+            Some(staging),
+            Some(operation),
+            ctx.cancel,
+        )
+        .await
+        .unwrap();
+        let entry = hfdrive_state::OutboxEntry {
+            connection_id: fixture.connection,
+            operation_id: operation,
+            item_id: Some(item.item_id),
+            base_commit: None,
+            base_json: None,
+            observed_generation: 1,
+            intent_json: serde_json::to_value(crate::sync::outbox::SyncIntent::Content {
+                item_id: *item.item_id.as_uuid(),
+                content: crate::sync::outbox::PendingContent {
+                    upload_id: *object.key.upload_id().as_uuid(),
+                    version_id: *version.as_uuid(),
+                    modified_at: "2026-12-07T00:00:00Z".to_owned(),
+                },
+            })
+            .unwrap(),
+            state: hfdrive_state::OutboxState::Observed,
+            snapshot_id: None,
+            object_ref: Some(object.clone()),
+            candidate_commit: None,
+            candidate_head_json: None,
+            expected_etag: None,
+            retry_class: hfdrive_state::RetryClass::None,
+            next_attempt_at_ms: None,
+        };
+        fixture.account.record_outbox(entry).await.unwrap();
+        let snapshot_id = hfdrive_core::ids::SnapshotId::new();
+        let snapshot_path = fixture.directory.path().join("resolved-write.snap");
+        std::fs::write(&snapshot_path, bytes).unwrap();
+        fixture
+            .account
+            .begin_snapshot(fixture.connection, snapshot_id, snapshot_path)
+            .await
+            .unwrap();
+        fixture
+            .account
+            .bind_snapshot_operation(fixture.connection, snapshot_id, operation)
+            .await
+            .unwrap();
+        fixture
+            .account
+            .complete_snapshot(
+                fixture.connection,
+                snapshot_id,
+                bytes.len() as u64,
+                Sha256Digest::of(bytes),
+            )
+            .await
+            .unwrap();
+        for transition in [
+            hfdrive_state::OutboxTransition::SnapshotReady { snapshot_id },
+            hfdrive_state::OutboxTransition::PayloadReady {
+                object_ref: object.clone(),
+            },
+            hfdrive_state::OutboxTransition::MetadataReady {
+                candidate_commit: CommitId::new(),
+                candidate_head_json: serde_json::Value::Null,
+                expected_etag: "\"resolved\"".to_owned(),
+            },
+            hfdrive_state::OutboxTransition::Published,
+            hfdrive_state::OutboxTransition::LocalApplyPending,
+        ] {
+            fixture
+                .account
+                .transition_outbox(fixture.connection, operation, transition)
+                .await
+                .unwrap();
+        }
+        crate::sync::apply::complete_publication(&fixture.account, fixture.connection, operation)
+            .await
+            .unwrap();
+        ResolvedWriteScenario {
+            fixture,
+            remote,
+            scheduler,
+            cancel,
+            path,
+            item,
+            operation,
+            version,
+            object,
+        }
+    }
+
+    fn resolved_committed(scenario: &ResolvedWriteScenario, state: ItemState) -> CatalogView {
+        view(vec![root_state(scenario.fixture.root_item), state])
+    }
+
+    async fn step_resolved_pending(
+        scenario: &ResolvedWriteScenario,
+        committed: &CatalogView,
+        committed_item: ItemState,
+    ) -> OrdinaryOverlay {
+        let ctx = context(
+            &scenario.fixture,
+            &scenario.remote,
+            &scenario.scheduler,
+            &scenario.cancel,
+            true,
+        );
+        let mut paths = Occupancy::from_view(committed, scenario.fixture.root_item).unwrap();
+        let mut overlay = OrdinaryOverlay::default();
+        let listed = synthetic_entry(&scenario.path, scenario.object.size);
+        let work = ordinary_agreement::load(
+            ctx.state,
+            ctx.remote,
+            ctx.connection,
+            &ctx.binding,
+            &scenario.path,
+            ctx.cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let pending = work.record.pending.clone().unwrap();
+        let owns_dead_staging = work.staging.as_ref().is_some_and(|staging| {
+            staging.object.as_ref().is_some_and(|object| {
+                object.size == scenario.object.size && object.sha256 == scenario.object.sha256
+            })
+        });
+        if pending.operation_id == scenario.operation {
+            assert!(owns_dead_staging, "{:?}", work.staging);
+        }
+        if owns_dead_staging {
+            let staging = work.staging.as_ref().unwrap();
+            assert_eq!(
+                staging.catalog_operation,
+                Some(*scenario.operation.as_uuid()),
+                "the pending staging must name the resolved catalog operation"
+            );
+            let row = ctx
+                .state
+                .outbox_entry(ctx.connection, scenario.operation)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, hfdrive_state::OutboxState::Complete);
+            assert_eq!(row.object_ref, Some(scenario.object.clone()));
+            assert!(matches!(
+                own_dispatched_write(&ctx, &work, scenario.object.size, &scenario.object.sha256)
+                    .await
+                    .unwrap(),
+                Some(OwnWrite::Resolved)
+            ));
+        }
+        let historical_paths = paths.clone();
+        step_pending(
+            &ctx,
+            &scenario.path,
+            Some(&listed),
+            &work,
+            &pending,
+            Some(committed_item),
+            true,
+            &historical_paths,
+            &mut paths,
+            &mut overlay,
+        )
+        .await
+        .unwrap();
+        overlay
+    }
+
+    #[tokio::test]
+    async fn interrupted_resolved_write_repair_restarts_without_overlay_import() {
+        let scenario = resolved_write_scenario(b"dead write").await;
+        let base_bytes = b"settled base";
+        let base_object = seed_payload(&scenario.remote.bucket, base_bytes);
+        let base_version = VersionId::new();
+        let base_revision = OperationId::new();
+        seed_version(
+            &scenario.remote.bucket,
+            scenario.fixture.workspace,
+            base_version,
+            &base_object,
+            "a.txt",
+        );
+        let base = file_state(
+            &file_record(
+                scenario.item.item_id,
+                scenario.fixture.root_item,
+                "a.txt",
+                base_version,
+                base_revision,
+            ),
+            Sha256Digest::of(base_bytes),
+            base_bytes.len() as u64,
+        );
+        let committed = resolved_committed(&scenario, base.clone());
+        let dead_validator = scenario.remote.bucket.etag("a.txt");
+        scenario.remote.bucket.drop_next();
+        let interrupted = step_resolved_pending(&scenario, &committed, base.clone()).await;
+        assert!(interrupted.ops.is_empty(), "{:?}", interrupted.ops);
+        assert!(interrupted.versions.is_empty());
+        assert!(interrupted.drift > 0);
+        assert_eq!(
+            scenario.remote.bucket.bytes_of("a.txt").unwrap(),
+            b"dead write"
+        );
+
+        // Restart from the same shared repair record. The second step does
+        // not import the dead bytes as an overlay; it re-drives the settled
+        // payload under the validator that proved those dead bytes.
+        let repaired = step_resolved_pending(&scenario, &committed, base).await;
+        assert!(repaired.ops.is_empty());
+        assert!(repaired.versions.is_empty());
+        assert_eq!(
+            scenario.remote.bucket.bytes_of("a.txt").unwrap(),
+            base_bytes
+        );
+        assert_eq!(
+            scenario.remote.bucket.writes().last().unwrap(),
+            &format!("ordinary a.txt replace:{dead_validator}")
+        );
+        let settled = agreement(&scenario.fixture, &scenario.path).await.unwrap();
+        assert!(settled.pending.is_none());
+        assert!(matches!(
+            settled.agreed,
+            AgreedState::Present(content) if content.version_id == base_version
+        ));
+        scenario.fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolved_equal_bytes_settle_onto_rebound_version() {
+        let scenario = resolved_write_scenario(b"same bytes").await;
+        let rebound_version = VersionId::new();
+        let rebound_revision = OperationId::new();
+        assert_ne!(rebound_version, scenario.version);
+        let rebound = file_state(
+            &file_record(
+                scenario.item.item_id,
+                scenario.fixture.root_item,
+                "a.txt",
+                rebound_version,
+                rebound_revision,
+            ),
+            Sha256Digest::of(b"same bytes"),
+            10,
+        );
+        let committed = resolved_committed(&scenario, rebound.clone());
+        let overlay = step_resolved_pending(&scenario, &committed, rebound).await;
+        assert!(overlay.ops.is_empty());
+        assert!(overlay.versions.is_empty());
+        assert!(scenario.remote.bucket.writes().is_empty());
+        let settled = agreement(&scenario.fixture, &scenario.path).await.unwrap();
+        assert!(settled.pending.is_none());
+        assert!(matches!(
+            settled.agreed,
+            AgreedState::Present(content)
+                if content.version_id == rebound_version && content.revision == rebound_revision
+        ));
+        scenario.fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolved_write_on_tombstoned_item_records_exact_delete_cleanup() {
+        let scenario = resolved_write_scenario(b"dead bytes").await;
+        let revision = OperationId::new();
+        let mut record = file_record(
+            scenario.item.item_id,
+            scenario.fixture.root_item,
+            "a.txt",
+            VersionId::new(),
+            revision,
+        );
+        record.deleted = true;
+        record.deletion_operation = Some(revision);
+        let tombstone = file_state(&record, Sha256Digest::of(b"dead bytes"), 10);
+        let committed = resolved_committed(&scenario, tombstone.clone());
+        let validator = scenario.remote.bucket.etag("a.txt");
+        let overlay = step_resolved_pending(&scenario, &committed, tombstone).await;
+        assert!(overlay.ops.is_empty());
+        assert!(overlay.versions.is_empty());
+        assert_eq!(
+            scenario.remote.bucket.bytes_of("a.txt").unwrap(),
+            b"dead bytes"
+        );
+        let work = ordinary_agreement::load(
+            &scenario.fixture.account,
+            &scenario.remote,
+            scenario.fixture.connection,
+            &binding(&scenario.fixture),
+            &scenario.path,
+            &scenario.cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let pending = work.record.pending.unwrap();
+        assert_eq!(pending.kind, TransitionKind::Delete);
+        assert_eq!(pending.desired, DesiredState::Deleted);
+        assert_eq!(pending.operation_id, scenario.operation);
+        assert_eq!(pending.manual_action.as_deref(), Some(MANUAL_DELETE_PATH));
+        assert_eq!(
+            pending.evidence.destination,
+            Some(DestinationEvidence {
+                size: 10,
+                sha256: Sha256Digest::of(b"dead bytes"),
+                validator,
+            })
+        );
+        scenario.fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolved_write_on_moved_item_requires_destination_verified_rename_cleanup() {
+        for destination_safe in [true, false] {
+            let scenario = resolved_write_scenario(b"dead bytes").await;
+            let moved_bytes = b"moved content";
+            let moved_version = VersionId::new();
+            let moved_revision = OperationId::new();
+            let moved = file_state(
+                &file_record(
+                    scenario.item.item_id,
+                    scenario.fixture.root_item,
+                    "b.txt",
+                    moved_version,
+                    moved_revision,
+                ),
+                Sha256Digest::of(moved_bytes),
+                moved_bytes.len() as u64,
+            );
+            let committed = view(vec![root_state(scenario.fixture.root_item), moved]);
+            scenario.remote.bucket.put(
+                "b.txt",
+                if destination_safe {
+                    moved_bytes
+                } else {
+                    b"peer replace"
+                },
+            );
+            let ctx = context(
+                &scenario.fixture,
+                &scenario.remote,
+                &scenario.scheduler,
+                &scenario.cancel,
+                true,
+            );
+            let mut paths = Occupancy::from_view(&committed, scenario.fixture.root_item).unwrap();
+            let historical_paths = paths.clone();
+            let mut overlay = OrdinaryOverlay::default();
+            let work = ordinary_agreement::load(
+                ctx.state,
+                ctx.remote,
+                ctx.connection,
+                &ctx.binding,
+                &scenario.path,
+                ctx.cancel,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let pending = work.record.pending.clone().unwrap();
+            let listed = synthetic_entry(&scenario.path, scenario.object.size);
+            step_pending(
+                &ctx,
+                &scenario.path,
+                Some(&listed),
+                &work,
+                &pending,
+                None,
+                true,
+                &historical_paths,
+                &mut paths,
+                &mut overlay,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                scenario.remote.bucket.bytes_of("a.txt").unwrap(),
+                b"dead bytes"
+            );
+            let work = ordinary_agreement::load(
+                ctx.state,
+                ctx.remote,
+                ctx.connection,
+                &ctx.binding,
+                &scenario.path,
+                ctx.cancel,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let pending = work.record.pending.unwrap();
+            assert_eq!(pending.kind, TransitionKind::RenameCleanup);
+            assert_eq!(
+                pending.desired,
+                DesiredState::RenameCleanup {
+                    destination: path("b.txt")
+                }
+            );
+            assert_eq!(
+                pending.manual_action.as_deref(),
+                destination_safe.then_some(MANUAL_REMOVE_OLD_NAME)
+            );
+            let destination = pending.evidence.candidate.unwrap();
+            assert_eq!(destination.size, moved_bytes.len() as u64);
+            assert_eq!(destination.sha256, Sha256Digest::of(moved_bytes));
+            scenario.fixture.state.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn repair_settle_defers_to_peer_pending_record_after_dispatch() {
+        let scenario = resolved_write_scenario(b"dead write").await;
+        let base_bytes = b"settled base";
+        let base_object = seed_payload(&scenario.remote.bucket, base_bytes);
+        let base_version = VersionId::new();
+        let base_revision = OperationId::new();
+        seed_version(
+            &scenario.remote.bucket,
+            scenario.fixture.workspace,
+            base_version,
+            &base_object,
+            "a.txt",
+        );
+        let base = file_state(
+            &file_record(
+                scenario.item.item_id,
+                scenario.fixture.root_item,
+                "a.txt",
+                base_version,
+                base_revision,
+            ),
+            Sha256Digest::of(base_bytes),
+            base_bytes.len() as u64,
+        );
+        let committed = resolved_committed(&scenario, base.clone());
+        let dead_validator = scenario.remote.bucket.etag("a.txt");
+        let entry_key = hfdrive_core::path_agreement::entry_key(&scenario.path)
+            .as_str()
+            .to_owned();
+        let original_shared = scenario
+            .remote
+            .bucket
+            .records
+            .lock()
+            .unwrap()
+            .get(&entry_key)
+            .cloned()
+            .unwrap();
+
+        // Build the peer's real durable transition, then restore the original
+        // shared record so this device's production repair starts from its own
+        // old decision. The test bucket installs the captured peer CAS after
+        // the repair PUT and before the repair's settlement proof.
+        let peer = device_fixture(scenario.fixture.workspace, scenario.fixture.root_item).await;
+        let peer_work = ordinary_agreement::load(
+            &peer.account,
+            &scenario.remote,
+            peer.connection,
+            &binding(&peer),
+            &scenario.path,
+            &scenario.cancel,
+        )
+        .await
+        .unwrap();
+        let peer_operation = OperationId::new();
+        let peer_version = VersionId::new();
+        let peer_object = seed_payload(&scenario.remote.bucket, b"peer transition");
+        let mut peer_staging =
+            ordinary_agreement::staging(peer_operation, peer_object.key.upload_id(), peer_version);
+        peer_staging.object = Some(peer_object.clone());
+        peer_staging.item_id = Some(*scenario.item.item_id.as_uuid());
+        peer_staging.catalog_operation = Some(*peer_operation.as_uuid());
+        let peer_record = ordinary_agreement::record_pending(
+            &peer.account,
+            &scenario.remote,
+            peer.connection,
+            &binding(&peer),
+            &scenario.path,
+            peer_work.as_ref(),
+            scenario.item.item_id,
+            TransitionKind::Publish,
+            DesiredState::Content {
+                size: peer_object.size,
+                sha256: peer_object.sha256,
+            },
+            TransitionEvidence {
+                candidate: Some(ordinary_agreement::candidate(
+                    peer_object.size,
+                    peer_object.sha256,
+                    peer_object.key.upload_id(),
+                )),
+                destination: Some(DestinationEvidence {
+                    size: scenario.object.size,
+                    sha256: scenario.object.sha256,
+                    validator: dead_validator.clone(),
+                }),
+            },
+            None,
+            Some(peer_staging),
+            Some(peer_operation),
+            &scenario.cancel,
+        )
+        .await
+        .unwrap();
+        let peer_shared = scenario
+            .remote
+            .bucket
+            .records
+            .lock()
+            .unwrap()
+            .get(&entry_key)
+            .cloned()
+            .unwrap();
+        scenario
+            .remote
+            .bucket
+            .records
+            .lock()
+            .unwrap()
+            .insert(entry_key, original_shared);
+        scenario
+            .remote
+            .bucket
+            .record_after_write
+            .lock()
+            .unwrap()
+            .insert(scenario.path.as_str().to_owned(), peer_shared);
+
+        // Collection drives the actual resolved-write repair: planning,
+        // pending installation, guarded dispatch, destination verification
+        // and settlement all run in their production order.
+        let overlay = step_resolved_pending(&scenario, &committed, base).await;
+        assert!(overlay.drift > 0);
+        assert_eq!(
+            scenario.remote.bucket.bytes_of("a.txt").unwrap(),
+            base_bytes
+        );
+        assert_eq!(
+            scenario.remote.bucket.writes().last().unwrap(),
+            &format!("ordinary a.txt replace:{dead_validator}")
+        );
+        let shared = scenario
+            .remote
+            .read_sync_record(&scenario.path, &scenario.cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            shared.bytes.as_ref(),
+            hfdrive_core::path_agreement::to_bytes(&peer_record.record)
+                .unwrap()
+                .as_slice(),
+            "the peer's newer pending record survives the deferred settlement"
+        );
+        scenario.fixture.state.close().await.unwrap();
+        peer.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn repair_replans_when_peer_settles_before_installation() {
+        let scenario = resolved_write_scenario(b"old A").await;
+        let repair_bytes = b"repair B";
+        let repair_object = seed_payload(&scenario.remote.bucket, repair_bytes);
+        let repair_version = VersionId::new();
+        let repair_revision = OperationId::new();
+        seed_version(
+            &scenario.remote.bucket,
+            scenario.fixture.workspace,
+            repair_version,
+            &repair_object,
+            "a.txt",
+        );
+        let repair = file_state(
+            &file_record(
+                scenario.item.item_id,
+                scenario.fixture.root_item,
+                "a.txt",
+                repair_version,
+                repair_revision,
+            ),
+            Sha256Digest::of(repair_bytes),
+            repair_bytes.len() as u64,
+        );
+        let ctx = context(
+            &scenario.fixture,
+            &scenario.remote,
+            &scenario.scheduler,
+            &scenario.cancel,
+            true,
+        );
+        let original = ordinary_agreement::load(
+            ctx.state,
+            ctx.remote,
+            ctx.connection,
+            &ctx.binding,
+            &scenario.path,
+            ctx.cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let dead_validator = scenario.remote.bucket.etag("a.txt");
+        let proven = OrdinaryObject {
+            size: scenario.object.size,
+            validator: dead_validator.clone(),
+        };
+        let mut overlay = frozen_overlay(
+            &scenario.path,
+            scenario.object.size,
+            scenario.object.sha256,
+            dead_validator.clone(),
+        );
+
+        // The peer settles the old operation onto A before the stale worker's
+        // installation. A is the same representation and deliberately keeps
+        // exactly the strong ETag the stale worker captured, so the destination
+        // guard alone would accept its B repair; only agreement freshness can
+        // prevent that repair from overwriting the peer's newer decision.
+        let peer = device_fixture(scenario.fixture.workspace, scenario.fixture.root_item).await;
+        let peer_work = ordinary_agreement::load(
+            &peer.account,
+            &scenario.remote,
+            peer.connection,
+            &binding(&peer),
+            &scenario.path,
+            &scenario.cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let peer_ctx = context(
+            &peer,
+            &scenario.remote,
+            &scenario.scheduler,
+            &scenario.cancel,
+            true,
+        );
+        settle_adopted(
+            &peer_ctx,
+            &scenario.path,
+            &peer_work,
+            &scenario.item,
+            scenario.object.size,
+            scenario.object.sha256,
+            &dead_validator,
+        )
+        .await
+        .unwrap();
+        let peer_settled = scenario
+            .remote
+            .read_sync_record(&scenario.path, &scenario.cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        let peer_record = hfdrive_core::path_agreement::from_bytes(&peer_settled.bytes).unwrap();
+        assert!(peer_record.revision > original.record.revision);
+        assert!(peer_record.pending.is_none());
+        assert_eq!(scenario.remote.bucket.etag("a.txt"), dead_validator);
+
+        repair_superseded_write(
+            &ctx,
+            &scenario.path,
+            &original,
+            &repair,
+            &proven,
+            &scenario.object.sha256,
+            &mut overlay,
+        )
+        .await
+        .unwrap();
+
+        assert!(overlay.drift > 0);
+        assert_eq!(scenario.remote.bucket.bytes_of("a.txt").unwrap(), b"old A");
+        assert!(
+            scenario.remote.bucket.writes().is_empty(),
+            "the stale repair never dispatches over the peer's restored A"
+        );
+        let shared = scenario
+            .remote
+            .read_sync_record(&scenario.path, &scenario.cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(shared.bytes, peer_settled.bytes);
+        scenario.fixture.state.close().await.unwrap();
+        peer.state.close().await.unwrap();
     }
 
     // -----------------------------------------------------------------------
@@ -8648,10 +9973,9 @@ mod tests {
         let a_state = state_at(&committed, fixture.root_item, "a.txt");
         assert_eq!(a_state.content_sha256, Some(Sha256Digest::of(b"aaaa")));
         assert!(
-            crate::sync::ordinary::catalog_paths(&committed, fixture.root_item)
+            !crate::sync::ordinary::catalog_paths(&committed, fixture.root_item)
                 .unwrap()
-                .get(&path("b.txt"))
-                .is_none(),
+                .contains_key(&path("b.txt")),
             "the failed path is never claimed"
         );
 
@@ -9149,15 +10473,17 @@ mod tests {
             revision: OperationId::new(),
         };
         let result = ordinary_agreement::settle_present(
-            &fixture_a.account,
-            &remote,
-            fixture_a.connection,
+            &ordinary_agreement::AgreementContext::new(
+                &fixture_a.account,
+                &remote,
+                fixture_a.connection,
+                &cancel,
+            ),
             &binding_a,
             &path,
             &proved,
             &content,
             None,
-            &cancel,
         )
         .await;
         assert!(
@@ -9661,10 +10987,7 @@ mod tests {
         // An invalid response is never weakened into an absence.
         remote.bucket.poison_open_of("a.txt");
         assert!(
-            matches!(
-                verify_destination(&ctx, &path("a.txt"), 4, &Sha256Digest::of(b"aaaa")).await,
-                Err(_)
-            ),
+            verify_destination(&ctx, &path("a.txt"), 4, &Sha256Digest::of(b"aaaa")).await.is_err(),
             "an invalid response stays hard damage"
         );
         fixture.state.close().await.unwrap();
@@ -11026,15 +12349,17 @@ mod tests {
             revision: OperationId::new(),
         };
         ordinary_agreement::settle_present(
-            &fixture_b.account,
-            &remote,
-            fixture_b.connection,
+            &ordinary_agreement::AgreementContext::new(
+                &fixture_b.account,
+                &remote,
+                fixture_b.connection,
+                &cancel,
+            ),
             &binding_b,
             &path("a.txt"),
             &proved,
             &content,
             None,
-            &cancel,
         )
         .await
         .unwrap();
@@ -11616,7 +12941,7 @@ mod tests {
             schema_version: hfdrive_core::format::SCHEMA_VERSION,
             workspace_id: fixture.workspace,
             version_id: version,
-            object_key: replayed_version.object.key.clone(),
+            object_key: replayed_version.object.key,
             size: replayed_version.object.size,
             sha256: replayed_version.object.sha256,
             xet_file_id: Some(replayed_version.object.xet_file_id.clone()),
@@ -13538,9 +14863,7 @@ mod tests {
                 object.key.upload_id(),
                 staged_source(&fixture, object.key.upload_id(), b"new!"),
             );
-            let restore_items = (kind == TransitionKind::Restore)
-                .then(|| BTreeSet::from([old_item.item_id]))
-                .unwrap_or_default();
+            let restore_items = if kind == TransitionKind::Restore { BTreeSet::from([old_item.item_id]) } else { Default::default() };
             let publication = publish_ordinary(
                 &ctx,
                 &committed,
@@ -15999,6 +17322,109 @@ mod tests {
                 .unwrap(),
             0
         );
+        fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn historical_cleanup_freezes_destination_before_collection_overlay() {
+        let fixture = connection_fixture().await;
+        let remote = EngineRemote::default();
+        let scheduler = Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let root = view(vec![root_state(fixture.root_item)]);
+        let ctx = context(&fixture, &remote, &scheduler, &cancel, true);
+        let committed = adopt(&fixture, &ctx, &remote, &root, "old.txt", b"old A").await;
+        let item = state_at(&committed, fixture.root_item, "old.txt");
+        let operation = OperationId::new();
+        let object = seed_payload(&remote.bucket, b"old A");
+        let plan = plan_for(
+            fixture.workspace,
+            vec![RemoteOp {
+                record: ItemRecord {
+                    name: "new.txt".to_owned(),
+                    item_revision: operation,
+                    location_operation: operation,
+                    ..item.to_record()
+                },
+                change: ChangeKind::Location,
+                old_revision: Some(item.item_revision),
+            }],
+            vec![planned_version(
+                item.content_version_id.unwrap(),
+                object,
+                "new.txt",
+            )],
+        );
+        let publication = publish_ordinary(
+            &ctx,
+            &committed,
+            &plan.remote_ops,
+            &plan.versions,
+            &OrdinaryOverlay::default(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(publication.manual, 1);
+        let moved = apply_ops(&committed, &plan.remote_ops, &plan.versions).unwrap();
+
+        // Recreate the historical state: the old path still agrees A but has
+        // no installed cleanup transition yet. The peer replaces new.txt with
+        // B before the very first collection cleanup pass. Lexical collection
+        // visits new.txt first and imports B into its mutable overlay.
+        let old_path = path("old.txt");
+        let old_work = ordinary_agreement::load(
+            ctx.state,
+            ctx.remote,
+            ctx.connection,
+            &ctx.binding,
+            &old_path,
+            ctx.cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        settle_adopted(
+            &ctx,
+            &old_path,
+            &old_work,
+            &item,
+            5,
+            Sha256Digest::of(b"old A"),
+            &remote.bucket.etag("old.txt"),
+        )
+        .await
+        .unwrap();
+        remote.bucket.put("new.txt", b"peer B");
+        let overlay = collect_ordinary(&ctx, &moved).await.unwrap();
+        assert_eq!(
+            overlay.adopted.get(&path("new.txt")),
+            Some(&(6, Sha256Digest::of(b"peer B"))),
+            "the destination replacement is imported before old.txt is visited"
+        );
+
+        // B is not the committed rename destination's A. Verifying B must not
+        // authorize removal of the only remaining A at old.txt.
+        assert_eq!(remote.bucket.bytes_of("old.txt").unwrap(), b"old A");
+        assert_eq!(remote.bucket.bytes_of("new.txt").unwrap(), b"peer B");
+        let work = ordinary_agreement::load(
+            ctx.state,
+            ctx.remote,
+            ctx.connection,
+            &ctx.binding,
+            &old_path,
+            ctx.cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let pending = work.record.pending.unwrap();
+        assert_eq!(pending.kind, TransitionKind::RenameCleanup);
+        assert_eq!(pending.manual_action, None);
+        let intended = pending.evidence.candidate.unwrap();
+        assert_eq!(intended.size, 5);
+        assert_eq!(intended.sha256, Sha256Digest::of(b"old A"));
         fixture.state.close().await.unwrap();
     }
 

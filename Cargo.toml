@@ -48,6 +48,8 @@ hfdrive-protocol = { path = "crates/hfdrive-protocol" }
 
 [patch.crates-io]
 xet-client = { path = "vendor/xet-core/xet-client" }
+xet-data = { path = "vendor/xet-core/xet-data" }
+hf-xet = { path = "vendor/xet-core/hf-xet" }
 
 [profile.release]
 lto = "thin"

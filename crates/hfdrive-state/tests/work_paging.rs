@@ -917,7 +917,7 @@ async fn active_outbox_excludes_completed_history_and_orders_oldest_first() {
 
     // The creation times are row data; the tie rows are inserted newest-id
     // first so only the index order can put tie_lo ahead of tie_hi.
-    let raw = Connection::open(&paths.account(key).database()).unwrap();
+    let raw = Connection::open(paths.account(key).database()).unwrap();
     for (op, created_at_ms) in [
         (oldest, 1_000i64),
         (completed, 1_001),
@@ -1245,7 +1245,7 @@ async fn batched_common_bases_are_one_transaction_and_skip_identical_rows() {
     // transaction, one durable step. Per-row commits would leave the first two
     // rows behind, so partial namespaces are impossible.
     {
-        let raw = Connection::open(&paths.account(key).database()).unwrap();
+        let raw = Connection::open(paths.account(key).database()).unwrap();
         raw.execute_batch(&format!(
             "CREATE TRIGGER abort_third_base BEFORE INSERT ON common_bases
                WHEN NEW.item_id = X'{:032x}'
@@ -1268,7 +1268,7 @@ async fn batched_common_bases_are_one_transaction_and_skip_identical_rows() {
         "an aborted batch leaves no partial namespace behind"
     );
     {
-        let raw = Connection::open(&paths.account(key).database()).unwrap();
+        let raw = Connection::open(paths.account(key).database()).unwrap();
         raw.execute_batch("DROP TRIGGER abort_third_base").unwrap();
     }
 
@@ -1292,7 +1292,7 @@ async fn batched_common_bases_are_one_transaction_and_skip_identical_rows() {
     // write, and a trigger that aborts any UPDATE of the table stays silent
     // only if the batch actually rewrites nothing.
     {
-        let raw = Connection::open(&paths.account(key).database()).unwrap();
+        let raw = Connection::open(paths.account(key).database()).unwrap();
         raw.execute_batch(
             "CREATE TRIGGER refuse_base_rewrite BEFORE UPDATE ON common_bases
              BEGIN SELECT RAISE(ABORT, 'identical row rewritten'); END;",
@@ -1321,7 +1321,7 @@ async fn batched_common_bases_are_one_transaction_and_skip_identical_rows() {
         .unwrap();
     assert_eq!(stored[0], rows[0], "the aborted change is rolled back");
     {
-        let raw = Connection::open(&paths.account(key).database()).unwrap();
+        let raw = Connection::open(paths.account(key).database()).unwrap();
         raw.execute_batch("DROP TRIGGER refuse_base_rewrite")
             .unwrap();
     }
@@ -1402,7 +1402,7 @@ async fn batched_registry_upserts_are_one_transaction_and_skip_identical_rows() 
         .map(|value| item_record(connection_id, fixed_item(value), &format!("file-{value}")))
         .collect();
     {
-        let raw = Connection::open(&paths.account(key).database()).unwrap();
+        let raw = Connection::open(paths.account(key).database()).unwrap();
         raw.execute_batch(&format!(
             "CREATE TRIGGER abort_third_item BEFORE INSERT ON items
                WHEN NEW.item_id = X'{:032x}'
@@ -1427,7 +1427,7 @@ async fn batched_registry_upserts_are_one_transaction_and_skip_identical_rows() 
         );
     }
     {
-        let raw = Connection::open(&paths.account(key).database()).unwrap();
+        let raw = Connection::open(paths.account(key).database()).unwrap();
         raw.execute_batch("DROP TRIGGER abort_third_item").unwrap();
     }
 
@@ -1454,7 +1454,7 @@ async fn batched_registry_upserts_are_one_transaction_and_skip_identical_rows() 
     // batch actually rewrites nothing. A changed row *is* written, and the
     // change is rolled back with its batch if the write is refused.
     {
-        let raw = Connection::open(&paths.account(key).database()).unwrap();
+        let raw = Connection::open(paths.account(key).database()).unwrap();
         raw.execute_batch(
             "CREATE TRIGGER refuse_item_rewrite BEFORE UPDATE ON items
              BEGIN SELECT RAISE(ABORT, 'identical row rewritten'); END;",
@@ -1485,7 +1485,7 @@ async fn batched_registry_upserts_are_one_transaction_and_skip_identical_rows() 
         "the aborted change is rolled back"
     );
     {
-        let raw = Connection::open(&paths.account(key).database()).unwrap();
+        let raw = Connection::open(paths.account(key).database()).unwrap();
         raw.execute_batch("DROP TRIGGER refuse_item_rewrite")
             .unwrap();
     }
@@ -1526,5 +1526,158 @@ async fn batched_registry_upserts_are_one_transaction_and_skip_identical_rows() 
             "a subset batch cannot drop registry rows"
         );
     }
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn projectable_transfer_window_excludes_unfinished_owners_before_the_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = StateStore::open(StatePaths::new(tmp.path().to_path_buf()))
+        .await
+        .unwrap();
+    let key = account_key();
+    store.record_account(account_record(key)).await.unwrap();
+    let connection_id = connected(&store, key).await;
+    let account = store.open_account(key).await.unwrap();
+
+    // One unfinished content upload whose payload journal is consolidated
+    // with its entry and must be excluded before the limit; behind it, in
+    // deterministic keyset order (crafted identifiers settle any timestamp
+    // tie), three projectable rows: an orphan journal, a journal whose
+    // operation already finished, and an independent download range.
+    let unfinished = OperationId::new();
+    account
+        .record_outbox(OutboxEntry::observed(
+            connection_id,
+            unfinished,
+            None,
+            0,
+            serde_json::json!({"kind": "content"}),
+        ))
+        .await
+        .unwrap();
+    let finished = OperationId::new();
+    account
+        .record_outbox(OutboxEntry::observed(
+            connection_id,
+            finished,
+            None,
+            0,
+            serde_json::json!({"kind": "content"}),
+        ))
+        .await
+        .unwrap();
+    complete_metadata_intent(&account, connection_id, finished).await;
+
+    let hidden = TransferId::from_uuid(uuid::Uuid::from_u128(1)).unwrap();
+    let orphan = TransferId::from_uuid(uuid::Uuid::from_u128(2)).unwrap();
+    let finished_journal = TransferId::from_uuid(uuid::Uuid::from_u128(3)).unwrap();
+    let download = TransferId::from_uuid(uuid::Uuid::from_u128(4)).unwrap();
+    let mut hidden_row = transfer(connection_id);
+    hidden_row.transfer_id = hidden;
+    hidden_row.operation_id = Some(unfinished);
+    hidden_row.direction = TransferDirection::Upload;
+    account.record_transfer(hidden_row).await.unwrap();
+    let mut orphan_row = transfer(connection_id);
+    orphan_row.transfer_id = orphan;
+    orphan_row.direction = TransferDirection::Upload;
+    account.record_transfer(orphan_row).await.unwrap();
+    let mut finished_row = transfer(connection_id);
+    finished_row.transfer_id = finished_journal;
+    finished_row.operation_id = Some(finished);
+    finished_row.direction = TransferDirection::Upload;
+    account.record_transfer(finished_row).await.unwrap();
+    let mut download_row = transfer(connection_id);
+    download_row.transfer_id = download;
+    account.record_transfer(download_row).await.unwrap();
+
+    // The generic listing is unchanged: every unfinished row is still there.
+    let all = account
+        .list_transfer_rows(connection_id, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 4);
+
+    // The exclusion runs before the limit, so even the smallest window is
+    // filled by projectable rows (`limit + 1` being the overflow probe): the
+    // hidden companion journal can neither occupy the window nor make a
+    // caller walk past it (bounded work, no per-row owner lookups).
+    let first = account
+        .list_projectable_transfer_rows(connection_id, None, None, 1)
+        .await
+        .unwrap();
+    assert!(
+        first.len() <= 2,
+        "the window answers at most its limit + 1 probe"
+    );
+    assert_eq!(first[0].transfer.transfer_id, orphan);
+    assert!(
+        first.iter().all(|row| row.transfer.transfer_id != hidden),
+        "the excluded companion journal never occupies the window"
+    );
+
+    // Orphan rows and rows whose operation already finished are real
+    // leftover work and stay.
+    let projectable = account
+        .list_projectable_transfer_rows(connection_id, None, None, 10)
+        .await
+        .unwrap();
+    let ids = projectable
+        .iter()
+        .map(|row| row.transfer.transfer_id)
+        .collect::<Vec<_>>();
+    assert_eq!(ids, vec![orphan, finished_journal, download]);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn projectable_transfer_pages_walk_deeply_without_revisiting_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = StateStore::open(StatePaths::new(tmp.path().to_path_buf()))
+        .await
+        .unwrap();
+    let key = account_key();
+    store.record_account(account_record(key)).await.unwrap();
+    let connection_id = connected(&store, key).await;
+    let account = store.open_account(key).await.unwrap();
+
+    // Twelve independent download ranges in deterministic keyset order.
+    let mut expected = Vec::new();
+    for ordinal in 1..=12u128 {
+        let transfer_id = TransferId::from_uuid(uuid::Uuid::from_u128(ordinal)).unwrap();
+        let mut row = transfer(connection_id);
+        row.transfer_id = transfer_id;
+        account.record_transfer(row).await.unwrap();
+        expected.push(transfer_id);
+    }
+
+    // Deep small pages walk the whole window in order: each page resumes
+    // strictly after its predecessor's last row, so no page ever revisits an
+    // earlier row and no row is skipped.
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = account
+            .list_projectable_transfer_rows(connection_id, cursor, None, 2)
+            .await
+            .unwrap();
+        match page.last() {
+            Some(row) => {
+                for row in &page {
+                    seen.push(row.transfer.transfer_id);
+                }
+                cursor = Some(WorkPageCursor {
+                    created_at_ms: row.created_at_ms,
+                    work_id: *row.transfer.transfer_id.as_uuid(),
+                });
+            }
+            None => break,
+        }
+        assert!(seen.len() <= expected.len(), "the walk never overshoots");
+    }
+    assert_eq!(
+        seen, expected,
+        "a deep page-by-page walk sees every row exactly once, in order"
+    );
     store.close().await.unwrap();
 }

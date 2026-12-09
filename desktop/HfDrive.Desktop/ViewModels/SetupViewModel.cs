@@ -1802,7 +1802,7 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
             + $"Local folder: {status.RootPath}\n"
             + $"Mode: {(status.Mode == ConnectionMode.ReadOnly ? "Read-only" : "Writable")}\n"
             + $"Capability: {status.Capability}\n"
-            + $"State: {StatusDisplayText.Get(status.State)}\n"
+            + $"State: {StatusDisplayText.Get(status)}\n"
             + $"Last observed commit: {status.ObservedCommit?.ToString() ?? "none"}\n"
             + $"Published commit: {status.PublishedCommit?.ToString() ?? "none"}\n"
             + $"Applied commit: {status.AppliedCommit?.ToString() ?? "none"}\n"

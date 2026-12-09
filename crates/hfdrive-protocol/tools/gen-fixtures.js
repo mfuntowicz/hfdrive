@@ -141,6 +141,10 @@ const OPTION_ABSENCE = new Set([
   "history_record.parent_commit_id",
   "activity_record.item_id",
   "activity_record.bytes_total",
+  // Legacy event/un-opted shape: the estimate exists only on opted-in
+  // list_activity pages (see the `list_activity_send_progress_*` golds) and
+  // never in `activity_changed` events.
+  "activity_record.send_progress_bytes",
   "activity_record.last_error",
   "connection_status.observed_commit",
   "connection_status.applied_commit",
@@ -404,6 +408,20 @@ gold("list_activity_response_result", "list_activity result page with nested act
   responseEnvelope(REQUEST_ID, "list_activity", {
     result: {
       items: [sampleObject("activity_record")],
+      next_cursor: "activity:2",
+    },
+  }));
+
+gold("list_activity_send_progress_request",
+  "list_activity request with the include_send_progress opt-in (sent only to a provider that advertised activity_send_progress)",
+  requestEnvelope(REQUEST_ID, "list_activity",
+    requestBody("list_activity", { cursor: "activity:1", include_send_progress: true })));
+
+gold("list_activity_send_progress_response_result",
+  "list_activity result from an opted-in page: the record carries the live processing estimate beside the durable counter, absent from un-opted pages and activity_changed events",
+  responseEnvelope(REQUEST_ID, "list_activity", {
+    result: {
+      items: [{ ...sampleObject("activity_record"), send_progress_bytes: "67108864" }],
       next_cursor: "activity:2",
     },
   }));
@@ -921,6 +939,12 @@ const connectBody = (extra = {}) => ({
   ...extra,
 });
 const layoutInvalids = [
+  ["reject_activity_changed_send_progress_member",
+    "activity_changed event whose record carries the opted-in send estimate is rejected: unsolicited events are the legacy record shape and their strict decoders reject the member",
+    rawEnvelope("event", "activity_changed", {
+      sequence: "13",
+      changes: [{ ...sampleObject("activity_record"), send_progress_bytes: "67108864" }],
+    })],
   ["reject_begin_setup_initialize_member",
     "begin_setup request carrying the removed initialize member is rejected: enable versus connect is decided by the provider's own inspection",
     rawEnvelope("request", "begin_setup", beginSetupBody({ initialize: true }))],
@@ -981,12 +1005,28 @@ function schemaForField(f) {
   return base;
 }
 
+// Per-property semantic descriptions that the generic field shapes cannot
+// carry. Keys are `<definition>.<property>`; the value replaces the shape's
+// generic description in the generated schema.
+const FIELD_DOCS = {
+  "activity_record.send_progress_bytes":
+    "nullable; live upload send/processing estimate, never durable completion — only on list_activity pages opted in via include_send_progress and never in activity_changed events; optional object properties are omitted from canonical output",
+  "list_activity_request.include_send_progress":
+    "nullable; opt-in for send_progress_bytes on this page — a client sends it only when the provider advertised the activity_send_progress feature, and absent/false/old clients get records without that member; optional object properties are omitted from canonical output",
+};
+
+function propSchema(definition, f) {
+  const schema = schemaForField(f);
+  const doc = FIELD_DOCS[`${definition}.${f.name}`];
+  return doc ? { ...schema, description: doc } : schema;
+}
+
 function objectSchema(objectName) {
   const props = {};
   const required = [];
   for (const spec of model.OBJECTS[objectName]) {
     const f = parseField(spec);
-    props[f.name] = schemaForField(f);
+    props[f.name] = propSchema(objectName, f);
     if (f.modifier !== "opt") required.push(f.name);
   }
   return {
@@ -1006,7 +1046,7 @@ for (const method of Object.keys(model.REQUESTS)) {
   const props = {}, required = [];
   for (const spec of model.REQUESTS[method]) {
     const f = parseField(spec);
-    props[f.name] = schemaForField(f);
+    props[f.name] = propSchema(`${method}_request`, f);
     if (f.modifier !== "opt") required.push(f.name);
   }
   defs[`${method}_request`] = {
@@ -1016,7 +1056,7 @@ for (const method of Object.keys(model.REQUESTS)) {
   const rprops = {}, rrequired = [];
   for (const spec of model.RESULTS[method]) {
     const f = parseField(spec);
-    rprops[f.name] = schemaForField(f);
+    rprops[f.name] = propSchema(`${method}_result`, f);
     if (f.modifier !== "opt") rrequired.push(f.name);
   }
   defs[`${method}_result`] = {
@@ -1028,7 +1068,7 @@ for (const [eventName, fields] of Object.entries(model.EVENTS)) {
   const props = {}, required = [];
   for (const spec of fields) {
     const f = parseField(spec);
-    props[f.name] = schemaForField(f);
+    props[f.name] = propSchema(`${eventName}_event`, f);
     if (f.modifier !== "opt") required.push(f.name);
   }
   defs[`${eventName}_event`] = {

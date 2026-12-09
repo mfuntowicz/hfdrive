@@ -3,11 +3,21 @@
 //! Every operation here states its preconditions in types and re-checks the
 //! verifiable ones through handles before touching CFAPI:
 //!
-//! * [`set_in_sync`] / [`update_placeholder`] / [`revert_to_normal`] /
-//!   [`convert_published`] bind to the caller's observed [`FileState`]
+//! * [`set_in_sync`] / [`set_not_in_sync`] / [`update_placeholder`] /
+//!   [`revert_to_normal`] / [`convert_published`] / [`convert_pending`] bind
+//!   to the caller's observed [`FileState`]
 //!   **including the expected USN**. A missing expected USN (`None`) is
 //!   never a successful match — the guard returns
 //!   [`GuardMismatch::UsnUnknown`] and the file stays dirty/old.
+//! * The pending-publication transitions keep a first publication honest:
+//!   [`set_not_in_sync`] makes an owned placeholder accepted for capture
+//!   **explicitly** not-in-sync, and [`convert_pending`] turns a plain local
+//!   file awaiting its first publication into a resident placeholder that is
+//!   **not** marked in-sync (every byte stays on disk and the file stays dirty
+//!   until the post-commit [`convert_published`] marks it in-sync). Both
+//!   report the USN they stamped so the caller can rebind it into its capture
+//!   evidence/observation; a replaced or newer file refuses without changing
+//!   bytes or state.
 //! * The strict guard is revalidated **on the final guarded object**: the
 //!   identity/size/mtime/USN evidence is read back through the borrowed
 //!   Win32 alias (`CfReferenceProtectedHandle` +
@@ -313,6 +323,38 @@ pub fn set_in_sync(
     Ok(GuardOutcome::Applied { usn: Some(usn) })
 }
 
+/// Mark a placeholder explicitly **not**-in-sync **only** when the local state
+/// still matches `expect` (identity, size, mtime and exactly the expected USN)
+/// — the same final-handle checks as [`set_in_sync`]. This is the transition a
+/// capture applies to an already owned placeholder it accepted: the file stays
+/// explicitly dirty for the whole pending publication instead of relying on
+/// incidental dirtying. A mismatch — a replaced object, a newer edit, or any
+/// unknown USN — refuses **without changing bytes or state**: the file keeps
+/// whatever in-sync state it had.
+///
+/// The expected state is revalidated on the final guarded object — the same
+/// protected handle that runs `CfSetInSyncState` — so an object replaced
+/// between opens can never be stamped against stale evidence. The returned
+/// USN is the one the stamp landed at; the caller must rebind it into the
+/// capture evidence/observation it publishes, never carry a stale one.
+pub fn set_not_in_sync(
+    path: &Path,
+    expect: &crate::filesystem::volume::FileState,
+) -> Result<GuardOutcome, CfError> {
+    let handle = raw::open_with_oplock(path, true, true).map_err(map_open)?;
+    match alias_guard(&handle, expect) {
+        // No alias: the object cannot be revalidated on this open; refuse.
+        None => return Ok(GuardOutcome::Mismatch(GuardMismatch::StateChanged)),
+        Some(Err(mismatch)) => return Ok(GuardOutcome::Mismatch(mismatch)),
+        Some(Ok(())) => {}
+    }
+    let usn = raw::set_not_in_sync(&handle).map_err(|code| CfError::Win32 {
+        operation: "CfSetInSyncState",
+        code,
+    })?;
+    Ok(GuardOutcome::Applied { usn: Some(usn) })
+}
+
 /// Apply a new immutable version to a placeholder:
 /// `CfUpdatePlaceholder` with `VERIFY_IN_SYNC | MARK_IN_SYNC`, new metadata,
 /// new identity and invalidated old ranges. Requires the strict guard
@@ -388,11 +430,79 @@ pub fn convert_published(
         )
     } else {
         (
-            raw::convert_to_placeholder(&handle, &bytes),
+            raw::convert_to_placeholder(&handle, &bytes, true),
             "CfConvertToPlaceholder",
         )
     };
     let usn = result.map_err(|code| CfError::Win32 { operation, code })?;
+    Ok(GuardOutcome::Applied { usn: Some(usn) })
+}
+
+/// Convert a plain local file awaiting its **first** publication into a
+/// resident placeholder that carries `identity` and is **not** marked in-sync:
+/// the pre-upload counterpart of [`convert_published`], which binds a version
+/// that is already committed and marks it in-sync.
+///
+/// Preconditions, all enforced here — every failure or refusal preserves the
+/// file's bytes and state exactly as-is:
+///
+/// 1. Strict guard against `expect` (identity, size, modification time and
+///    exactly the expected USN), revalidated on the final guarded object —
+///    the same open that runs `CfConvertToPlaceholder`. A replaced object or
+///    a newer edit is [`GuardOutcome::Mismatch`] and changes nothing.
+/// 2. The target is classified first. An existing placeholder that already
+///    carries exactly `identity` is this conversion's own landed result — the
+///    desired end state, counted as applied **without any OS call**, so a
+///    retried or restarted publication reuses the stored identity and never
+///    mints a duplicate. A placeholder carrying any other (or unreadable)
+///    record is never re-bound: it refuses as
+///    [`GuardMismatch::IdentityChanged`].
+/// 3. The conversion runs with `CF_CONVERT_FLAG_NONE`: every byte stays
+///    resident and the placeholder stays **not-in-sync** until the post-commit
+///    [`convert_published`] marks it in-sync. Nothing here ever fabricates a
+///    clean state.
+///
+/// The returned USN is the one the conversion stamped; the caller must rebind
+/// it into the capture evidence/observation it publishes.
+pub fn convert_pending(
+    path: &Path,
+    identity: &PlaceholderIdentity,
+    expect: &crate::filesystem::volume::FileState,
+) -> Result<GuardOutcome, CfError> {
+    if identity.is_directory() {
+        return Err(CfError::Precondition(
+            "a pending publication identity must bind an immutable file version",
+        ));
+    }
+    let handle = raw_volume::open_read_write(path).map_err(map_open)?;
+    if let Err(mismatch) = guard_check(&handle, expect, true) {
+        return Ok(GuardOutcome::Mismatch(mismatch));
+    }
+    let tag = raw_volume::attr_tag(&handle).map_err(map_open)?;
+    let placeholder = crate::filesystem::volume::placeholder_state(tag.attributes, tag.reparse_tag);
+    if placeholder.is_placeholder() {
+        // An earlier attempt's conversion already landed. Reuse exactly this
+        // identity (the caller's stored pending version) — a different or
+        // unreadable record is never re-bound.
+        let current = raw::placeholder_identity(&handle).ok().and_then(|bytes| {
+            decode_readback(&bytes, Some(identity.workspace))
+                .ok()
+                .flatten()
+        });
+        return if current == Some(*identity) {
+            // The strict guard proved `expect` is this file's current state,
+            // so the expected USN is the placeholder's resulting USN.
+            Ok(GuardOutcome::Applied { usn: expect.usn })
+        } else {
+            Ok(GuardOutcome::Mismatch(GuardMismatch::IdentityChanged))
+        };
+    }
+    let bytes = identity.encode();
+    let usn =
+        raw::convert_to_placeholder(&handle, &bytes, false).map_err(|code| CfError::Win32 {
+            operation: "CfConvertToPlaceholder",
+            code,
+        })?;
     Ok(GuardOutcome::Applied { usn: Some(usn) })
 }
 
@@ -906,6 +1016,129 @@ mod tests {
             )
             .is_placeholder()
         );
+    }
+
+    // -- pending-publication transitions ---------------------------------
+
+    /// The pending transitions share the strict final-object guard: a replaced
+    /// object at the path refuses and neither the replacement nor the original
+    /// bytes/state change — the file stays ordinary until a guarded transition
+    /// really applies.
+    #[test]
+    fn pending_transitions_preserve_the_file_when_the_guard_refuses() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pending.txt");
+        std::fs::write(&path, b"pending local bytes").unwrap();
+        let mut expect = crate::filesystem::volume::query_file_state(&path).unwrap();
+        let actual_id = expect.identity.file_id;
+        expect.identity.file_id[0] ^= 1;
+        let identity =
+            PlaceholderIdentity::file(WorkspaceId::new(), ItemId::new(), VersionId::new());
+        assert_eq!(
+            convert_pending(&path, &identity, &expect).unwrap(),
+            GuardOutcome::Mismatch(GuardMismatch::IdentityChanged)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"pending local bytes");
+        let after = crate::filesystem::volume::query_file_state(&path).unwrap();
+        assert_eq!(after.identity.file_id, actual_id);
+        assert!(
+            !crate::filesystem::volume::placeholder_state(
+                after.identity.attributes,
+                after.identity.reparse_tag,
+            )
+            .is_placeholder()
+        );
+    }
+
+    /// A newer edit after the accepted observation refuses the pending
+    /// transition too — the same strict size/mtime/USN checks [`set_in_sync`]
+    /// uses — and the newer bytes stay exactly as the user left them.
+    #[test]
+    fn a_newer_edit_refuses_the_pending_transition_and_keeps_its_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("edited.txt");
+        std::fs::write(&path, b"captured bytes").unwrap();
+        let expect = crate::filesystem::volume::query_file_state(&path).unwrap();
+        std::fs::write(&path, b"newer bytes!").unwrap();
+        let identity =
+            PlaceholderIdentity::file(WorkspaceId::new(), ItemId::new(), VersionId::new());
+        assert_eq!(
+            convert_pending(&path, &identity, &expect).unwrap(),
+            GuardOutcome::Mismatch(GuardMismatch::SizeChanged)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer bytes!");
+        // Same length, different content: only the timestamp/USN evidence can
+        // refuse now, and it must — never a silent acceptance.
+        let expect = crate::filesystem::volume::query_file_state(&path).unwrap();
+        std::fs::write(&path, b"newer bytes?").unwrap();
+        let handle = crate::ffi::volume::open_read_write(&path).unwrap();
+        assert!(
+            matches!(
+                guard_check(&handle, &expect, true),
+                Err(GuardMismatch::TimeChanged
+                    | GuardMismatch::UsnChanged
+                    | GuardMismatch::UsnUnknown)
+            ),
+            "same-size content drift must refuse on time/USN evidence"
+        );
+    }
+
+    /// When the pending conversion cannot run, the user's bytes and the
+    /// ordinary file state survive unchanged — an interrupted or failed
+    /// first-publication attempt never damages the source. Where it does land
+    /// it must be a **resident placeholder that is not in-sync**: the dirty
+    /// state belongs to the post-commit transition, never to this one.
+    #[test]
+    fn a_failed_pending_conversion_keeps_the_user_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("keep.txt");
+        std::fs::write(&path, b"keep these resident bytes").unwrap();
+        let expect = crate::filesystem::volume::query_file_state(&path).unwrap();
+        let identity =
+            PlaceholderIdentity::file(WorkspaceId::new(), ItemId::new(), VersionId::new());
+        // Outside every sync root this conversion cannot land (and no test
+        // fixture registers one); the point is what survives the attempt.
+        let outcome = convert_pending(&path, &identity, &expect);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"keep these resident bytes",
+            "a failed conversion never rewrites or truncates the source"
+        );
+        let after = crate::filesystem::volume::query_file_state(&path).unwrap();
+        let placeholder = crate::filesystem::volume::placeholder_state(
+            after.identity.attributes,
+            after.identity.reparse_tag,
+        );
+        match outcome {
+            Err(_) => assert!(
+                !placeholder.is_placeholder(),
+                "a failed conversion leaves the file ordinary"
+            ),
+            Ok(GuardOutcome::Applied { .. }) => assert!(
+                placeholder.is_placeholder() && !placeholder.is_in_sync(),
+                "a landed pending conversion is a resident, not-in-sync placeholder"
+            ),
+            Ok(GuardOutcome::Mismatch(mismatch)) => {
+                panic!("the guard matched this exact file, got {mismatch:?}")
+            }
+        }
+    }
+
+    /// A pending conversion is for content versions only: a directory identity
+    /// has no immutable file version to publish and is refused before the file
+    /// is ever opened.
+    #[test]
+    fn a_pending_conversion_requires_a_file_version_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dir.txt");
+        std::fs::write(&path, b"untouched").unwrap();
+        let expect = crate::filesystem::volume::query_file_state(&path).unwrap();
+        let identity = PlaceholderIdentity::directory(WorkspaceId::new(), ItemId::new());
+        assert!(matches!(
+            convert_pending(&path, &identity, &expect),
+            Err(CfError::Precondition(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), b"untouched");
     }
 
     // -- placeholder identity read-back (no registration required) ------

@@ -21,6 +21,10 @@ public static class ProtocolConstants
     /// <summary>Default bound on concurrently pending requests per client.</summary>
     public const int DefaultMaxPendingRequests = 128;
 
+    /// <summary>Bound on one admitted frame's write when the per-request
+    /// timeout is disabled (30 s): the send lock is never held forever.</summary>
+    public static readonly TimeSpan FrameWriteTimeout = TimeSpan.FromSeconds(30);
+
     /// <summary>Maximum JSON nesting depth accepted while parsing.</summary>
     public const int MaxJsonDepth = 64;
 

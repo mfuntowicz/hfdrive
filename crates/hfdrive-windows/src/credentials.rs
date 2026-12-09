@@ -135,8 +135,8 @@ fn is_reserved_device_name(name: &str) -> bool {
     // COM1..COM9 / LPT1..LPT9, plus the ¹²³ superscript spellings.
     const SUPERSCRIPT: &[char] = &['¹', '²', '³'];
     for prefix in NUMERIC {
-        if let Some(rest) = upper.strip_prefix(prefix) {
-            if rest.len() == 1 {
+        if let Some(rest) = upper.strip_prefix(prefix)
+            && rest.len() == 1 {
                 let c = rest.chars().next().unwrap();
                 if c.is_ascii_digit() && c != '0' {
                     return true;
@@ -145,7 +145,6 @@ fn is_reserved_device_name(name: &str) -> bool {
                     return true;
                 }
             }
-        }
     }
     false
 }
@@ -261,7 +260,7 @@ impl CredentialStore {
         })?;
         drop(handle);
         let ciphertext = parse_envelope(&bytes)?;
-        unprotect(&ciphertext, entropy).map_err(|code| CredentialError::UnprotectFailed { code })
+        unprotect(ciphertext, entropy).map_err(|code| CredentialError::UnprotectFailed { code })
     }
 
     /// Delete the record stored under `name`. Returns `false` when it was

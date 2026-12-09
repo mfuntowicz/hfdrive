@@ -177,6 +177,30 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Shared services and cancellation for one agreement operation.
+pub(crate) struct AgreementContext<'a, R> {
+    state: &'a AccountStore,
+    remote: &'a R,
+    connection: ConnectionId,
+    cancel: &'a CancellationToken,
+}
+
+impl<'a, R> AgreementContext<'a, R> {
+    pub(crate) fn new(
+        state: &'a AccountStore,
+        remote: &'a R,
+        connection: ConnectionId,
+        cancel: &'a CancellationToken,
+    ) -> Self {
+        Self {
+            state,
+            remote,
+            connection,
+            cancel,
+        }
+    }
+}
+
 /// One loaded agreement: the shared record, the strong validator its remote
 /// record object was last observed with, and this device's staging evidence.
 #[derive(Debug, Clone)]
@@ -678,7 +702,7 @@ pub(crate) fn transition_operation(
     }
     resumed(previous, kind, desired)
         .map(|pending| pending.operation_id)
-        .unwrap_or_else(OperationId::new)
+        .unwrap_or_default()
 }
 
 /// True only for the deletion transition installed after directly observing
@@ -729,15 +753,12 @@ pub(crate) fn resumed<'a>(
 /// absence); the mirror write is CAS on the stored local revision. An
 /// ambiguous remote answer is settled by reading the record object back and
 /// comparing exact bytes — never by replaying the write blindly.
-pub(crate) async fn commit<R: RemoteOps>(
-    state: &AccountStore,
-    remote: &R,
-    connection: ConnectionId,
+async fn commit<R: RemoteOps>(
+    ctx: &AgreementContext<'_, R>,
     path: &OrdinaryPath,
     previous: Option<&AgreementWork>,
     record: &PathAgreement,
     staging: Option<&StagingEvidence>,
-    cancel: &CancellationToken,
 ) -> Result<AgreementWork, OrdinaryError> {
     let bytes = Bytes::from(path_agreement::to_bytes(record)?);
     let guard = match previous.and_then(|work| work.etag.as_ref()) {
@@ -748,14 +769,15 @@ pub(crate) async fn commit<R: RemoteOps>(
         }
         None => OrdinaryGuard::Create,
     };
-    match remote
-        .write_sync_record(path, guard, bytes.clone(), cancel)
+    match ctx
+        .remote
+        .write_sync_record(path, guard, bytes.clone(), ctx.cancel)
         .await?
     {
         OrdinaryWriteOutcome::Committed(object) => {
             mirror(
-                state,
-                connection,
+                ctx.state,
+                ctx.connection,
                 path,
                 previous,
                 record,
@@ -768,10 +790,19 @@ pub(crate) async fn commit<R: RemoteOps>(
         OrdinaryWriteOutcome::Ambiguous => {
             // The dispatched write may or may not have landed. Settle the
             // unknown by the record object's actual bytes.
-            let current = read_remote(remote, path, &record.binding, cancel).await?;
+            let current = read_remote(ctx.remote, path, &record.binding, ctx.cancel).await?;
             match current {
                 Some((found, etag)) if found == *record => {
-                    mirror(state, connection, path, previous, record, etag, staging).await
+                    mirror(
+                        ctx.state,
+                        ctx.connection,
+                        path,
+                        previous,
+                        record,
+                        etag,
+                        staging,
+                    )
+                    .await
                 }
                 _ => Err(OrdinaryError::Stale),
             }
@@ -1212,15 +1243,13 @@ pub(crate) async fn record_pending<R: RemoteOps>(
         (None, Some(journal)) => Some(journal),
         _ => decided,
     };
+    let agreement = AgreementContext::new(state, remote, connection, cancel);
     match commit(
-        state,
-        remote,
-        connection,
+        &agreement,
         path,
         commit_base,
         &record,
         staging.as_ref(),
-        cancel,
     )
     .await
     {
@@ -1247,14 +1276,11 @@ pub(crate) async fn record_pending<R: RemoteOps>(
                 return Err(OrdinaryError::Stale);
             }
             let result = commit(
-                state,
-                remote,
-                connection,
+                &agreement,
                 path,
                 fresh.as_ref(),
                 &record,
                 staging.as_ref(),
-                cancel,
             )
             .await;
             if matches!(&result, Err(OrdinaryError::Stale)) {
@@ -1323,17 +1349,13 @@ fn decision_still_applies(decided: Option<&AgreementWork>, fresh: Option<&Agreem
 /// The staged work of the settled transition retires with it: reusable
 /// staging is persisted while the transition is pending, and released once
 /// the transition settles so occupancy returns to baseline.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn settle_present<R: RemoteOps>(
-    state: &AccountStore,
-    remote: &R,
-    connection: ConnectionId,
+    ctx: &AgreementContext<'_, R>,
     binding: &AgreementBinding,
     path: &OrdinaryPath,
     proved: &AgreementWork,
     content: &AgreedContent,
     staging: Option<&StagingEvidence>,
-    cancel: &CancellationToken,
 ) -> Result<AgreementWork, OrdinaryError> {
     let staging = staging.map(|staging| StagingEvidence {
         snapshot_id: None,
@@ -1350,17 +1372,7 @@ pub(crate) async fn settle_present<R: RemoteOps>(
         AgreedState::Present(content.clone()),
         None,
     )?;
-    commit(
-        state,
-        remote,
-        connection,
-        path,
-        Some(proved),
-        &record,
-        staging.as_ref(),
-        cancel,
-    )
-    .await
+    commit(ctx, path, Some(proved), &record, staging.as_ref()).await
 }
 
 /// Settles one path as an agreed deletion. Only ever called after direct
@@ -1371,14 +1383,11 @@ pub(crate) async fn settle_present<R: RemoteOps>(
 /// verification proved: a racing peer's transition is never erased, and the
 /// settled transition's staged work is retired.
 pub(crate) async fn settle_deleted<R: RemoteOps>(
-    state: &AccountStore,
-    remote: &R,
-    connection: ConnectionId,
+    ctx: &AgreementContext<'_, R>,
     binding: &AgreementBinding,
     path: &OrdinaryPath,
     proved: &AgreementWork,
     deletion: &AgreedDeletion,
-    cancel: &CancellationToken,
 ) -> Result<AgreementWork, OrdinaryError> {
     let record = next_record(
         Some(proved),
@@ -1387,17 +1396,7 @@ pub(crate) async fn settle_deleted<R: RemoteOps>(
         AgreedState::Deleted(deletion.clone()),
         None,
     )?;
-    commit(
-        state,
-        remote,
-        connection,
-        path,
-        Some(proved),
-        &record,
-        None,
-        cancel,
-    )
-    .await
+    commit(ctx, path, Some(proved), &record, None).await
 }
 
 /// Settles one path as an agreed deletion **without any remote write**: the

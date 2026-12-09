@@ -86,6 +86,12 @@
                                     <TextBlock Text="{x:Bind ErrorText, Mode=OneTime}"
                                                TextWrapping="Wrap"
                                                Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                                               Visibility="{x:Bind IsCriticalError, Mode=OneTime}"
+                                               IsTextSelectionEnabled="True" />
+                                    <TextBlock Text="{x:Bind ErrorText, Mode=OneTime}"
+                                               TextWrapping="Wrap"
+                                               Style="{StaticResource HfSettingsDescriptionStyle}"
+                                               Visibility="{x:Bind IsInformationalNote, Mode=OneTime}"
                                                IsTextSelectionEnabled="True" />
 
                                     <!-- Timestamps and commit identity: only when the provider reported one. -->

@@ -495,15 +495,23 @@ impl RemoteClient {
             .with_expected_404()
             .run_and_process(
                 move || {
-                    client
-                        .post(url.clone())
-                        .with_extension(Api(api_tag))
-                        .header(CONTENT_TYPE, "application/json")
-                        .body(crate::common::transport_budget::gated_static_body(
-                            body.clone(),
+                    let body = body.clone();
+                    let client = client.clone();
+                    let url = url.clone();
+                    async move {
+                        let body = crate::common::transport_budget::gated_static_body(
+                            body,
                             crate::common::transport_budget::Direction::Upload,
-                        ))
-                        .send()
+                        )
+                        .await;
+                        client
+                            .post(url)
+                            .with_extension(Api(api_tag))
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(body)
+                            .send()
+                            .await
+                    }
                 },
                 |resp: Response| async move {
                     match resp.status() {

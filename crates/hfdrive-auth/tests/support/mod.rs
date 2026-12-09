@@ -202,8 +202,8 @@ pub fn build_id_token(controls: &Controls, client_id: &str, issuer: &str) -> Opt
         // signature segment.
         let mut parts: Vec<String> = text.split('.').map(str::to_owned).collect();
         let sig = parts.pop().expect("jwt has signature");
-        let flipped = if sig.starts_with('A') {
-            format!("B{}", &sig[1..])
+        let flipped = if let Some(rest) = sig.strip_prefix('A') {
+            format!("B{rest}")
         } else {
             format!("A{}", &sig[1..])
         };
@@ -232,11 +232,10 @@ fn token_response(
             counters.token_requests.load(Ordering::SeqCst)
         ));
     }
-    if let Some(scope) = &c.granted_scope {
-        if let Some(scope) = scope {
+    if let Some(scope) = &c.granted_scope
+        && let Some(scope) = scope {
             response["scope"] = json!(scope);
         }
-    }
     if let Some(id_token) = build_id_token(c, client_id, issuer) {
         response["id_token"] = json!(id_token);
     }

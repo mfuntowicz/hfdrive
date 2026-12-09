@@ -33,6 +33,41 @@ pub struct ConnectConfig {
     pub queues: QueueCapacity,
 }
 
+/// Provider activity reported to Explorer through `CfUpdateSyncProviderStatus`.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum SyncProviderStatus {
+    Disconnected,
+    Idle,
+    Paused,
+    PausedPending,
+    PopulateNamespace,
+    PopulateMetadata,
+    PopulateContent,
+    SyncIncremental,
+    SyncFull,
+    ConnectivityLost,
+    Error,
+}
+
+impl SyncProviderStatus {
+    fn to_raw(self) -> windows::Win32::Storage::CloudFilters::CF_SYNC_PROVIDER_STATUS {
+        use windows::Win32::Storage::CloudFilters as cloud;
+        match self {
+            Self::Disconnected => cloud::CF_PROVIDER_STATUS_DISCONNECTED,
+            Self::Idle => cloud::CF_PROVIDER_STATUS_IDLE,
+            Self::Paused => cloud::CF_PROVIDER_STATUS_IDLE,
+            Self::PausedPending => cloud::CF_PROVIDER_STATUS_SYNC_INCREMENTAL,
+            Self::PopulateNamespace => cloud::CF_PROVIDER_STATUS_POPULATE_NAMESPACE,
+            Self::PopulateMetadata => cloud::CF_PROVIDER_STATUS_POPULATE_METADATA,
+            Self::PopulateContent => cloud::CF_PROVIDER_STATUS_POPULATE_CONTENT,
+            Self::SyncIncremental => cloud::CF_PROVIDER_STATUS_SYNC_INCREMENTAL,
+            Self::SyncFull => cloud::CF_PROVIDER_STATUS_SYNC_FULL,
+            Self::ConnectivityLost => cloud::CF_PROVIDER_STATUS_CONNECTIVITY_LOST,
+            Self::Error => cloud::CF_PROVIDER_STATUS_ERROR,
+        }
+    }
+}
+
 /// Delegating sink so the context can hold a `Box<dyn EventSink>` while the
 /// connection keeps its own `Arc<CallbackHub>`.
 struct SinkHandle(Arc<CallbackHub>);
@@ -69,6 +104,23 @@ pub struct CfConnection {
     key: i64,
     connected: Option<crate::ffi::cfapi::Connected>,
     hub: Arc<CallbackHub>,
+    #[cfg(debug_assertions)]
+    disconnect_failures: usize,
+}
+
+#[cfg(debug_assertions)]
+static DISCONNECT_FAILURES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Fails the next `count` disconnects for one exact test root. The native
+/// handle remains alive and the following attempt exercises the real retry.
+#[cfg(debug_assertions)]
+pub fn fail_disconnects_for_test(root: &Path, count: usize) {
+    DISCONNECT_FAILURES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(root.to_path_buf(), count);
 }
 
 impl CfConnection {
@@ -94,6 +146,12 @@ impl CfConnection {
                 key,
                 connected: Some(connected),
                 hub,
+                #[cfg(debug_assertions)]
+                disconnect_failures: DISCONNECT_FAILURES
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(root)
+                    .unwrap_or(0),
             },
             streams,
         ))
@@ -101,6 +159,17 @@ impl CfConnection {
 
     pub fn connection_key(&self) -> i64 {
         self.key
+    }
+
+    /// Reports provider activity to Explorer. This is status-only: failure
+    /// does not change connection ownership or any synchronization work.
+    pub fn update_sync_provider_status(&self, status: SyncProviderStatus) -> CfResult<()> {
+        crate::ffi::cfapi::update_sync_provider_status(self.key, status.to_raw()).map_err(|code| {
+            CfError::Win32 {
+                operation: "CfUpdateSyncProviderStatus",
+                code,
+            }
+        })
     }
 
     /// Complete one planned chunk of a `FETCH_DATA` request. `bytes` must
@@ -247,6 +316,21 @@ impl CfConnection {
     /// the context so process-lifetime safety does not depend on a successful
     /// best-effort teardown.
     pub fn shutdown(mut self) -> CfResult<()> {
+        self.disconnect()
+    }
+
+    /// Attempts native disconnect while retaining the handle on failure, so
+    /// the engine can retry the same callback context instead of reporting a
+    /// permanently cached error after the pump task has finished.
+    pub fn disconnect(&mut self) -> CfResult<()> {
+        #[cfg(debug_assertions)]
+        if self.disconnect_failures > 0 {
+            self.disconnect_failures -= 1;
+            return Err(CfError::Win32 {
+                operation: "CfDisconnectSyncRoot",
+                code: 50,
+            });
+        }
         let connected = self.connected.as_ref().ok_or(CfError::NotConnected)?;
         crate::ffi::cfapi::disconnect(connected).map_err(|code| CfError::Win32 {
             operation: "CfDisconnectSyncRoot",

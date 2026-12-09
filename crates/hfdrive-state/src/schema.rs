@@ -118,13 +118,12 @@ fn quick_check(conn: &Connection) -> Result<(), StateError> {
 }
 
 fn classify_open(error: rusqlite::Error) -> StateError {
-    if let rusqlite::Error::SqliteFailure(_, Some(message)) = &error {
-        if message.contains("not a database") || message.contains("file is encrypted") {
+    if let rusqlite::Error::SqliteFailure(_, Some(message)) = &error
+        && (message.contains("not a database") || message.contains("file is encrypted")) {
             return StateError::Corrupt {
                 detail: message.clone(),
             };
         }
-    }
     StateError::Database(error)
 }
 
@@ -251,15 +250,14 @@ pub(crate) fn checkpoint(conn: &Connection) -> Result<(), StateError> {
 /// SQLite reports a corrupt or truncated file at open/read time. Map those
 /// reports so callers stop mutating state while the file stays preserved.
 pub(crate) fn map_corruption(error: rusqlite::Error) -> StateError {
-    if let rusqlite::Error::SqliteFailure(_, Some(message)) = &error {
-        if message.contains("not a database")
+    if let rusqlite::Error::SqliteFailure(_, Some(message)) = &error
+        && (message.contains("not a database")
             || message.contains("malformed")
-            || message.contains("encrypted")
+            || message.contains("encrypted"))
         {
             return StateError::Corrupt {
                 detail: message.clone(),
             };
         }
-    }
     StateError::Database(error)
 }

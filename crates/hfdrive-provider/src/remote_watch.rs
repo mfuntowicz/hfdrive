@@ -119,23 +119,22 @@ impl Default for WatchConfig {
     }
 }
 
+type NextEventFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<NativeEvent>, NativeError>> + Send + 'a>>;
+type OpenEventsFuture =
+    Pin<Box<dyn Future<Output = Result<Box<dyn EventFeed>, NativeError>> + Send>>;
+
 /// One open event feed (the storage plane's raw SSE source).
 pub trait EventFeed: Send {
     /// Next event; `Ok(None)` is end-of-stream (the caller reconnects).
-    fn next_event<'a>(
-        &'a mut self,
-        cancel: &'a CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<NativeEvent>, NativeError>> + Send + 'a>>;
+    fn next_event<'a>(&'a mut self, cancel: &'a CancellationToken) -> NextEventFuture<'a>;
 
     /// Time since the last encoded body byte (heartbeat comments included).
     fn idle_for(&self) -> Duration;
 }
 
 impl EventFeed for NativeEventStream {
-    fn next_event<'a>(
-        &'a mut self,
-        cancel: &'a CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<NativeEvent>, NativeError>> + Send + 'a>> {
+    fn next_event<'a>(&'a mut self, cancel: &'a CancellationToken) -> NextEventFuture<'a> {
         Box::pin(NativeEventStream::next_event(self, cancel))
     }
 
@@ -151,7 +150,7 @@ pub trait RemoteEvents: Send + 'static {
         &self,
         resume: Option<EventCursor>,
         cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<Box<dyn EventFeed>, NativeError>> + Send>>;
+    ) -> OpenEventsFuture;
 }
 
 /// The storage-plane event source: one drive store plus the operation lease
@@ -173,7 +172,7 @@ impl<T: TokenSource + 'static> RemoteEvents for StoreEvents<T> {
         &self,
         resume: Option<EventCursor>,
         cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<Box<dyn EventFeed>, NativeError>> + Send>> {
+    ) -> OpenEventsFuture {
         let store = self.store.clone();
         let lease = self.lease.clone();
         Box::pin(async move {
@@ -213,7 +212,7 @@ impl WatchControl {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(cursor);
         }
-        let _ = self
+        self
             .shared
             .acks
             .send_modify(|value| *value = value.wrapping_add(1));
@@ -375,7 +374,7 @@ impl RemoteWatch {
                         NativeError::RateLimited {
                             retry_after_seconds,
                         } => retry_after_seconds
-                            .map(|seconds| Duration::from_secs(seconds))
+                            .map(Duration::from_secs)
                             .filter(|duration| *duration > Duration::ZERO)
                             .unwrap_or_else(|| {
                                 jitter.full_jitter(
@@ -599,10 +598,12 @@ mod tests {
     use std::collections::VecDeque;
     use tokio::sync::mpsc;
 
+    type EventScript = Vec<Result<Option<NativeEvent>, NativeError>>;
+
     #[derive(Default)]
     struct FakeShared {
         /// Scripted open results/feeds: each entry is one feed's event script.
-        feeds: Mutex<VecDeque<Vec<Result<Option<NativeEvent>, NativeError>>>>,
+        feeds: Mutex<VecDeque<EventScript>>,
         /// Resume positions requested at each open.
         resumes: Mutex<Vec<Option<String>>>,
     }
@@ -612,11 +613,7 @@ mod tests {
     }
 
     impl EventFeed for FakeFeed {
-        fn next_event(
-            &mut self,
-            _cancel: &CancellationToken,
-        ) -> Pin<Box<dyn Future<Output = Result<Option<NativeEvent>, NativeError>> + Send>>
-        {
+        fn next_event(&mut self, _cancel: &CancellationToken) -> NextEventFuture<'_> {
             let next = self.events.pop_front();
             Box::pin(async move { next.unwrap_or(Ok(None)) })
         }
@@ -635,7 +632,7 @@ mod tests {
             &self,
             resume: Option<EventCursor>,
             _cancel: CancellationToken,
-        ) -> Pin<Box<dyn Future<Output = Result<Box<dyn EventFeed>, NativeError>> + Send>> {
+        ) -> OpenEventsFuture {
             self.shared
                 .resumes
                 .lock()

@@ -238,21 +238,13 @@ pub struct ConnectionRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[derive(Default)]
 pub struct PublicationBaseline {
     pub observed_commit: Option<CommitId>,
     pub published_commit: Option<CommitId>,
     pub applied_commit: Option<CommitId>,
 }
 
-impl Default for PublicationBaseline {
-    fn default() -> Self {
-        Self {
-            observed_commit: None,
-            published_commit: None,
-            applied_commit: None,
-        }
-    }
-}
 
 /// The baseline and scan epoch captured by one SQLite statement for status
 /// projection. Keeping these in one observation prevents a later scan epoch
@@ -547,6 +539,63 @@ pub enum BeginOutcome {
     /// persisted result/state so the caller can answer from it or reconcile an
     /// uncertain external effect. Nothing was re-executed.
     Replayed(OperationRecord),
+}
+
+/// One engine-side classification of a member: its durable membership, its
+/// explicit-disconnect disposition and its pump liveness, sampled together so
+/// every resume boundary agrees on the same evidence. A pump that stops while
+/// the durable row still exists is never misreported as a removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemberDisposition {
+    /// The durable connection row still exists.
+    pub member: bool,
+    /// The user's explicit Disconnect applies (in memory or durably).
+    pub disconnected: bool,
+    /// The runtime is attached and driving the root.
+    pub pumping: bool,
+}
+
+/// The outcome of a guarded, CAS'd settings write: the revision comparison
+/// happens inside the SQL write itself, and the committed row carries the
+/// write's own revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsWrite {
+    /// The write committed at its own revision.
+    Committed(SettingsRow),
+    /// The caller's admission predicate refused: nothing was written.
+    NotAdmitted,
+    /// The expected revision no longer matches: nothing was written.
+    RevisionMismatch,
+}
+
+/// One-SQL membership/disposition snapshot for one connection: the durable
+/// row and the explicit-disconnect marker are read together, so a competing
+/// store can never interleave a removal between the two observations. The
+/// marker counts as disconnected for every value except `false` — including
+/// a pending compensation object — so a half-settled marker is never treated
+/// as a reconnected drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemberDispositionSnapshot {
+    /// The durable connection row exists.
+    pub member: bool,
+    /// The explicit-disconnect marker applies (set or pending compensation).
+    pub disconnected: bool,
+}
+
+/// The outcome of a resume pause-intent commit: the write happens only while
+/// the connection row still exists and its explicit-disconnect marker is
+/// clear, checked in the same state-worker transaction as the write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PauseCommit {
+    /// The intent was written. This is the Resume commit point: a Disconnect
+    /// landing later runs its own effects and disposition.
+    Written(SettingsRow),
+    /// The connection row is gone (an unlink completed): nothing is written.
+    MemberRemoved,
+    /// The user's explicit Disconnect applies: nothing is written.
+    MemberDisconnected,
+    /// The caller's admission is no longer current: nothing is written.
+    NotAdmitted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

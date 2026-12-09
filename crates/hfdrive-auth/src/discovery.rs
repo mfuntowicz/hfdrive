@@ -115,9 +115,7 @@ pub(crate) async fn fetch_provider(
     // RS256 must be advertised; verification is additionally restricted to
     // RS256 at token-validation time.
     if !metadata
-        .id_token_signing_alg_values_supported()
-        .iter()
-        .any(|alg| *alg == CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256)
+        .id_token_signing_alg_values_supported().contains(&CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256)
     {
         return Err(AuthError::ProviderMetadata);
     }

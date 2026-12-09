@@ -96,7 +96,7 @@ impl AsHandle for OwnedHandle {
 impl FromRawHandle for OwnedHandle {
     unsafe fn from_raw_handle(raw: RawHandle) -> Self {
         // SAFETY: forwarded to the caller's ownership contract.
-        match unsafe { OwnedHandle::from_raw(HANDLE(raw as *mut core::ffi::c_void)) } {
+        match unsafe { OwnedHandle::from_raw(HANDLE(raw)) } {
             Some(handle) => handle,
             None => panic!("null/invalid handle passed to OwnedHandle::from_raw_handle"),
         }
@@ -186,7 +186,7 @@ impl ProtectedHandleOps for CfaProtectedOps {
     }
 
     unsafe fn close(&self, protected: HANDLE) {
-        let _ = unsafe { CfCloseHandle(protected) };
+        unsafe { CfCloseHandle(protected) };
     }
 }
 

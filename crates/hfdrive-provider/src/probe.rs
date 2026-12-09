@@ -259,44 +259,44 @@ fn probe_markdown(report: &hfdrive_publication::probe::ProbeReport) -> String {
 struct UnavailableTransport;
 
 impl ProbeTransport for UnavailableTransport {
-    fn read(
+    async fn read(
         &self,
         _lease: &hfdrive_hf::NativeLease,
         _key: &ProbeKey,
         _max_bytes: usize,
         _cancel: &tokio_util::sync::CancellationToken,
-    ) -> impl Future<Output = Result<BoundedRecord, PublicationError>> + Send {
-        async move { Err(PublicationError::StorageSetupRequired) }
+    ) -> Result<BoundedRecord, PublicationError> {
+        Err(PublicationError::StorageSetupRequired)
     }
 
-    fn create(
+    async fn create(
         &self,
         _lease: &hfdrive_hf::NativeLease,
         _key: &ProbeKey,
         _body: ProbeRecord,
         _cancel: &tokio_util::sync::CancellationToken,
-    ) -> impl Future<Output = Result<PublishOutcome, PublicationError>> + Send {
-        async move { Err(PublicationError::StorageSetupRequired) }
+    ) -> Result<PublishOutcome, PublicationError> {
+        Err(PublicationError::StorageSetupRequired)
     }
 
-    fn replace(
+    async fn replace(
         &self,
         _lease: &hfdrive_hf::NativeLease,
         _key: &ProbeKey,
         _expected: &hfdrive_publication::OpaqueEtag,
         _body: ProbeRecord,
         _cancel: &tokio_util::sync::CancellationToken,
-    ) -> impl Future<Output = Result<PublishOutcome, PublicationError>> + Send {
-        async move { Err(PublicationError::StorageSetupRequired) }
+    ) -> Result<PublishOutcome, PublicationError> {
+        Err(PublicationError::StorageSetupRequired)
     }
 
-    fn delete_owned(
+    async fn delete_owned(
         &self,
         _lease: &hfdrive_hf::NativeLease,
         _keys: &[ProbeKey],
         _cancel: &tokio_util::sync::CancellationToken,
-    ) -> impl Future<Output = Result<u32, PublicationError>> + Send {
-        async move { Err(PublicationError::StorageSetupRequired) }
+    ) -> Result<u32, PublicationError> {
+        Err(PublicationError::StorageSetupRequired)
     }
 }
 

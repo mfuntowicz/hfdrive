@@ -211,6 +211,72 @@ pub struct NativeOrdinaryMetadata {
     pub content_id: Option<String>,
 }
 
+/// Real in-flight progress of one payload upload: the transport's own
+/// running **processing estimate**, recorded at observed boundaries while
+/// the upload runs and read by durable journal writers with their own
+/// bounded write cadence. The SDK derives the count from its logical-byte
+/// accounting (`GroupProgressReport::total_bytes_completed`), which credits
+/// content-addressed dedup hits as processed without transmitting them — so
+/// it shows real forward movement but is never transmitted bytes, server
+/// acceptance or durable completion (the payload's durable boundary is
+/// [`RemoteOps::commit_payload_cas`]). Values are never a plan, never wire
+/// bytes (`total_transfer_bytes_completed` is deliberately not used) and
+/// never an extrapolation, and the meter is monotone, so a late or repeated
+/// report can never walk the estimate backwards.
+///
+/// Session contract: a session that starts fresh restarts this meter at its
+/// `0` start — that first sample is what durably resets a stale count for
+/// the payload — and a reused session immediately reports the preserved
+/// count it continues from.
+#[derive(Default)]
+pub struct UploadProgress {
+    completed: std::sync::atomic::AtomicU64,
+    reports: std::sync::atomic::AtomicU64,
+    advanced: tokio::sync::Notify,
+}
+
+impl UploadProgress {
+    /// One meter for one payload upload.
+    pub fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::default())
+    }
+
+    /// Records the running processing count at an observed boundary. A `0`
+    /// is a fresh SDK session starting its count — it resets any value left
+    /// by a dead session, since the count's monotonicity is per session —
+    /// and every other count only advances.
+    pub fn acknowledge(&self, completed: u64) {
+        self.reports
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if completed == 0 {
+            self.completed
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.completed
+                .fetch_max(completed, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.advanced.notify_one();
+    }
+
+    /// The latest observed processing count (see the type docs: never
+    /// durable completion and never transmitted bytes).
+    pub fn completed(&self) -> u64 {
+        self.completed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether any session has reported a sample — sample presence tracked
+    /// independently of the value, so an observed `0` is distinguishable
+    /// from silence.
+    pub fn reported(&self) -> bool {
+        self.reports.load(std::sync::atomic::Ordering::Relaxed) > 0
+    }
+
+    /// Wakes after the next [`Self::acknowledge`].
+    pub async fn advanced(&self) {
+        self.advanced.notified().await;
+    }
+}
+
 /// The remote effect boundary for one connection.
 ///
 /// The three payload stages are separate calls so the caller can persist each
@@ -293,13 +359,59 @@ pub trait RemoteOps: Send + Sync + 'static {
         cancel: &CancellationToken,
     ) -> impl Future<Output = Result<IngestionCheckpoint, RemoteError>> + Send;
 
-    /// Stage 2: CAS-commit previously ingested content.
+    /// Stage 1 with real in-flight progress: `progress` receives the
+    /// transport's running send/processing estimate as ingestion reads the
+    /// payload (see [`UploadProgress`]) — never planned sizes, never wire
+    /// bytes and never durable completion. The default reports nothing
+    /// between the durable boundaries (it is only the plain
+    /// [`Self::ingest_payload`]); the native path reports the SDK's own
+    /// observed logical-byte estimate while ingestion runs.
+    fn ingest_payload_progress(
+        &self,
+        snapshot: &StableSnapshot,
+        progress: &UploadProgress,
+        cancel: &CancellationToken,
+    ) -> impl Future<Output = Result<IngestionCheckpoint, RemoteError>> + Send {
+        let _ = progress;
+        self.ingest_payload(snapshot, cancel)
+    }
+
+    /// Stage 2: CAS-commit previously ingested content. This call is the
+    /// payload upload's durable completion boundary: the ingested bytes are
+    /// only durably uploaded once it returns, so a blocked or rejected CAS
+    /// commit is never completed payload progress.
     fn commit_payload_cas(
         &self,
         snapshot: &StableSnapshot,
         ingested: &IngestionCheckpoint,
         cancel: &CancellationToken,
     ) -> impl Future<Output = Result<CasCommitCheckpoint, RemoteError>> + Send;
+
+    /// Stage 2 with the live processing estimate carried through the CAS
+    /// interval: the SDK flushes its final buffered block(s) — possibly the
+    /// whole payload — inside `commit()` and credits them to its logical
+    /// byte counter there, so the meter keeps running until the commit
+    /// returns. The default reports nothing beyond the plain
+    /// [`Self::commit_payload_cas`].
+    fn commit_payload_cas_progress(
+        &self,
+        snapshot: &StableSnapshot,
+        ingested: &IngestionCheckpoint,
+        progress: &UploadProgress,
+        cancel: &CancellationToken,
+    ) -> impl Future<Output = Result<CasCommitCheckpoint, RemoteError>> + Send {
+        let _ = progress;
+        self.commit_payload_cas(snapshot, ingested, cancel)
+    }
+
+    /// Settle a parked ingest session after a failed checkpoint handoff: a
+    /// session still writing block uploads is aborted (and drained) instead
+    /// of being retained; only a quiescent one — nothing of it still writing
+    /// — stays parked for reuse. The default has nothing parked.
+    fn settle_parked_ingest(&self, snapshot: &StableSnapshot) -> impl Future<Output = ()> + Send {
+        let _ = snapshot;
+        async {}
+    }
 
     /// Stage 3: bind the committed content to its exact managed key.
     fn bind_payload(
@@ -432,6 +544,53 @@ use hfdrive_core::storage::{ImmutableKey, RemotePrefix};
 use hfdrive_hf::UploadSource;
 use hfdrive_hf::{HeadRead, NativeBucketStore, NativeControl, NativeLease};
 
+/// Completion of one evicted session's drain: the failure handler for the
+/// same key awaits it, so a provider permit is never released while an
+/// eviction is still stopping an old upload.
+#[derive(Default)]
+struct DrainCompletion {
+    done: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl DrainCompletion {
+    fn finish(&self) {
+        self.done.store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    async fn wait(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.done.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// One target's parked-ingest state: the live session awaiting its CAS and
+/// the generations that were replaced or evicted and are still stopping.
+/// Both live in **one** map behind **one** lock: moving a session into its
+/// drain is a single map update, so a concurrent failure handler or retry
+/// can never observe the key with neither the session nor its drain visible.
+/// Draining runs outside the lock; only the completing generation removes
+/// its own handle.
+struct ParkedIngest<T: hfdrive_auth::TokenSource> {
+    live: Option<(hfdrive_hf::StagedIngested<T>, u64)>,
+    draining: Vec<std::sync::Arc<DrainCompletion>>,
+}
+
+impl<T: hfdrive_auth::TokenSource> Default for ParkedIngest<T> {
+    fn default() -> Self {
+        Self {
+            live: None,
+            draining: Vec::new(),
+        }
+    }
+}
+
 /// Live remote boundary: native Xet payloads through the drive-bound
 /// [`NativeBucketStore`], guarded publication through the coordinator when
 /// the connection has supplemental publication credentials. Read-only
@@ -446,8 +605,12 @@ pub struct LiveRemote<
     publication: Option<PublicationCoordinator<NativeBucketStore<T>, S>>,
     /// Live sessions bridge ordinary ingestion and CAS commit. A cache miss
     /// after restart follows the durable-checkpoint recovery path below.
-    pending_ingested:
-        tokio::sync::Mutex<std::collections::HashMap<String, hfdrive_hf::StagedIngested<T>>>,
+    /// Each parked session carries the processing count its ingest observed,
+    /// so a reused session can re-report it instead of losing the movement
+    /// to a meter that never saw it. Replaced and evicted generations stay
+    /// visible here as registered drains until their uploads have actually
+    /// stopped (see [`Self::drain_parked_session`]).
+    pending_ingested: tokio::sync::Mutex<std::collections::HashMap<String, ParkedIngest<T>>>,
     /// Weak per-target locks serialize check/ingest/insert without blocking
     /// unrelated uploads. Entries disappear when no attempt holds a lock.
     ingest_locks: tokio::sync::Mutex<
@@ -477,6 +640,47 @@ where
             publication,
             pending_ingested: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             ingest_locks: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Move a live session into its registered drain under the map's one
+    /// lock: the key is never invisible — a concurrent failure handler or
+    /// retry sees either the live session or the drain, never neither.
+    /// Returns the drain's completion handle and the session for the
+    /// outside-lock drain.
+    fn start_drain_locked(
+        pending: &mut std::collections::HashMap<String, ParkedIngest<T>>,
+        target: &str,
+        session: hfdrive_hf::StagedIngested<T>,
+    ) -> (std::sync::Arc<DrainCompletion>, hfdrive_hf::StagedIngested<T>) {
+        let completion = std::sync::Arc::new(DrainCompletion::default());
+        pending
+            .entry(target.to_owned())
+            .or_default()
+            .draining
+            .push(completion.clone());
+        (completion, session)
+    }
+
+    /// The drain itself runs outside the map lock; only the completing
+    /// generation removes its own handle — a newer session or a newer drain
+    /// under the same key is never disturbed.
+    async fn drain_parked_session(
+        &self,
+        target: &str,
+        session: hfdrive_hf::StagedIngested<T>,
+        completion: std::sync::Arc<DrainCompletion>,
+    ) {
+        let _ = session.abort_and_drain().await;
+        completion.finish();
+        let mut pending = self.pending_ingested.lock().await;
+        if let Some(entry) = pending.get_mut(target) {
+            entry
+                .draining
+                .retain(|existing| !std::sync::Arc::ptr_eq(existing, &completion));
+            if entry.live.is_none() && entry.draining.is_empty() {
+                pending.remove(target);
+            }
         }
     }
 
@@ -538,6 +742,124 @@ where
         })
     }
 
+    /// The one ingestion boundary, shared by the plain and progress-carrying
+    /// entry points: `report` receives the transport's observed processing
+    /// estimates (nothing, for the plain call).
+    async fn ingest_payload_inner(
+        &self,
+        snapshot: &StableSnapshot,
+        report: &(dyn Fn(u64) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<IngestionCheckpoint, RemoteError> {
+        let target_key = self
+            .native
+            .binding()
+            .prefix
+            .immutable_key(ImmutableKey::Payload(snapshot.upload_id))
+            .to_string();
+        let target_lock = self.target_ingest_lock(&target_key).await;
+        let _target_guard = target_lock.lock().await;
+        loop {
+            let mut stale = None;
+            {
+                let mut pending = self.pending_ingested.lock().await;
+                let entry = pending.entry(target_key.clone()).or_default();
+                if let Some((stage, observed)) = entry.live.as_ref() {
+                    let checkpoint = stage.checkpoint();
+                    if checkpoint.size == snapshot.size && checkpoint.sha256 == snapshot.sha256 {
+                        // A previous attempt crossed ingestion but failed before
+                        // its checkpoint was saved. The live session is already
+                        // the required evidence; do not ingest it a second time.
+                        // The reused session continues the same movement, so its
+                        // preserved count is re-reported rather than reset.
+                        report(*observed);
+                        return Ok(checkpoint);
+                    }
+                }
+                if let Some((session, _)) = entry.live.take() {
+                    // A mismatching live session is stale: it moves into its
+                    // registered drain in the same map update that frees the
+                    // slot, so the key is never invisible.
+                    stale = Some(Self::start_drain_locked(&mut pending, &target_key, session));
+                } else if !entry.draining.is_empty() {
+                    // A replaced generation is still stopping: never spawn a
+                    // fresh session beside a live old upload.
+                    let waits = entry.draining.clone();
+                    drop(pending);
+                    for completion in waits {
+                        completion.wait().await;
+                    }
+                    continue;
+                }
+            }
+            if let Some((completion, session)) = stale {
+                // HF Drive patch: release the stale session completely —
+                // abort AND join its block uploads — before the retry below
+                // may spawn a fresh one.
+                self.drain_parked_session(&target_key, session, completion)
+                    .await;
+            }
+            break;
+        }
+        // Ordinary ingestion crosses the boundary once and parks the live
+        // StagedIngested for CAS. The per-target guard makes a concurrent
+        // retry observe this session instead of performing another ingest.
+        // The tracking report carries the session's observed count so it can
+        // be parked (and later re-reported) with the session.
+        let observed = std::sync::atomic::AtomicU64::new(0);
+        let track = |completed: u64| {
+            observed.fetch_max(completed, std::sync::atomic::Ordering::Relaxed);
+            report(completed);
+        };
+        let (ingested, checkpoint) = self
+            .reingest_verified(snapshot, None, cancel, &track)
+            .await?;
+        {
+            // Bounded: a session whose commit never runs must not hold SDK
+            // resources open forever (dropping a handle alone does not abort
+            // it). An evicted session is recovered from its durable checkpoint.
+            const MAX_PENDING_INGESTED: usize = 8;
+            let mut drains = Vec::new();
+            let mut pending = self.pending_ingested.lock().await;
+            while pending.values().filter(|entry| entry.live.is_some()).count()
+                >= MAX_PENDING_INGESTED
+            {
+                let Some(idle) = pending
+                    .iter()
+                    .find_map(|(key, entry)| entry.live.is_some().then(|| key.clone()))
+                else {
+                    break;
+                };
+                let entry = pending.get_mut(&idle).expect("present entry");
+                let (session, _) = entry.live.take().expect("present live session");
+                // The generation's drain is registered in the same map
+                // update that frees the slot: the key is never invisible.
+                let completion = std::sync::Arc::new(DrainCompletion::default());
+                entry.draining.push(completion.clone());
+                drains.push((idle, completion, session));
+            }
+            let entry = pending.entry(checkpoint.target_key.clone()).or_default();
+            let previous = entry
+                .live
+                .replace((ingested, observed.load(std::sync::atomic::Ordering::Relaxed)));
+            if let Some((session, _)) = previous {
+                let completion = std::sync::Arc::new(DrainCompletion::default());
+                entry.draining.push(completion.clone());
+                drains.push((checkpoint.target_key.clone(), completion, session));
+            }
+            drop(pending);
+            // HF Drive patch: release every replaced generation completely —
+            // abort AND join its block uploads — before returning; each
+            // drain stays registered under its key until its upload has
+            // actually stopped, so a concurrent failure handler can await it.
+            for (target, completion, session) in drains {
+                self.drain_parked_session(&target, session, completion)
+                    .await;
+            }
+        }
+        Ok(checkpoint)
+    }
+
     /// Re-derives the staged upload chain for `snapshot` and re-verifies the
     /// durable ingestion checkpoint before returning the ingested stage. The
     /// redo is content-addressed and idempotent. It runs only when no live
@@ -553,24 +875,106 @@ where
         snapshot: &StableSnapshot,
         expect: Option<&IngestionCheckpoint>,
         cancel: &CancellationToken,
+        report: &(dyn Fn(u64) + Send + Sync),
     ) -> Result<(hfdrive_hf::StagedIngested<T>, IngestionCheckpoint), RemoteError> {
+        // HF Drive patch: the fresh session's `0` — the meter reset and the
+        // persisted zero — is emitted by the store **after** the SDK commit
+        // exists. A zero handed out before that can stand for a session that
+        // never started and lose the dead session's last real count.
         let lease = self.lease()?;
         let staged = self.native.begin_upload(
             &lease,
             ImmutableKey::Payload(snapshot.upload_id),
             UploadSource::Snapshot(snapshot.clone()),
         )?;
-        let (ingested, checkpoint) = staged.ingest(cancel).await?;
+        let (ingested, checkpoint) = staged.ingest_with_progress(cancel, report).await?;
         if let Some(expect) = expect
             && !same_ingestion(expect, &checkpoint)
         {
             // The recovered checkpoint disagrees with what the snapshot
-            // produced: release the session (a dropped handle alone does not
-            // abort it) and demand recapture, never a bind.
-            let _ = ingested.abort();
+            // produced: release the session completely (aborting and joining
+            // its block uploads) and demand recapture, never a bind.
+            let _ = ingested.abort_and_drain().await;
             return Err(RemoteError::SourceChanged);
         }
         Ok((ingested, checkpoint))
+    }
+
+    /// The one CAS boundary, shared by the plain and progress-carrying entry
+    /// points: `progress` is the live meter and `report` receives the
+    /// transport's observed processing counts through the CAS interval
+    /// (nothing, for the plain call).
+    async fn commit_payload_cas_inner(
+        &self,
+        snapshot: &StableSnapshot,
+        ingested: &IngestionCheckpoint,
+        report: &(dyn Fn(u64) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<CasCommitCheckpoint, RemoteError> {
+        // Ordinary path: consume the live session ingest_payload parked under
+        // this exact target key — one ingestion, one CAS commit. No live
+        // session (crash recovery) or a session that does not reproduce the
+        // journal's checkpoint falls back to reingest_verified, which
+        // re-ingests once and re-verifies the checkpoint identity before any
+        // commit; the SDK task id is session-local and never compared.
+        let mut stale = None;
+        let mut cached = None;
+        {
+            let mut pending = self.pending_ingested.lock().await;
+            let entry = pending.entry(ingested.target_key.clone()).or_default();
+            let parked = entry.live.as_ref().map(|(stage, _)| stage.checkpoint());
+            match parked {
+                Some(live) if same_ingestion(&live, ingested) => {
+                    cached = entry.live.take();
+                }
+                Some(_) => {
+                    // Stale session under this key: it moves into its
+                    // registered drain in the same map update, and the
+                    // recovery below waits for the stop before spawning a
+                    // fresh one.
+                    let (session, _) = entry.live.take().expect("present live session");
+                    let completion = std::sync::Arc::new(DrainCompletion::default());
+                    entry.draining.push(completion.clone());
+                    stale = Some((completion, session));
+                }
+                None => {}
+            }
+        }
+        if let Some((completion, session)) = stale {
+            self.drain_parked_session(&ingested.target_key, session, completion)
+                .await;
+        }
+        let ingested_stage = match cached {
+            Some((stage, _)) => stage,
+            None => {
+                // Crash recovery genuinely re-processes the payload: the
+                // fresh session restarts the meter and reports its `0` start
+                // like any other — but never beside a replaced generation
+                // whose uploads are still being stopped under this key.
+                loop {
+                    let waits = {
+                        let pending = self.pending_ingested.lock().await;
+                        pending
+                            .get(&ingested.target_key)
+                            .map(|entry| entry.draining.clone())
+                            .unwrap_or_default()
+                    };
+                    if waits.is_empty() {
+                        break;
+                    }
+                    for completion in waits {
+                        completion.wait().await;
+                    }
+                }
+                self.reingest_verified(snapshot, Some(ingested), cancel, report)
+                    .await?
+                    .0
+            }
+        };
+        let (_committed, checkpoint) = ingested_stage
+            .commit_cas_with_progress(cancel, report)
+            .await?;
+        Ok(checkpoint)
     }
 }
 
@@ -755,50 +1159,21 @@ where
         snapshot: &StableSnapshot,
         cancel: &CancellationToken,
     ) -> Result<IngestionCheckpoint, RemoteError> {
-        let target_key = self
-            .native
-            .binding()
-            .prefix
-            .immutable_key(ImmutableKey::Payload(snapshot.upload_id))
-            .to_string();
-        let target_lock = self.target_ingest_lock(&target_key).await;
-        let _target_guard = target_lock.lock().await;
-        {
-            let mut pending = self.pending_ingested.lock().await;
-            if let Some(stage) = pending.get(&target_key) {
-                let checkpoint = stage.checkpoint();
-                if checkpoint.size == snapshot.size && checkpoint.sha256 == snapshot.sha256 {
-                    // A previous attempt crossed ingestion but failed before
-                    // its checkpoint was saved. The live session is already
-                    // the required evidence; do not ingest it a second time.
-                    return Ok(checkpoint);
-                }
-                let _ = pending.remove(&target_key).expect("present entry").abort();
-            }
-        }
-        // Ordinary ingestion crosses the boundary once and parks the live
-        // StagedIngested for CAS. The per-target guard makes a concurrent
-        // retry observe this session instead of performing another ingest.
-        let (ingested, checkpoint) = self.reingest_verified(snapshot, None, cancel).await?;
-        {
-            // Bounded: a session whose commit never runs must not hold SDK
-            // resources open forever (dropping a handle alone does not abort
-            // it). An evicted session is recovered from its durable checkpoint.
-            const MAX_PENDING_INGESTED: usize = 8;
-            let mut pending = self.pending_ingested.lock().await;
-            while pending.len() >= MAX_PENDING_INGESTED {
-                let Some(idle) = pending.keys().next().cloned() else {
-                    break;
-                };
-                if let Some(evicted) = pending.remove(&idle) {
-                    let _ = evicted.abort();
-                }
-            }
-            if let Some(previous) = pending.insert(checkpoint.target_key.clone(), ingested) {
-                let _ = previous.abort();
-            }
-        }
-        Ok(checkpoint)
+        self.ingest_payload_inner(snapshot, &|_| {}, cancel).await
+    }
+
+    async fn ingest_payload_progress(
+        &self,
+        snapshot: &StableSnapshot,
+        progress: &UploadProgress,
+        cancel: &CancellationToken,
+    ) -> Result<IngestionCheckpoint, RemoteError> {
+        self.ingest_payload_inner(
+            snapshot,
+            &|completed| progress.acknowledge(completed),
+            cancel,
+        )
+        .await
     }
 
     async fn commit_payload_cas(
@@ -807,42 +1182,75 @@ where
         ingested: &IngestionCheckpoint,
         cancel: &CancellationToken,
     ) -> Result<CasCommitCheckpoint, RemoteError> {
-        // Ordinary path: consume the live session ingest_payload parked under
-        // this exact target key — one ingestion, one CAS commit. No live
-        // session (crash recovery) or a session that does not reproduce the
-        // journal's checkpoint falls back to reingest_verified, which
-        // re-ingests once and re-verifies the checkpoint identity before any
-        // commit; the SDK task id is session-local and never compared.
-        let cached = {
+        self.commit_payload_cas_inner(snapshot, ingested, &|_| {}, cancel)
+            .await
+    }
+
+    async fn commit_payload_cas_progress(
+        &self,
+        snapshot: &StableSnapshot,
+        ingested: &IngestionCheckpoint,
+        progress: &UploadProgress,
+        cancel: &CancellationToken,
+    ) -> Result<CasCommitCheckpoint, RemoteError> {
+        self.commit_payload_cas_inner(
+            snapshot,
+            ingested,
+            &|completed| progress.acknowledge(completed),
+            cancel,
+        )
+        .await
+    }
+
+    /// HF Drive patch (see `vendor/xet-core/README.md`): settle a parked
+    /// ingest session after a failed handoff (the checkpoint save did not
+    /// land). A session still writing block uploads is aborted and drained
+    /// instead of being retained; only a quiescent one — nothing of it still
+    /// writing — stays parked for reuse.
+    async fn settle_parked_ingest(&self, snapshot: &StableSnapshot) {
+        // The same key builder ingestion parks under (`.hfdrive/objects/<id>`
+        // — the prefixed immutable key, never a bare relative path).
+        let target_key = self
+            .native
+            .binding()
+            .prefix
+            .immutable_key(ImmutableKey::Payload(snapshot.upload_id))
+            .to_string();
+        // The in-flight decision, the eviction and the drain registration are
+        // ONE map update: a concurrent failure handler (or a retry) can never
+        // observe the key with neither the session nor its drain visible.
+        let mut drains = Vec::new();
+        let mut waits = Vec::new();
+        {
             let mut pending = self.pending_ingested.lock().await;
-            let parked = pending
-                .get(&ingested.target_key)
-                .map(|stage| stage.checkpoint());
-            match parked {
-                Some(live) if same_ingestion(&live, ingested) => {
-                    pending.remove(&ingested.target_key)
+            if let Some(entry) = pending.get_mut(&target_key) {
+                if entry
+                    .live
+                    .as_ref()
+                    .is_some_and(|(stage, _)| stage.block_uploads_inflight())
+                {
+                    let (session, _) = entry.live.take().expect("present live session");
+                    let completion = std::sync::Arc::new(DrainCompletion::default());
+                    entry.draining.push(completion.clone());
+                    drains.push((completion, session));
                 }
-                Some(_) => {
-                    // Stale session under this key: release it explicitly and
-                    // recover from the durable checkpoint below.
-                    if let Some(evicted) = pending.remove(&ingested.target_key) {
-                        let _ = evicted.abort();
-                    }
-                    None
-                }
-                None => None,
+                waits.extend(entry.draining.iter().cloned());
             }
-        };
-        let ingested_stage = match cached {
-            Some(stage) => stage,
-            None => {
-                self.reingest_verified(snapshot, Some(ingested), cancel)
-                    .await?
-                    .0
-            }
-        };
-        let (_committed, checkpoint) = ingested_stage.commit_cas(cancel).await?;
-        Ok(checkpoint)
+        }
+        for (completion, session) in drains {
+            self.drain_parked_session(&target_key, session, completion)
+                .await;
+            tracing::info!(
+                target_key = %target_key,
+                "hfdrive: settled a parked ingest session still writing block uploads after a failed handoff"
+            );
+        }
+        // A concurrent eviction may be draining this key's old generations
+        // right now: the failure handler waits for those stops too, so the
+        // permit is never released while an old upload is still running.
+        for completion in waits {
+            completion.wait().await;
+        }
     }
 
     async fn bind_payload(
@@ -1185,10 +1593,27 @@ mod tests {
         }
     }
 
+    /// A gate holding native xorb uploads at their CAS request: the client
+    /// has sent the request and waits for the server's acceptance, so the
+    /// block upload is real, live, and not yet durable. `arrived` counts the
+    /// POSTs the gate has actually received — readiness observes the CAS
+    /// side of the upload, never an internal counter that could be bumped
+    /// before the task is even polled.
+    #[derive(Default)]
+    struct XorbGate {
+        armed: std::sync::atomic::AtomicBool,
+        arrived: std::sync::atomic::AtomicUsize,
+        /// Signals when a gated POST has actually been parked at the CAS:
+        /// tests synchronize on the real network event, never on a
+        /// diagnostic counter.
+        parked: tokio::sync::Notify,
+    }
+
     struct Fixture {
         addr: std::net::SocketAddr,
         token_refreshes: Arc<AtomicUsize>,
         batches: Arc<AtomicUsize>,
+        xorb_gate: Arc<XorbGate>,
         _task: tokio::task::JoinHandle<()>,
     }
 
@@ -1196,14 +1621,30 @@ mod tests {
     /// only HTTP call one ingestion performs) and the exact-key batch bind.
     async fn fixture(cas_url: String) -> Fixture {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        fixture_on(listener, cas_url).await
+    }
+
+    /// The same fixture serving its own HTTP CAS surface (`{addr}/cas`):
+    /// dedup queries and upload grants 404 (a miss; no grants offered, so
+    /// the legacy `/v1/xorbs` upload path is used), and a legacy xorb POST
+    /// is gateable through [`Fixture::xorb_gate`].
+    async fn cas_fixture() -> Fixture {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        fixture_on(listener, format!("http://{addr}/cas")).await
+    }
+
+    async fn fixture_on(listener: TcpListener, cas_url: String) -> Fixture {
         let addr = listener.local_addr().unwrap();
         let token_refreshes = Arc::new(AtomicUsize::new(0));
         let batches = Arc::new(AtomicUsize::new(0));
+        let xorb_gate = Arc::new(XorbGate::default());
         let task = tokio::spawn({
             let token_refreshes = token_refreshes.clone();
             let batches = batches.clone();
+            let xorb_gate = xorb_gate.clone();
             async move {
-                loop {
+                'accept: loop {
                     let Ok((mut socket, _)) = listener.accept().await else {
                         return;
                     };
@@ -1211,10 +1652,10 @@ mod tests {
                     let mut chunk = [0u8; 4096];
                     let header_end = loop {
                         let Ok(n) = socket.read(&mut chunk).await else {
-                            return;
+                            continue 'accept;
                         };
                         if n == 0 {
-                            return;
+                            continue 'accept;
                         }
                         buf.extend_from_slice(&chunk[..n]);
                         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -1233,16 +1674,39 @@ mod tests {
                         .unwrap_or(0);
                     while buf.len() < header_end + 4 + content_length {
                         let Ok(n) = socket.read(&mut chunk).await else {
-                            return;
+                            continue 'accept;
                         };
                         if n == 0 {
-                            return;
+                            continue 'accept;
                         }
                         buf.extend_from_slice(&chunk[..n]);
                     }
                     let mut parts = head.split_whitespace();
                     let method = parts.next().unwrap_or("").to_uppercase();
                     let path = parts.next().unwrap_or("").to_string();
+                    eprintln!("[fixture] {method} {path}");
+                    if xorb_gate.armed.load(Ordering::SeqCst)
+                        && method == "POST"
+                        && path.contains("/v1/xorbs/")
+                    {
+                        // Gated native xorb: hold the CAS acceptance so the
+                        // block upload stays in-flight — off the accept loop,
+                        // since the rest of the ingestion keeps being served
+                        // while this one waits. The body streams in (chunked,
+                        // no content length), so the holder drains it and
+                        // then just holds the response.
+                        xorb_gate.arrived.fetch_add(1, Ordering::SeqCst);
+                        xorb_gate.parked.notify_waiters();
+                        tokio::spawn(async move {
+                            let mut drain = [0u8; 4096];
+                            while let Ok(n) = socket.read(&mut drain).await {
+                                if n == 0 {
+                                    break;
+                                }
+                            }
+                        });
+                        continue;
+                    }
                     let response = if method == "GET" && path.ends_with("/xet-write-token") {
                         token_refreshes.fetch_add(1, Ordering::SeqCst);
                         let body = serde_json::json!({
@@ -1262,6 +1726,17 @@ mod tests {
                             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                             body.len()
                         )
+                    } else if method == "POST" && path.contains("/v1/xorbs/") {
+                        // The same-operation retry must cross its ingestion
+                        // boundary again. Accept ungated xorbs so its early
+                        // block uploads cannot fail before that checkpoint;
+                        // the gated first attempt still exercises cancellation
+                        // with the CAS request live.
+                        let body = r#"{"was_inserted":true}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
                     } else {
                         "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}"
                             .to_owned()
@@ -1276,6 +1751,7 @@ mod tests {
             addr,
             token_refreshes,
             batches,
+            xorb_gate,
             _task: task,
         }
     }
@@ -1300,9 +1776,25 @@ mod tests {
         binding: DriveBinding,
         cache_dir: std::path::PathBuf,
     ) -> LiveRemote<Stub, hfdrive_publication::S3Transport> {
+        live_remote_with_upload_concurrency(endpoint, binding, cache_dir, 2)
+    }
+
+    /// A live remote whose SDK admits one block upload at a time: a second
+    /// upload genuinely waits on the first one's permit.
+    fn live_remote_with_upload_concurrency(
+        endpoint: String,
+        binding: DriveBinding,
+        cache_dir: std::path::PathBuf,
+        upload_concurrency: usize,
+    ) -> LiveRemote<Stub, hfdrive_publication::S3Transport> {
+        let xet_limits = hfdrive_hf::XetLimits {
+            upload_concurrency,
+            ..hfdrive_hf::XetLimits::default()
+        };
         let config = NativeConfig {
             endpoint: endpoint.clone(),
             xet_cache_dir: cache_dir,
+            xet_limits,
             ..NativeConfig::default()
         };
         let account = binding.account_key;
@@ -1427,6 +1919,350 @@ mod tests {
             .await
             .expect_err("a mismatched recovered checkpoint must not commit");
         assert!(matches!(error, RemoteError::SourceChanged));
+    }
+
+    /// Stage a real content upload under the fixture's root: the item row,
+    /// the create intent and the source bytes the publisher will capture.
+    async fn record_content_entry(
+        account: &hfdrive_state::AccountStore,
+        connection: hfdrive_core::ids::ConnectionId,
+        root_item: ItemId,
+        root: &std::path::Path,
+        name: &str,
+        bytes: &[u8],
+    ) -> hfdrive_state::OutboxEntry {
+        let item = ItemId::new();
+        let operation = OperationId::new();
+        let version = hfdrive_core::ids::VersionId::new();
+        let upload = UploadId::new();
+        std::fs::write(root.join(name), bytes).unwrap();
+        let modified_at = "2026-12-04T00:00:00Z";
+        let entry = crate::sync::outbox::intent_entry(
+            connection,
+            operation,
+            Some(item),
+            Some(hfdrive_core::ids::CommitId::new()),
+            None,
+            1,
+            &crate::sync::outbox::SyncIntent::Create {
+                item_id: *item.as_uuid(),
+                parent_id: *root_item.as_uuid(),
+                name: name.to_owned(),
+                kind: crate::sync::outbox::IntentKind::File,
+                content: Some(crate::sync::outbox::PendingContent {
+                    upload_id: *upload.as_uuid(),
+                    version_id: *version.as_uuid(),
+                    modified_at: modified_at.to_owned(),
+                }),
+            },
+        )
+        .unwrap();
+        let source_row = hfdrive_state::ItemRecord {
+            connection_id: connection,
+            item_id: item,
+            parent_id: Some(root_item),
+            name: name.to_owned(),
+            name_key: String::from_utf8(hfdrive_core::names::collision_key(name))
+                .expect("collision keys are UTF-8"),
+            kind: hfdrive_state::ItemKind::File,
+            revision: operation,
+            content_version_id: None,
+            deleted: false,
+            metadata_json: serde_json::json!({ "size": bytes.len(), "modified_at": modified_at }),
+        };
+        account
+            .record_observed_work(Some(source_row), entry, None)
+            .await
+            .unwrap();
+        account
+            .outbox_entry(connection, operation)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The failed handoff settles through the **production publisher**: a
+    /// real `upload_entry` run drives capture → ingest → the
+    /// ingestion-checkpoint save, that save fails for real (the durable
+    /// journal closes underneath it), and the publisher's own failure branch
+    /// must settle the parked session — evicting it and terminating its
+    /// still-writing native xorb before the upload path returns its permit.
+    /// A test that calls the settle directly would pass even if the
+    /// publisher stopped invoking it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settle_parked_ingest_terminates_a_still_writing_native_xorb() {
+        let fixture = crate::sync::test_support::connection_fixture().await;
+        // Distinct content crossing the SDK's xorb cut twice (`MAX_XORB_BYTES`,
+        // 64 MiB) is a functional requirement of this test: the dedup worker
+        // then spawns two native xorb uploads mid-ingestion, so block uploads
+        // are genuinely live (and `block_uploads_inflight`) when the ingestion
+        // boundary is crossed. A single-cut 65 MiB payload can finish ingestion
+        // and fail the checkpoint before its freshly spawned upload is first
+        // polled; the full second xorb gives the first upload real ingestion
+        // work during which to reach CAS. Below the first cut the buffered xorb
+        // is only uploaded at commit — there is nothing live to terminate.
+        //
+        // The first bytes carry a per-run nonce: the xorb is content-addressed
+        // and the SDK's shared shard cache resumes already-uploaded xorbs, so
+        // a byte-identical payload from an earlier run would be deduplicated
+        // and no CAS POST would ever be dispatched.
+        let payload_bytes = 129 * 1024 * 1024u64;
+        let mut payload = vec![0u8; payload_bytes as usize];
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        for (counter, slot) in payload.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            slot.copy_from_slice(&((counter as u64) ^ nonce).to_le_bytes());
+        }
+        let entry = record_content_entry(
+            &fixture.account,
+            fixture.connection,
+            fixture.root_item,
+            &fixture.root,
+            "gated.bin",
+            &payload,
+        )
+        .await;
+
+        let server = cas_fixture().await;
+        server.xorb_gate.armed.store(true, Ordering::SeqCst);
+        let endpoint = format!("http://{}", server.addr);
+        // The remote uploads under the fixture's own binding, so the
+        // publisher's state and its remote describe one workspace.
+        let account_key =
+            hfdrive_core::ids::AccountKey::from_subject("https://huggingface.co", "sync-fixture");
+        let binding = DriveBinding {
+            account_key,
+            workspace_id: fixture.workspace,
+            bucket: BucketBinding {
+                bucket_id: BucketId::new("test-bucket".to_owned()).unwrap(),
+                bucket_name: BucketName::new("test-bucket".to_owned()).unwrap(),
+                owner_id: OwnerId::new("test-owner".to_owned()).unwrap(),
+                owner_kind: OwnerKind::Personal,
+                owner_namespace: Namespace::new("test-user".to_owned()).unwrap(),
+            },
+            prefix: RemotePrefix::workspace(),
+        };
+        let live = live_remote_with_upload_concurrency(
+            endpoint,
+            binding,
+            fixture.directory.path().join("cache-gated"),
+            // The SDK-side block-upload concurrency (a different knob from
+            // the provider slot below): the payload cuts two xorbs, both of
+            // their block uploads park at the CAS gate — so the ingestion
+            // boundary can cross with live native uploads — while any
+            // further upload waits on a permit.
+            2,
+        );
+
+        // Production dispatch shape: ONE provider upload slot. The failing
+        // attempt holds it for its whole run and a real waiter queues on the
+        // same scheduler permit behind it, exactly as a second dispatch
+        // would. The free-space floor is zeroed: the staging admission
+        // otherwise depends on the host's free disk, and the CI volume runs
+        // near full.
+        let scheduler = crate::scheduler::Scheduler::new(crate::scheduler::SchedulerConfig {
+            upload_concurrency: 1,
+            minimum_free_bytes: 0,
+            ..Default::default()
+        });
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let root = fixture.root.clone();
+        let staging = fixture.directory.path().to_path_buf();
+        let ctx = crate::sync::publish::RoundContext {
+            state: &fixture.account,
+            remote: &live,
+            connection: fixture.connection,
+            workspace: fixture.workspace,
+            root_item_id: fixture.root_item,
+            device_id: hfdrive_core::ids::DeviceId::new(),
+            mode: hfdrive_core::reconcile::ReconcileMode::Writable,
+            root: &root,
+            staging_dir: &staging,
+            recovery_dir: &staging,
+            scheduler: &scheduler,
+            echo: &echo,
+            plan_cache: &fixture.plan_cache,
+            cancel: &cancel,
+        };
+
+        // The failure is pinned to the ingestion-checkpoint handoff write:
+        // the predicate seam is armed before the flow, and only the journal
+        // write that carries the crossed ingestion checkpoint fails — the
+        // ingest's own progress persists land normally. No polling race.
+        fixture
+            .account
+            .fail_next_ingested_checkpoint_journal()
+            .await
+            .unwrap();
+        // The failing attempt holds the provider's ONE upload slot for its
+        // whole run — the production dispatch shape: the controller admits
+        // through this same permit — and a real waiter queues on the same
+        // scheduler permit behind it, exactly as a second dispatch would.
+        let attempt_permit = scheduler
+            .acquire_upload(
+                crate::scheduler::WorkClass::LocalEdit,
+                *fixture.connection.as_uuid(),
+                &cancel,
+            )
+            .await
+            .expect("the failing attempt's provider permit");
+        let probe_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let drive = async {
+            // Synchronize on the actual CAS POST: the fixture signals when
+            // the block upload's xorb request is parked at the gate — the
+            // real network event, never a diagnostic counter. Bounded: a
+            // flow that fails before dispatch completes the join with its
+            // error instead of parking this wait forever.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                loop {
+                    let parked = server.xorb_gate.parked.notified();
+                    if server.xorb_gate.arrived.load(Ordering::SeqCst) >= 1 {
+                        return;
+                    }
+                    parked.await;
+                }
+            })
+            .await;
+            // Then capture the parked session's live commit. A yield, not a
+            // timer: the post-boundary park lives only until the failed
+            // checkpoint's settle evicts it, and Windows timer granularity
+            // is far coarser than that window.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while std::time::Instant::now() < deadline {
+                {
+                    let pending = live.pending_ingested.lock().await;
+                    if let Some((stage, _)) = pending.values().find_map(|entry| entry.live.as_ref()) {
+                        let commit = stage.upload_commit();
+                        if commit.block_uploads_inflight() {
+                            *probe_slot.lock().unwrap() = Some(commit);
+                            break;
+                        }
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        // The failing flow runs to its failed handoff; the join is bounded,
+        // so a flow that never advances fails here instead of hanging.
+        let slot = async {
+            let _permit = attempt_permit;
+            crate::sync::publish::upload_entry(&ctx, &entry).await
+        };
+        // The waiter queues on the actual scheduler permit while the failing
+        // attempt holds the only slot, and OBSERVES the old upload's state at
+        // the moment the permit is handed to it.
+        let handover = std::sync::Mutex::new(None);
+        let waiter = async {
+            let permit = scheduler
+                .acquire_upload(
+                    crate::scheduler::WorkClass::LocalEdit,
+                    *fixture.connection.as_uuid(),
+                    &cancel,
+                )
+                .await
+                .expect("the waiting upload's permit");
+            let probe = probe_slot.lock().unwrap().take();
+            *handover.lock().unwrap() =
+                Some(probe.is_some_and(|probe| !probe.block_uploads_inflight()));
+            drop(permit);
+        };
+        let (result, (), ()) = tokio::time::timeout(std::time::Duration::from_secs(240), async {
+            tokio::join!(slot, drive, waiter)
+        })
+        .await
+        .expect("the bounded failing-upload handshake must finish");
+        // The checkpoint failure happened with a REAL CAS POST in flight: the
+        // quiescence handover below can never pass vacuously on an upload
+        // that never existed.
+        assert!(
+            server.xorb_gate.arrived.load(Ordering::SeqCst) >= 1,
+            "the checkpoint failure must occur with a live CAS POST parked at the gate; \
+             flow result: {result:?}, xorb POSTs: {}, dedup batches: {}",
+            server.xorb_gate.arrived.load(Ordering::SeqCst),
+            server.batches.load(Ordering::SeqCst),
+        );
+        assert!(
+            handover.lock().unwrap().unwrap_or(false),
+            "the waiting dispatch must find the old upload quiescent at permit handover; \
+             flow result: {result:?}, xorb POSTs: {}, token refreshes: {}",
+            server.xorb_gate.arrived.load(Ordering::SeqCst),
+            server.token_refreshes.load(Ordering::SeqCst),
+        );
+        assert!(
+            matches!(result, Err(crate::sync::publish::PublishError::State(_))),
+            "the real ingestion-checkpoint save fails the attempt: {result:?}"
+        );
+        assert!(
+            live.pending_ingested.lock().await.is_empty(),
+            "the still-writing session is evicted, not retained"
+        );
+
+        // The retry runs the ORIGINAL operation — the same capture identity
+        // and upload id — on the entry as it now stands durably (the attempt
+        // bound its staged capture through `Observed -> SnapshotReady`): a
+        // dispatch re-reads its entry, and a stale struct must never recapture
+        // over evidence-bearing capture state.
+        server.xorb_gate.armed.store(false, Ordering::SeqCst);
+        let retry_entry = fixture
+            .account
+            .outbox_entry(fixture.connection, entry.operation_id)
+            .await
+            .unwrap()
+            .expect("the operation survives its failed attempt");
+        let retry_slot = async {
+            let _permit = scheduler
+                .acquire_upload(
+                    crate::scheduler::WorkClass::LocalEdit,
+                    *fixture.connection.as_uuid(),
+                    &cancel,
+                )
+                .await
+                .expect("the retry's permit");
+            crate::sync::publish::upload_entry(&ctx, &retry_entry).await
+        };
+        let _retry = tokio::time::timeout(std::time::Duration::from_secs(60), retry_slot)
+            .await
+            .expect("the bounded retry handshake must finish");
+        // The retry runs the ORIGINAL operation — the same capture identity
+        // and upload id — and crosses a fresh ingestion: the checkpoint
+        // handoff write that phase 1 was forced to reject is now landed on
+        // the operation's own transfer journal row. (The retry's CAS fate
+        // past the boundary is the fixture's, not this test's subject; a
+        // silently reused settled session could never cross the boundary
+        // again — its block uploads were terminated above.)
+        let rows = fixture
+            .account
+            .list_transfer_rows(fixture.connection, None, 32)
+            .await
+            .unwrap();
+        let landed = rows.iter().any(|row| {
+            row.transfer
+                .sdk_resume_json
+                .as_ref()
+                .and_then(|value| value.get("ingested"))
+                .is_some_and(|value| !value.is_null())
+        });
+        assert!(
+            landed,
+            "the retry lands the ingestion-checkpoint handoff the failed save rejected: {rows:?}"
+        );
+        // The one-lock generations registry: every completed drain removed
+        // exactly its own generation — the failed attempt's drain never
+        // disturbed the retry's parked entry, and no stale handle lingers.
+        let stale_drains: usize = live
+            .pending_ingested
+            .lock()
+            .await
+            .values()
+            .map(|entry| entry.draining.len())
+            .sum();
+        assert_eq!(
+            stale_drains, 0,
+            "a completing drain removes only its own generation"
+        );
     }
 
     /// A connection without supplemental publication capability (a read-only

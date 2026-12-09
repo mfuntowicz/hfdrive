@@ -302,7 +302,7 @@ mod tests {
     #[tokio::test]
     async fn read_exact_edge_accepts_boundary_payload() {
         let mut bytes = (MAX_FRAME_BYTES as u32).to_le_bytes().to_vec();
-        bytes.extend(std::iter::repeat(b'q').take(MAX_FRAME_BYTES));
+        bytes.extend(std::iter::repeat_n(b'q', MAX_FRAME_BYTES));
         let mut source: &[u8] = &bytes;
         let payload = read_frame(&mut source).await.unwrap().unwrap();
         assert_eq!(payload.len(), MAX_FRAME_BYTES);

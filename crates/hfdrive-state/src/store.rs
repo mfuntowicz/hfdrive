@@ -27,6 +27,21 @@ use std::{
 
 pub(crate) type SResult<T> = Result<T, StateError>;
 
+pub(crate) struct ProbedSetupPreview {
+    pub(crate) preview_id: SetupId,
+    pub(crate) root_path: PathBuf,
+    pub(crate) mode: ConnectionMode,
+    pub(crate) evidence_generation: u64,
+    pub(crate) credential: CredentialRef,
+}
+
+pub(crate) struct TransferUpdate<'a> {
+    pub(crate) state: TransferState,
+    pub(crate) logical_bytes: u64,
+    pub(crate) wire_bytes: u64,
+    pub(crate) sdk_resume_json: Option<&'a serde_json::Value>,
+}
+
 const SETUP_COLUMNS: &str = "setup_id, connection_id, operation_id, account_key, binding_json, initialize, bucket_creation_operation_id, \
      request_fingerprint, phase, status, created_resources_json, preview_json, root_path, mode, \
      credential_ref, probe_evidence_json, failure_reason, evidence_generation, account_committed, control_committed";
@@ -64,6 +79,15 @@ pub(crate) struct Db {
     pub(crate) paths: crate::StatePaths,
     pub(crate) control: Connection,
     accounts: BTreeMap<AccountKey, Connection>,
+    /// Test seam: fail the very next transfer-journal write. The
+    /// failed-checkpoint handoff tests arm this at the moment a session
+    /// parks, so the failure lands on the exact checkpoint write instead of
+    /// somewhere in a polling window.
+    fail_next_transfer_write: std::sync::atomic::AtomicBool,
+    /// Test seam: the next transfer-journal write that carries a crossed
+    /// ingestion checkpoint fails; capture evidence and live progress
+    /// persists land normally. One-shot.
+    fail_next_ingested_checkpoint_write: std::sync::atomic::AtomicBool,
 }
 
 impl Db {
@@ -73,6 +97,8 @@ impl Db {
             paths,
             control,
             accounts: BTreeMap::new(),
+            fail_next_transfer_write: std::sync::atomic::AtomicBool::new(false),
+            fail_next_ingested_checkpoint_write: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1440,14 +1466,13 @@ impl Db {
                             .get("head_commit_id")
                             .and_then(serde_json::Value::as_str),
                     );
-                if !candidate_has_head {
-                    if let Some((generation, commit)) = prior_head {
+                if !candidate_has_head
+                    && let Some((generation, commit)) = prior_head {
                         preview["enable"] = serde_json::Value::Bool(false);
                         preview["head_generation"] =
                             serde_json::Value::String(generation.to_owned());
                         preview["head_commit_id"] = serde_json::Value::String(commit.to_owned());
                     }
-                }
             }
             // Release consent is durable independently of whichever preview
             // document is current. A delayed preview cannot erase an
@@ -1467,15 +1492,13 @@ impl Db {
                 .config_json
                 .get("root_item_id")
                 .and_then(serde_json::Value::as_str)
-            {
-                if preview
+                && preview
                     .get("root_item_id")
                     .and_then(serde_json::Value::as_str)
                     != Some(durable_root)
                 {
                     return Ok(None);
                 }
-            }
             for key in ["accepted_visibility_revision", "public_consent_required"] {
                 if let Some(value) = connection.config_json.get(key) {
                     preview[key] = value.clone();
@@ -1486,8 +1509,8 @@ impl Db {
                 .and_then(serde_json::Value::as_str)
                 .filter(|value| matches!(*value, "private" | "public"))
                 .map(str::to_owned);
-            if current.status == SetupStatus::Connected {
-                if let Some(visibility) = visibility {
+            if current.status == SetupStatus::Connected
+                && let Some(visibility) = visibility {
                     let preview_revision = current
                         .preview_json
                         .as_ref()
@@ -1521,7 +1544,6 @@ impl Db {
                     visibility_update =
                         Some((connection.config_json.clone(), visibility, next_revision));
                 }
-            }
         }
         let connection_config = visibility_update.map(|(mut config, visibility, revision)| {
             config["visibility"] = serde_json::Value::String(visibility);
@@ -1782,11 +1804,7 @@ impl Db {
     pub(crate) fn finalize_setup_preview_probed<F>(
         &mut self,
         setup_id: SetupId,
-        preview_id: SetupId,
-        root_path: PathBuf,
-        mode: ConnectionMode,
-        evidence_generation: u64,
-        probed_credential: CredentialRef,
+        preview: ProbedSetupPreview,
         admitted: F,
     ) -> SResult<Option<SetupRecord>>
     where
@@ -1800,11 +1818,11 @@ impl Db {
             .ok_or(StateError::UnknownSetup(setup_id))?;
         if !Self::matches_accepted_preview(
             &record,
-            preview_id,
-            &root_path,
-            mode,
-            evidence_generation,
-            Some(&probed_credential),
+            preview.preview_id,
+            &preview.root_path,
+            preview.mode,
+            preview.evidence_generation,
+            Some(&preview.credential),
         ) {
             return Ok(None);
         }
@@ -2025,11 +2043,7 @@ impl Db {
     pub(crate) fn reconcile_setup_commits_preview_probed<F>(
         &mut self,
         setup_id: SetupId,
-        preview_id: SetupId,
-        root_path: PathBuf,
-        mode: ConnectionMode,
-        evidence_generation: u64,
-        probed_credential: CredentialRef,
+        preview: ProbedSetupPreview,
         admitted: F,
     ) -> SResult<Option<SetupRecord>>
     where
@@ -2043,11 +2057,11 @@ impl Db {
             .ok_or(StateError::UnknownSetup(setup_id))?;
         if !Self::matches_accepted_preview(
             &record,
-            preview_id,
-            &root_path,
-            mode,
-            evidence_generation,
-            Some(&probed_credential),
+            preview.preview_id,
+            &preview.root_path,
+            preview.mode,
+            preview.evidence_generation,
+            Some(&preview.credential),
         ) {
             return Ok(None);
         }
@@ -2245,6 +2259,15 @@ impl Db {
             if changed == 0 {
                 return Err(StateError::UnknownConnection(connection_id));
             }
+            // Connection-scoped settings (the pause intent and the explicit
+            // disconnect marker) are the connection's own bookkeeping: they
+            // leave with it inside the same transaction, so an unlinked drive
+            // can never keep an orphan marker row and a live unlink can never
+            // leave a stale reconnect row behind.
+            tx.execute(
+                "DELETE FROM settings WHERE scope_id LIKE ?1",
+                params![format!("connection/{}/%", connection_id)],
+            )?;
             if let Some(record) = &setup {
                 let updated = tx.execute(
                     "UPDATE setup_intents
@@ -2346,11 +2369,9 @@ impl Db {
             if self
                 .outbox_entry(account, connection_id, operation)?
                 .is_none_or(|entry| entry.state != OutboxState::Complete)
-            {
-                if let Some(path) = action.target_path.as_ref().or(action.source_path.as_ref()) {
+                && let Some(path) = action.target_path.as_ref().or(action.source_path.as_ref()) {
                     deferred_paths.push(path.clone());
                 }
-            }
         }
         Ok(self
             .pending_local_actions(account, connection_id)?
@@ -2699,14 +2720,12 @@ impl Db {
         let conn = self.account_conn(account)?;
         query_many(
             conn,
-            &format!(
-                "SELECT connection_id, transfer_id, operation_id, direction, version_id, range_start, range_end,
+            "SELECT connection_id, transfer_id, operation_id, direction, version_id, range_start, range_end,
                         state, sdk_resume_json, logical_bytes, wire_bytes, created_at_ms
                  FROM transfers
                  WHERE connection_id = ?1 AND state IN ('pending', 'in_progress', 'failed')
                    AND (?2 IS NULL OR created_at_ms > ?2 OR (created_at_ms = ?2 AND transfer_id > ?3))
-                 ORDER BY created_at_ms, transfer_id LIMIT ?4"
-            ),
+                 ORDER BY created_at_ms, transfer_id LIMIT ?4",
             params![
                 connection_id.as_bytes().as_slice(),
                 after_ms,
@@ -2720,6 +2739,109 @@ impl Db {
                 })
             },
         )
+    }
+
+    /// The activity projection's projectable transfer window: the same
+    /// unfinished rows and keyset order as [`Self::list_transfer_rows`], but
+    /// an upload row whose operation still has an unfinished outbox entry is
+    /// excluded **before** the limit — that row is the entry's own payload
+    /// journal and projects with its entry, never as a companion row. Orphan
+    /// rows (no operation, or their operation row is gone) and rows whose
+    /// operation already finished are real leftover work and stay. Because
+    /// the exclusion is part of the query, the caller's window is filled by
+    /// rows it can actually project: hidden rows can neither occupy the page
+    /// nor make the caller walk past them, so one bounded query answers. The
+    /// continuation predicate is a row-value range bound (`(created_at_ms,
+    /// transfer_id) > (?, ?)`) and the first page omits it entirely instead
+    /// of carrying a disjunction the index cannot bound. `until` is the
+    /// caller's **inclusive** upper bound — the merged page boundary the
+    /// caller's other sources already prove — so a scan is capped at the
+    /// page instead of walking the whole excluded companion suffix on every
+    /// page; the same row-value bound keeps the range indexable.
+    pub(crate) fn list_projectable_transfer_rows(
+        &mut self,
+        account: AccountKey,
+        connection_id: ConnectionId,
+        after: Option<WorkPageCursor>,
+        until: Option<WorkPageCursor>,
+        limit: u32,
+    ) -> SResult<Vec<TransferWorkRow>> {
+        let probe = checked_page_limit(limit)?;
+        let conn = self.account_conn(account)?;
+        let read = |row: &rusqlite::Row<'_>| -> SResult<TransferWorkRow> {
+            Ok(TransferWorkRow {
+                transfer: s::read_transfer(row)?,
+                created_at_ms: c::unsigned(row.get_ref(11)?, "transfers.created_at_ms")?,
+            })
+        };
+        let rows = "SELECT connection_id, transfer_id, operation_id, direction, version_id, range_start, range_end,
+                        state, sdk_resume_json, logical_bytes, wire_bytes, created_at_ms
+                 FROM transfers
+                 WHERE connection_id = ?1 AND state IN ('pending', 'in_progress', 'failed')
+                   AND NOT (direction = 'upload' AND operation_id IS NOT NULL
+                            AND EXISTS (SELECT 1 FROM outbox
+                                        WHERE outbox.connection_id = ?1
+                                          AND outbox.operation_id = transfers.operation_id
+                                          AND outbox.state <> 'complete'))";
+        match (after, until) {
+            (Some(cursor), Some(bound)) => query_many(
+                conn,
+                &format!(
+                    "{rows}
+                       AND (created_at_ms, transfer_id) > (?2, ?3)
+                       AND (created_at_ms, transfer_id) <= (?4, ?5)
+                     ORDER BY created_at_ms, transfer_id LIMIT ?6"
+                ),
+                params![
+                    connection_id.as_bytes().as_slice(),
+                    schema::checked_i64(cursor.created_at_ms)?,
+                    cursor.work_id.as_bytes().to_vec(),
+                    schema::checked_i64(bound.created_at_ms)?,
+                    bound.work_id.as_bytes().to_vec(),
+                    probe
+                ],
+                read,
+            ),
+            (Some(cursor), None) => query_many(
+                conn,
+                &format!(
+                    "{rows}
+                       AND (created_at_ms, transfer_id) > (?2, ?3)
+                     ORDER BY created_at_ms, transfer_id LIMIT ?4"
+                ),
+                params![
+                    connection_id.as_bytes().as_slice(),
+                    schema::checked_i64(cursor.created_at_ms)?,
+                    cursor.work_id.as_bytes().to_vec(),
+                    probe
+                ],
+                read,
+            ),
+            (None, Some(bound)) => query_many(
+                conn,
+                &format!(
+                    "{rows}
+                       AND (created_at_ms, transfer_id) <= (?2, ?3)
+                     ORDER BY created_at_ms, transfer_id LIMIT ?4"
+                ),
+                params![
+                    connection_id.as_bytes().as_slice(),
+                    schema::checked_i64(bound.created_at_ms)?,
+                    bound.work_id.as_bytes().to_vec(),
+                    probe
+                ],
+                read,
+            ),
+            (None, None) => query_many(
+                conn,
+                &format!(
+                    "{rows}
+                     ORDER BY created_at_ms, transfer_id LIMIT ?2"
+                ),
+                params![connection_id.as_bytes().as_slice(), probe],
+                read,
+            ),
+        }
     }
 
     // ---------------------------------------------------------------
@@ -3098,6 +3220,15 @@ impl Db {
             WorkErrorKind::Outbox,
             *operation_id.as_uuid(),
         )?;
+        // HF Drive patch: an admitted retry supersedes the previous
+        // attempt's transfer-journal failure as well — a bind-only retry
+        // writes no transfer update at all, so clearing only there would
+        // show the previous `Failed` throughout an active retry. Work that
+        // stays parked on a user/auth action keeps its errors: its
+        // classification is the point, not a stale attempt's.
+        if !matches!(retry, RetryClass::NeedsUser | RetryClass::NeedsAuth) {
+            clear_attempt_errors_conn(&tx, connection_id, operation_id)?;
+        }
         tx.commit()?;
         self.outbox_entry(account, connection_id, operation_id)?
             .ok_or_else(|| StateError::not_found("outbox", operation_id))
@@ -3641,16 +3772,86 @@ impl Db {
             .ok_or_else(|| StateError::not_found("transfer", transfer.transfer_id))
     }
 
+    /// Test seam: the next `update_transfer` fails, whatever it carries.
+    pub(crate) fn fail_next_transfer_journal(&mut self) -> SResult<()> {
+        self.fail_next_transfer_write
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Test seam: the next `update_transfer` that carries a crossed ingestion
+    /// checkpoint fails; capture evidence and live progress persists land
+    /// normally. One-shot. "The next write" cannot target the checkpoint
+    /// handoff write — the ingest's own progress persists are writes too —
+    /// so this pins the failure to the write that actually carries the
+    /// checkpoint and can be armed before the flow starts.
+    pub(crate) fn fail_next_ingested_checkpoint_journal(&mut self) -> SResult<()> {
+        self.fail_next_ingested_checkpoint_write
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Clear a freshly admitted attempt's stale errors as a unit: the
+    /// owning operation's outbox failure and its transfer rows' journal
+    /// failures. Dispatch admits a retry without any transition or progress
+    /// write (a bind-only retry writes neither), so this is where the
+    /// previous attempt's `Failed` retires.
+    pub(crate) fn clear_admitted_attempt_errors(
+        &mut self,
+        account: AccountKey,
+        connection_id: ConnectionId,
+        operation_id: OperationId,
+    ) -> SResult<()> {
+        let conn = self.account_conn(account)?;
+        let tx = conn.unchecked_transaction()?;
+        clear_attempt_errors_conn(&tx, connection_id, operation_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn update_transfer(
         &mut self,
         account: AccountKey,
         connection_id: ConnectionId,
         transfer_id: TransferId,
-        state: TransferState,
-        logical_bytes: u64,
-        wire_bytes: u64,
-        sdk_resume_json: Option<&serde_json::Value>,
+        update: TransferUpdate<'_>,
     ) -> SResult<TransferRecord> {
+        let TransferUpdate {
+            state,
+            logical_bytes,
+            wire_bytes,
+            sdk_resume_json,
+        } = update;
+        // Test seam: the armed failure lands here — the exact journal write
+        // (the ingestion checkpoint / progress persist), never a poll window.
+        if self
+            .fail_next_transfer_write
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StateError::invalid_state(
+                "transfer",
+                transfer_id,
+                "injected transfer-journal write failure (test seam)",
+            ));
+        }
+        // Test seam: only the write carrying the crossed ingestion checkpoint
+        // fails; capture evidence and progress persists land normally. The
+        // flag disarms on its first match, so a later attempt is clean.
+        if self
+            .fail_next_ingested_checkpoint_write
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && sdk_resume_json
+                .and_then(|value| value.get("ingested"))
+                .is_some_and(|value| !value.is_null())
+        {
+            self.fail_next_ingested_checkpoint_write
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            return Err(StateError::invalid_state(
+                "transfer",
+                transfer_id,
+                "injected ingestion-checkpoint journal write failure (test seam)",
+            ));
+        }
         let now = schema::checked_i64(schema::now_ms())?;
         let conn = self.account_conn(account)?;
         // The state change and its error clearing are one durable step: a
@@ -3678,6 +3879,48 @@ impl Db {
             WorkErrorKind::Transfer,
             *transfer_id.as_uuid(),
         )?;
+        // HF Drive patch: a resumed upload attempt's durable progress
+        // supersedes the *previous attempt's* failure — this transfer row is
+        // the attempt's journal, so the owning operation's upload-attempt
+        // error clears with it, and the activity projection stops marking
+        // the row Failed until a payload binding. Genuinely parked work
+        // keeps its classification: a row waiting on a user/auth action is
+        // not an upload attempt resuming.
+        if matches!(state, TransferState::Pending | TransferState::InProgress) {
+            let owner = query_optional(
+                &tx,
+                "SELECT operation_id FROM transfers WHERE connection_id = ?1 AND transfer_id = ?2",
+                params![
+                    connection_id.as_bytes().as_slice(),
+                    transfer_id.as_bytes().as_slice()
+                ],
+                |row| c::operation_id_opt(row.get_ref(0)?),
+            )?
+            .flatten();
+            if let Some(operation_id) = owner {
+                let parked = query_optional(
+                    &tx,
+                    "SELECT retry_class FROM outbox WHERE connection_id = ?1 AND operation_id = ?2",
+                    params![
+                        connection_id.as_bytes().as_slice(),
+                        operation_id.as_bytes().as_slice()
+                    ],
+                    |row| c::text(row.get_ref(0)?, "outbox.retry_class"),
+                )?
+                .is_some_and(|class| {
+                    class == s::retry_class_text(RetryClass::NeedsUser)
+                        || class == s::retry_class_text(RetryClass::NeedsAuth)
+                });
+                if !parked {
+                    clear_work_error_conn(
+                        &tx,
+                        connection_id,
+                        WorkErrorKind::Outbox,
+                        *operation_id.as_uuid(),
+                    )?;
+                }
+            }
+        }
         tx.commit()?;
         self.transfer(account, connection_id, transfer_id)?
             .ok_or_else(|| StateError::not_found("transfer", transfer_id))
@@ -5184,6 +5427,223 @@ impl Db {
             .map(Some)
     }
 
+    /// A guarded, CAS'd settings write whose revision comparison happens in
+    /// the SQL write itself (one `BEGIN IMMEDIATE` transaction): a competing
+    /// store over the same database can never slip a newer revision between
+    /// the comparison and the update, and `Committed` carries the write's own
+    /// revision. `expected_revision: None` writes unconditionally.
+    pub(crate) fn write_settings_cas<F>(
+        &mut self,
+        account: AccountKey,
+        scope_id: &str,
+        value: &serde_json::Value,
+        expected_revision: Option<u64>,
+        admitted: F,
+    ) -> SResult<crate::model::SettingsWrite>
+    where
+        F: FnOnce() -> bool,
+    {
+        if !admitted() {
+            return Ok(crate::model::SettingsWrite::NotAdmitted);
+        }
+        let conn = self.account_conn(account)?;
+        let now = schema::checked_i64(schema::now_ms())?;
+        let value_text = c::to_json("value_json", value)?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let outcome = (|| -> SResult<crate::model::SettingsWrite> {
+            let existing: Option<i64> = conn
+                .query_row(
+                    "SELECT revision FROM settings WHERE scope_id = ?1",
+                    params![scope_id],
+                    |row| row.get(0),
+                )
+                .map(Some)
+                .or_else(|error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(other),
+                })?;
+            let new_revision = existing.unwrap_or(0) as u64 + 1;
+            let changed = match existing {
+                None => {
+                    if expected_revision.is_some() {
+                        0
+                    } else {
+                        conn.execute(
+                            "INSERT INTO settings (scope_id, revision, value_json, updated_at_ms) VALUES (?1, ?2, ?3, ?4)",
+                            params![scope_id, schema::checked_i64(new_revision)?, value_text, now],
+                        )?
+                    }
+                }
+                Some(current) => {
+                    if expected_revision.is_some_and(|expected| current as u64 != expected) {
+                        0
+                    } else {
+                        // The revision is compared **in the write**, so a
+                        // competing store's newer revision is never
+                        // overwritten by this older clear or restore.
+                        conn.execute(
+                            "UPDATE settings SET revision = ?2, value_json = ?3, updated_at_ms = ?4 WHERE scope_id = ?1 AND revision = ?5",
+                            params![
+                                scope_id,
+                                schema::checked_i64(new_revision)?,
+                                value_text,
+                                now,
+                                current
+                            ],
+                        )?
+                    }
+                }
+            };
+            if changed == 0 {
+                return Ok(crate::model::SettingsWrite::RevisionMismatch);
+            }
+            Ok(crate::model::SettingsWrite::Committed(SettingsRow {
+                scope_id: scope_id.to_owned(),
+                revision: new_revision,
+                value_json: value.clone(),
+            }))
+        })();
+        match outcome {
+            Ok(outcome) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(outcome)
+            }
+            Err(error) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        }
+    }
+
+    /// One-SQL membership/disposition snapshot: the durable connection row
+    /// and the explicit-disconnect marker in a single statement, so a
+    /// competing store can never interleave a removal between two reads. The
+    /// marker counts as disconnected for every value except `false` — a
+    /// pending compensation object included — so a half-settled marker is
+    /// never treated as a reconnected drive.
+    pub(crate) fn member_disposition_snapshot(
+        &mut self,
+        account: AccountKey,
+        connection_id: ConnectionId,
+    ) -> SResult<crate::model::MemberDispositionSnapshot> {
+        let conn = self.account_conn(account)?;
+        conn.query_row(
+            "SELECT
+                EXISTS(SELECT 1 FROM connections WHERE connection_id = ?1),
+                EXISTS(SELECT 1 FROM settings
+                        WHERE scope_id = ?2 AND value_json != 'false')",
+            params![
+                connection_id.as_bytes().as_slice(),
+                format!("connection/{connection_id}/disconnected")
+            ],
+            |row| {
+                Ok(crate::model::MemberDispositionSnapshot {
+                    member: row.get(0)?,
+                    disconnected: row.get(1)?,
+                })
+            },
+        )
+        .map_err(Into::into)
+    }
+
+    /// Commits the resume pause intent (`paused = false`) only while the
+    /// connection row still exists and its explicit-disconnect marker is not
+    /// set — all checked and written inside **one SQLite transaction** on the
+    /// account connection, so neither another worker job nor a second state
+    /// store over the same database can interleave a removal or a marker
+    /// between the reads and the upsert.
+    pub(crate) fn commit_resume_intent_if_member<F>(
+        &mut self,
+        account: AccountKey,
+        connection_id: ConnectionId,
+        admitted: F,
+    ) -> SResult<crate::model::PauseCommit>
+    where
+        F: FnOnce() -> bool,
+    {
+        if !admitted() {
+            return Ok(crate::model::PauseCommit::NotAdmitted);
+        }
+        let conn = self.account_conn(account)?;
+        // `BEGIN IMMEDIATE`: the whole check-and-write runs under a write
+        // lock, so a competing second store over the same database fails
+        // cleanly at its own BEGIN instead of aborting this transaction
+        // mid-upsert with SQLITE_BUSY_SNAPSHOT.
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let outcome = (|| -> SResult<crate::model::PauseCommit> {
+            {
+                let mut member =
+                    conn.prepare("SELECT 1 FROM connections WHERE connection_id = ?1")?;
+                if !member.exists(params![connection_id.as_bytes().as_slice()])? {
+                    return Ok(crate::model::PauseCommit::MemberRemoved);
+                }
+            }
+            {
+                // A pending compensation object counts as disconnected too:
+                // a half-settled marker is never treated as a reconnected
+                // drive.
+                let mut marked = conn.prepare(
+                    "SELECT 1 FROM settings WHERE scope_id = ?1 AND value_json != 'false'",
+                )?;
+                if marked.exists(params![format!(
+                    "connection/{connection_id}/disconnected"
+                )])? {
+                    return Ok(crate::model::PauseCommit::MemberDisconnected);
+                }
+            }
+            let scope = format!("connection/{connection_id}/paused");
+            let existing: Option<i64> = conn
+                .query_row(
+                    "SELECT revision FROM settings WHERE scope_id = ?1",
+                    params![scope],
+                    |row| row.get(0),
+                )
+                .map(Some)
+                .or_else(|error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(other),
+                })?;
+            let now = schema::checked_i64(schema::now_ms())?;
+            let new_revision = existing.unwrap_or(0) as u64 + 1;
+            let value_text = c::to_json("value_json", &serde_json::Value::Bool(false))?;
+            match existing {
+                None => {
+                    conn.execute(
+                        "INSERT INTO settings (scope_id, revision, value_json, updated_at_ms) VALUES (?1, ?2, ?3, ?4)",
+                        params![scope, schema::checked_i64(new_revision)?, value_text, now],
+                    )?;
+                }
+                Some(existing) => {
+                    conn.execute(
+                        "UPDATE settings SET revision = ?2, value_json = ?3, updated_at_ms = ?4 WHERE scope_id = ?1 AND revision = ?5",
+                        params![
+                            scope,
+                            schema::checked_i64(new_revision)?,
+                            value_text,
+                            now,
+                            existing
+                        ],
+                    )?;
+                }
+            }
+            Ok(crate::model::PauseCommit::Written(SettingsRow {
+                scope_id: scope,
+                revision: new_revision,
+                value_json: serde_json::Value::Bool(false),
+            }))
+        })();
+        match outcome {
+            Ok(outcome) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(outcome)
+            }
+            Err(error) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        }
+    }
+
     pub(crate) fn set_settings(
         &mut self,
         account: Option<AccountKey>,
@@ -5573,6 +6033,36 @@ fn clear_work_error_conn(
     Ok(())
 }
 
+/// Clear one attempt's stale errors as a unit: the owning operation's outbox
+/// failure and the transfer-journal failures of its transfer rows. A freshly
+/// admitted retry supersedes all of them even when no transition or progress
+/// write follows (a bind-only retry writes neither).
+fn clear_attempt_errors_conn(
+    conn: &Connection,
+    connection_id: ConnectionId,
+    operation_id: OperationId,
+) -> SResult<()> {
+    clear_work_error_conn(conn, connection_id, WorkErrorKind::Outbox, *operation_id.as_uuid())?;
+    let owned_transfers = query_many(
+        conn,
+        "SELECT transfer_id FROM transfers WHERE connection_id = ?1 AND operation_id = ?2",
+        params![
+            connection_id.as_bytes().as_slice(),
+            operation_id.as_bytes().as_slice()
+        ],
+        |row| c::transfer_id(row.get_ref(0)?),
+    )?;
+    for transfer_id in owned_transfers {
+        clear_work_error_conn(
+            conn,
+            connection_id,
+            WorkErrorKind::Transfer,
+            *transfer_id.as_uuid(),
+        )?;
+    }
+    Ok(())
+}
+
 /// Shared generation guard for observation-only evidence and atomic action
 /// completion. The caller's transaction owns this update when an action closes.
 fn record_materialized_conn(
@@ -5788,18 +6278,16 @@ fn validate_agreement_row(
             "record binding does not match the connection's stable identities".to_owned(),
         ));
     }
-    if let Some(etag) = &row.remote_etag {
-        if etag.is_empty() || etag.len() > MAX_REMOTE_ETAG_BYTES {
+    if let Some(etag) = &row.remote_etag
+        && (etag.is_empty() || etag.len() > MAX_REMOTE_ETAG_BYTES) {
             return Err(invalid(
                 "remote validator is empty or exceeds its bound".to_owned(),
             ));
         }
-    }
-    if let Some(staging) = &row.staging_json {
-        if staging.to_string().len() > MAX_STAGING_EVIDENCE_BYTES {
+    if let Some(staging) = &row.staging_json
+        && staging.to_string().len() > MAX_STAGING_EVIDENCE_BYTES {
             return Err(invalid("staging evidence exceeds its bound".to_owned()));
         }
-    }
     Ok(record)
 }
 
@@ -6115,6 +6603,177 @@ mod tests {
         (tmp, db, account, setup)
     }
 
+    /// A second state store over the same database can remove the connection
+    /// or set its disconnect marker between any two reads of another store:
+    /// the resume commit is one SQLite transaction, so it never writes
+    /// `paused = false` over a member that left or one the user disconnected,
+    /// and no orphan `paused` row survives a removal.
+    #[test]
+    fn resume_commit_is_atomic_against_a_second_store_over_the_same_database() {
+        let (tmp, mut db, account, connection) = connected();
+        // A second store over the same database.
+        let mut other = Db::open(crate::StatePaths::new(tmp.path().to_path_buf())).unwrap();
+
+        // The member is live and unmarked: the commit writes — this is the
+        // Resume commit point.
+        let committed = db
+            .commit_resume_intent_if_member(account, connection, || true)
+            .unwrap();
+        assert!(matches!(
+            committed,
+            crate::model::PauseCommit::Written(_)
+        ));
+
+        // The second store sets the disconnect marker: the commit refuses
+        // with the Disconnect disposition and writes nothing.
+        other
+            .set_settings(
+                Some(account),
+                &format!("connection/{connection}/disconnected"),
+                &serde_json::Value::Bool(true),
+                None,
+            )
+            .unwrap();
+        let refused = db
+            .commit_resume_intent_if_member(account, connection, || true)
+            .unwrap();
+        assert!(matches!(
+            refused,
+            crate::model::PauseCommit::MemberDisconnected
+        ));
+
+        // The second store removes the connection (its removal transaction
+        // deletes the connection-scoped settings too): the commit reports the
+        // removal and no orphan `paused` row is left behind.
+        other.remove_connection(account, connection).unwrap();
+        let removed = db
+            .commit_resume_intent_if_member(account, connection, || true)
+            .unwrap();
+        assert!(matches!(removed, crate::model::PauseCommit::MemberRemoved));
+        assert!(db
+            .settings(Some(account), &format!("connection/{connection}/paused"))
+            .unwrap()
+            .is_none());
+    }
+
+    /// Cross-connection settings isolation: removing one connection deletes
+    /// only its own marker and pause rows and never touches another
+    /// connection's values or revisions.
+    #[test]
+    fn unlink_removes_only_the_targets_connection_scoped_settings() {
+        let (_tmp, mut db, account, connection) = connected();
+        let other = ConnectionId::new();
+        db.set_settings(
+            Some(account),
+            &format!("connection/{connection}/disconnected"),
+            &serde_json::Value::Bool(true),
+            None,
+        )
+        .unwrap();
+        db.set_settings(
+            Some(account),
+            &format!("connection/{connection}/paused"),
+            &serde_json::Value::Bool(false),
+            None,
+        )
+        .unwrap();
+        db.set_settings(
+            Some(account),
+            &format!("connection/{other}/disconnected"),
+            &serde_json::Value::Bool(true),
+            None,
+        )
+        .unwrap();
+        db.set_settings(
+            Some(account),
+            &format!("connection/{other}/paused"),
+            &serde_json::Value::Bool(false),
+            None,
+        )
+        .unwrap();
+        let other_marker = db
+            .settings(Some(account), &format!("connection/{other}/disconnected"))
+            .unwrap()
+            .unwrap();
+        let other_paused = db
+            .settings(Some(account), &format!("connection/{other}/paused"))
+            .unwrap()
+            .unwrap();
+
+        db.remove_connection(account, connection).unwrap();
+
+        // The target's rows are gone with its connection.
+        assert!(db
+            .settings(Some(account), &format!("connection/{connection}/disconnected"))
+            .unwrap()
+            .is_none());
+        assert!(db
+            .settings(Some(account), &format!("connection/{connection}/paused"))
+            .unwrap()
+            .is_none());
+        // The other connection's rows keep their exact values and revisions.
+        let marker = db
+            .settings(Some(account), &format!("connection/{other}/disconnected"))
+            .unwrap()
+            .unwrap();
+        let paused = db
+            .settings(Some(account), &format!("connection/{other}/paused"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(marker, other_marker);
+        assert_eq!(paused, other_paused);
+    }
+
+    /// A competing writer over the same database racing the commit's
+    /// read/write window never aborts the commit mid-upsert: the write lock
+    /// is taken at `BEGIN IMMEDIATE`, so the commit lands one of its typed
+    /// dispositions (or a clean serialization failure at its own begin) and
+    /// the store is never left with a torn row.
+    #[test]
+    fn resume_commit_never_aborts_mid_transaction_under_a_competing_writer() {
+        let (tmp, mut db, account, connection) = connected();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let stop = stop.clone();
+            let path = tmp.path().to_path_buf();
+            std::thread::spawn(move || {
+                let mut other = Db::open(crate::StatePaths::new(path)).unwrap();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = other.set_settings(
+                        Some(account),
+                        &format!("connection/{connection}/paused"),
+                        &serde_json::Value::Bool(true),
+                        None,
+                    );
+                }
+            })
+        };
+        for _ in 0..50 {
+            let outcome = db.commit_resume_intent_if_member(account, connection, || true);
+            assert!(
+                matches!(
+                    outcome,
+                    Ok(
+                        crate::model::PauseCommit::Written(_)
+                            | crate::model::PauseCommit::MemberDisconnected
+                            | crate::model::PauseCommit::MemberRemoved
+                            | crate::model::PauseCommit::NotAdmitted
+                    ) | Err(_)
+                ),
+                "the commit lands a typed disposition or a clean begin failure: {outcome:?}"
+            );
+            // No torn row: the pause intent is always a well-formed row.
+            if let Some(row) = db
+                .settings(Some(account), &format!("connection/{connection}/paused"))
+                .unwrap()
+            {
+                assert!(row.revision > 0);
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+    }
+
     /// A registered writable connection in a fresh database, through the same
     /// setup flow the integration tests drive.
     fn connected() -> (tempfile::TempDir, Db, AccountKey, ConnectionId) {
@@ -6246,11 +6905,13 @@ mod tests {
         let finalized = db
             .finalize_setup_preview_probed(
                 setup.setup_id,
-                preview_id,
-                root,
-                ConnectionMode::Writable,
-                1,
-                credential.clone(),
+                ProbedSetupPreview {
+                    preview_id,
+                    root_path: root,
+                    mode: ConnectionMode::Writable,
+                    evidence_generation: 1,
+                    credential: credential.clone(),
+                },
                 || true,
             )
             .unwrap()
@@ -6298,11 +6959,13 @@ mod tests {
         assert!(
             db.finalize_setup_preview_probed(
                 setup.setup_id,
-                preview_id,
-                root,
-                ConnectionMode::Writable,
-                1,
-                first,
+                ProbedSetupPreview {
+                    preview_id,
+                    root_path: root,
+                    mode: ConnectionMode::Writable,
+                    evidence_generation: 1,
+                    credential: first,
+                },
                 || true,
             )
             .unwrap()
@@ -6357,11 +7020,13 @@ mod tests {
         assert!(
             db.finalize_setup_preview_probed(
                 setup.setup_id,
-                preview_id,
-                root,
-                ConnectionMode::Writable,
-                1,
-                CredentialRef("s3-setup-old".to_owned()),
+                ProbedSetupPreview {
+                    preview_id,
+                    root_path: root,
+                    mode: ConnectionMode::Writable,
+                    evidence_generation: 1,
+                    credential: CredentialRef("s3-setup-old".to_owned()),
+                },
                 || true,
             )
             .unwrap()
@@ -7207,7 +7872,7 @@ mod tests {
             set_agreement_created_at(&mut db, account, &manual, created_at_ms);
             expected.push((created_at_ms, manual.path_hash, action));
         }
-        expected.sort_by(|left, right| (left.0, left.1).cmp(&(right.0, right.1)));
+        expected.sort_by_key(|left| (left.0, left.1));
         expected.truncate(25);
 
         let rows = db

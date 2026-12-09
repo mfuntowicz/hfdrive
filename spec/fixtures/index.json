@@ -173,6 +173,22 @@
       }
     },
     {
+      "name": "list_activity_send_progress_request",
+      "file": "golden/list_activity_send_progress_request.json",
+      "description": "list_activity request with the include_send_progress opt-in (sent only to a provider that advertised activity_send_progress)",
+      "expectation": {
+        "parse": "accept"
+      }
+    },
+    {
+      "name": "list_activity_send_progress_response_result",
+      "file": "golden/list_activity_send_progress_response_result.json",
+      "description": "list_activity result from an opted-in page: the record carries the live processing estimate beside the durable counter, absent from un-opted pages and activity_changed events",
+      "expectation": {
+        "parse": "accept"
+      }
+    },
+    {
       "name": "list_history_response_result",
       "file": "golden/list_history_response_result.json",
       "description": "list_history result with nested history changes",
@@ -733,6 +749,13 @@
       "stage": "envelope",
       "error_code": "malformed_frame",
       "description": "prepare_unlink result without the required preview_id is rejected"
+    },
+    {
+      "name": "reject_activity_changed_send_progress_member",
+      "file": "invalid/reject_activity_changed_send_progress_member.json",
+      "stage": "envelope",
+      "error_code": "malformed_frame",
+      "description": "activity_changed event whose record carries the opted-in send estimate is rejected: unsolicited events are the legacy record shape and their strict decoders reject the member"
     },
     {
       "name": "reject_begin_setup_initialize_member",

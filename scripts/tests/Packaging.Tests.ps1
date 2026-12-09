@@ -85,13 +85,18 @@ foreach ($ns in @('com', 'desktop4', 'desktop5', 'uap5', 'uap10', 'rescap', 'vir
 # ---- Explorer shell command registration ---------------------------------
 $shellClsid = Get-HfDriveShellCommandClsid
 $surrogateClass = @(Get-HfDriveManifestNodes -Manifest $manifest `
-    -XPath "/f:Package/f:Applications/f:Application[@Id='HFDrive']/f:Extensions/com:Extension/com:ComServer/com:SurrogateServer/com:Class")
-Assert-HfDrive (@($surrogateClass).Count -eq 1) 'Exactly one shell COM class must be registered.'
-Assert-HfDrive ($surrogateClass[0].GetAttribute('Id') -eq $shellClsid) "Shell COM class Id must be '$shellClsid'."
-Assert-HfDrive ($surrogateClass[0].GetAttribute('Path') -eq 'shell\HfDrive.Shell\HfDrive.Shell.dll') `
-    'Shell COM class Path must be shell\HfDrive.Shell\HfDrive.Shell.dll.'
-Assert-HfDrive ($surrogateClass[0].GetAttribute('ThreadingModel') -eq 'STA') `
-    'Shell COM class must be registered with the STA threading model for com:SurrogateServer.'
+    -XPath "/f:Package/f:Applications/f:Application[@Id='Provider']/f:Extensions/com:Extension/com:ComServer/com:SurrogateServer/com:Class")
+Assert-HfDrive (@($surrogateClass).Count -eq 2) 'Exactly two shell COM classes must be registered.'
+$customStateClsid = 'A3F2C1B4-5D6E-4F70-9A1B-2C3D4E5F6A7B'
+foreach ($class in $surrogateClass) {
+    Assert-HfDrive ($class.GetAttribute('Path') -eq 'shell\HfDrive.Shell\HfDrive.Shell.dll') `
+        'Shell COM class Path must be shell\HfDrive.Shell\HfDrive.Shell.dll.'
+    Assert-HfDrive ($class.GetAttribute('ThreadingModel') -eq 'STA') `
+        'Shell COM class must be registered with the STA threading model for com:SurrogateServer.'
+}
+$classIds = @($surrogateClass | ForEach-Object { $_.GetAttribute('Id') })
+Assert-HfDrive ($classIds -contains $shellClsid) "Shell COM class Id must include '$shellClsid'."
+Assert-HfDrive ($classIds -contains $customStateClsid) "Shell COM class Id must include '$customStateClsid'."
 
 $shellVerbs = @(Get-HfDriveManifestNodes -Manifest $manifest `
     -XPath "/f:Package/f:Applications/f:Application[@Id='HFDrive']/f:Extensions/desktop4:Extension/desktop4:FileExplorerContextMenus/desktop5:ItemType/desktop5:Verb")
@@ -100,6 +105,26 @@ foreach ($verb in $shellVerbs) {
     Assert-HfDrive ($verb.GetAttribute('Clsid') -eq $shellClsid) "Shell verb Clsid must be '$shellClsid'."
     Assert-HfDrive ($verb.GetAttribute('Id') -eq 'HuggingFaceDrive') 'Shell verb Id must be HuggingFaceDrive.'
 }
+$customState = @(Get-HfDriveManifestNodes -Manifest $manifest `
+    -XPath "/f:Package/f:Applications/f:Application[@Id='Provider']/f:Extensions/desktop3:Extension/desktop3:CloudFiles/desktop3:CustomStateHandler")
+Assert-HfDrive ($customState.Count -eq 1) 'Exactly one Cloud Files custom state handler must be registered.'
+Assert-HfDrive ($customState[0].GetAttribute('Clsid') -eq 'A3F2C1B4-5D6E-4F70-9A1B-2C3D4E5F6A7B') `
+    'The custom state handler must use the stable HFDrive CLSID.'
+foreach ($handler in @('ThumbnailProviderHandler', 'ExtendedPropertyHandler', 'BannersHandler')) {
+    $nodes = @(Get-HfDriveManifestNodes -Manifest $manifest `
+        -XPath "/f:Package/f:Applications/f:Application[@Id='Provider']/f:Extensions/desktop3:Extension/desktop3:CloudFiles/desktop3:$handler")
+    Assert-HfDrive ($nodes.Count -eq 1) "Exactly one Cloud Files $handler slot must be present."
+    Assert-HfDrive ($nodes[0].GetAttribute('Clsid') -like '20000000-*') `
+        "The unused $handler slot must use an intentionally unregistered placeholder CLSID."
+}
+$cloudMenus = @(Get-HfDriveManifestNodes -Manifest $manifest `
+    -XPath "/f:Package/f:Applications/f:Application[@Id='Provider']/f:Extensions/desktop3:Extension/desktop3:CloudFiles/desktop3:CloudFilesContextMenus")
+Assert-HfDrive ($cloudMenus.Count -eq 1) 'The Cloud Files context-menu slot must be present.'
+foreach ($icon in @('syncing.ico', 'synced.ico', 'sync-error.ico')) {
+    Assert-HfDrive (Test-Path -LiteralPath (Join-Path $repoRoot "packaging\assets\$icon")) `
+        "The packaged sync status icon '$icon' must exist."
+}
+
 $itemTypes = @(Get-HfDriveManifestNodes -Manifest $manifest `
     -XPath "/f:Package/f:Applications/f:Application[@Id='HFDrive']/f:Extensions/desktop4:Extension/desktop4:FileExplorerContextMenus/desktop5:ItemType")
 $typeValues = @($itemTypes | ForEach-Object { $_.GetAttribute('Type') })

@@ -63,7 +63,7 @@ pub const OWNER_FILE_NAME: &str = "provider.lock";
 pub fn default_state_root() -> Result<PathBuf, OwnershipError> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .ok_or_else(|| OwnershipError::Win32 { code: 203 })?; // ERROR_ENVVAR_NOT_FOUND
+        .ok_or(OwnershipError::Win32 { code: 203 })?; // ERROR_ENVVAR_NOT_FOUND
     let root = base.join(STATE_DIR_NAME);
     std::fs::create_dir_all(&root).map_err(OwnershipError::Io)?;
     Ok(root)

@@ -86,17 +86,14 @@ impl WorkClass {
 /// explicit metered-use choice: `background_allowed` is `true` only after the
 /// user consented to metered background transfers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Default)]
 pub enum NetworkState {
+    #[default]
     Online,
     Metered { background_allowed: bool },
     Offline,
 }
 
-impl Default for NetworkState {
-    fn default() -> Self {
-        Self::Online
-    }
-}
 
 /// Explicit admission failures. None of these drop work: the caller retains
 /// its durable intent and retries after the named condition clears.
@@ -1292,7 +1289,6 @@ mod tests {
         // Dropped while queued: capacity stays accounted.
         for _ in 0..8 {
             let doomed = scheduler.acquire_read(WorkClass::LocalEdit, drive(1), &token);
-            tokio::pin!(doomed);
             drop(doomed);
         }
         drop(held);

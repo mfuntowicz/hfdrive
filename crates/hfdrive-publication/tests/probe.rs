@@ -77,83 +77,79 @@ impl FaultProbeTransport {
 }
 
 impl ProbeTransport for FaultProbeTransport {
-    fn read(
+    async fn read(
         &self,
         lease: &NativeLease,
         key: &ProbeKey,
         max_bytes: usize,
         cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<BoundedRecord, PublicationError>> + Send {
-        async move {
-            let guarded = key.as_str() == self.guarded;
-            if guarded {
-                let failure = self.faults.lock().unwrap().fail_guarded_reads.pop_front();
-                if let Some(error) = failure {
-                    return Err(error);
-                }
+    ) -> Result<BoundedRecord, PublicationError> {
+        let guarded = key.as_str() == self.guarded;
+        if guarded {
+            let failure = self.faults.lock().unwrap().fail_guarded_reads.pop_front();
+            if let Some(error) = failure {
+                return Err(error);
             }
-            let result = self.inner.read(lease, key, max_bytes, cancel).await;
-            let pending = if guarded {
-                self.faults.lock().unwrap().pending_guarded_create.take()
-            } else {
-                None
-            };
-            if let Some(body) = pending {
-                assert!(
-                    matches!(&result, Err(PublicationError::Absent)),
-                    "the delayed PUT must land after the absent recovery GET"
-                );
-                let outcome = self.inner.create(lease, key, body, cancel).await?;
-                assert_eq!(outcome, PublishOutcome::Committed);
-            }
-            result
         }
+        let result = self.inner.read(lease, key, max_bytes, cancel).await;
+        let pending = if guarded {
+            self.faults.lock().unwrap().pending_guarded_create.take()
+        } else {
+            None
+        };
+        if let Some(body) = pending {
+            assert!(
+                matches!(&result, Err(PublicationError::Absent)),
+                "the delayed PUT must land after the absent recovery GET"
+            );
+            let outcome = self.inner.create(lease, key, body, cancel).await?;
+            assert_eq!(outcome, PublishOutcome::Committed);
+        }
+        result
     }
 
-    fn create(
+    async fn create(
         &self,
         lease: &NativeLease,
         key: &ProbeKey,
         body: ProbeRecord,
         cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<PublishOutcome, PublicationError>> + Send {
-        async move {
-            let guarded = key.as_str() == self.guarded;
-            let coherence = key.as_str() == self.coherence;
-            let head = key.as_str() == self.head;
-            {
-                let mut faults = self.faults.lock().unwrap();
-                if guarded {
-                    faults.guarded_creates += 1;
-                    if faults.deny_guarded_create {
-                        return Err(PublicationError::PermissionDenied);
-                    }
-                    if faults.delay_guarded_create_once {
-                        faults.delay_guarded_create_once = false;
-                        faults.pending_guarded_create = Some(body);
-                        return Ok(PublishOutcome::Ambiguous);
-                    }
-                }
-                if head && faults.deny_head_create {
+    ) -> Result<PublishOutcome, PublicationError> {
+        let guarded = key.as_str() == self.guarded;
+        let coherence = key.as_str() == self.coherence;
+        let head = key.as_str() == self.head;
+        {
+            let mut faults = self.faults.lock().unwrap();
+            if guarded {
+                faults.guarded_creates += 1;
+                if faults.deny_guarded_create {
                     return Err(PublicationError::PermissionDenied);
                 }
+                if faults.delay_guarded_create_once {
+                    faults.delay_guarded_create_once = false;
+                    faults.pending_guarded_create = Some(body);
+                    return Ok(PublishOutcome::Ambiguous);
+                }
             }
-            let outcome = self.inner.create(lease, key, body, cancel).await?;
-            let mut faults = self.faults.lock().unwrap();
-            let dropped = if guarded && faults.drop_guarded_create_responses > 0 {
-                faults.drop_guarded_create_responses -= 1;
-                true
-            } else if coherence && faults.drop_coherence_create_responses > 0 {
-                faults.drop_coherence_create_responses -= 1;
-                true
-            } else {
-                false
-            };
-            if dropped {
-                Ok(PublishOutcome::Ambiguous)
-            } else {
-                Ok(outcome)
+            if head && faults.deny_head_create {
+                return Err(PublicationError::PermissionDenied);
             }
+        }
+        let outcome = self.inner.create(lease, key, body, cancel).await?;
+        let mut faults = self.faults.lock().unwrap();
+        let dropped = if guarded && faults.drop_guarded_create_responses > 0 {
+            faults.drop_guarded_create_responses -= 1;
+            true
+        } else if coherence && faults.drop_coherence_create_responses > 0 {
+            faults.drop_coherence_create_responses -= 1;
+            true
+        } else {
+            false
+        };
+        if dropped {
+            Ok(PublishOutcome::Ambiguous)
+        } else {
+            Ok(outcome)
         }
     }
 
@@ -168,43 +164,40 @@ impl ProbeTransport for FaultProbeTransport {
         self.inner.replace(lease, key, expected, body, cancel)
     }
 
-    fn delete_owned(
+    async fn delete_owned(
         &self,
         lease: &NativeLease,
         keys: &[ProbeKey],
         cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<u32, PublicationError>> + Send {
-        async move {
-            let (retain_commits, retain_guarded, retain_coherence) = {
-                let faults = self.faults.lock().unwrap();
-                (
-                    faults.retain_commits,
-                    faults.retain_guarded,
-                    faults.retain_coherence,
-                )
-            };
-            let retained = (retain_commits
-                && keys.iter().any(|key| key.as_str().contains("/commits/")))
-                || (retain_guarded && keys.iter().any(|key| key.as_str() == self.guarded))
-                || (retain_coherence && keys.iter().any(|key| key.as_str() == self.coherence));
-            if retained {
-                return Err(PublicationError::Transport);
-            }
-            self.inner.delete_owned(lease, keys, cancel).await
+    ) -> Result<u32, PublicationError> {
+        let (retain_commits, retain_guarded, retain_coherence) = {
+            let faults = self.faults.lock().unwrap();
+            (
+                faults.retain_commits,
+                faults.retain_guarded,
+                faults.retain_coherence,
+            )
+        };
+        let retained = (retain_commits
+            && keys.iter().any(|key| key.as_str().contains("/commits/")))
+            || (retain_guarded && keys.iter().any(|key| key.as_str() == self.guarded))
+            || (retain_coherence && keys.iter().any(|key| key.as_str() == self.coherence));
+        if retained {
+            return Err(PublicationError::Transport);
         }
+        self.inner.delete_owned(lease, keys, cancel).await
     }
 }
 
-fn fault_probe_setup(
-    remote: Arc<Mutex<Remote>>,
-    run_id: GenerationId,
-) -> (
+type FaultProbeFixture = (
     CapabilityProbe<FixtureJournal, FixtureNative, FaultProbeTransport>,
     FixtureJournal,
     ProbeRequest,
     tempfile::TempDir,
     Arc<Mutex<ProbeFaults>>,
-) {
+);
+
+fn fault_probe_setup(remote: Arc<Mutex<Remote>>, run_id: GenerationId) -> FaultProbeFixture {
     let staging = tempfile::tempdir().unwrap();
     let request = ProbeRequest {
         run_id,
@@ -275,31 +268,29 @@ impl PublicationNative for FaultNative {
         self.inner.upload_record(lease, target, bytes, cancel)
     }
 
-    fn upload_snapshot(
+    async fn upload_snapshot(
         &self,
         lease: &NativeLease,
         snapshot: StableSnapshot,
         cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<UploadEvidence, NativeError>> + Send {
-        async move {
-            let failure = self.faults.lock().unwrap().fail_next_snapshot.take();
-            if let Some(error) = failure {
-                return Err(error);
-            }
-            let evidence = self.inner.upload_snapshot(lease, snapshot, cancel).await?;
-            let drop_response = {
-                let mut faults = self.faults.lock().unwrap();
-                let drop = faults.drop_next_snapshot_response;
-                faults.drop_next_snapshot_response = false;
-                drop
-            };
-            if drop_response {
-                // The inner fixture has completed ingestion, CAS commit and
-                // the exact native bind. Only the response is lost.
-                Err(NativeError::Transport)
-            } else {
-                Ok(evidence)
-            }
+    ) -> Result<UploadEvidence, NativeError> {
+        let failure = self.faults.lock().unwrap().fail_next_snapshot.take();
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let evidence = self.inner.upload_snapshot(lease, snapshot, cancel).await?;
+        let drop_response = {
+            let mut faults = self.faults.lock().unwrap();
+            let drop = faults.drop_next_snapshot_response;
+            faults.drop_next_snapshot_response = false;
+            drop
+        };
+        if drop_response {
+            // The inner fixture has completed ingestion, CAS commit and
+            // the exact native bind. Only the response is lost.
+            Err(NativeError::Transport)
+        } else {
+            Ok(evidence)
         }
     }
 
@@ -332,16 +323,18 @@ impl PublicationNative for FaultNative {
     }
 }
 
-fn native_fault_probe_setup(
-    remote: Arc<Mutex<Remote>>,
-    run_id: GenerationId,
-) -> (
+type NativeFaultProbeFixture = (
     CapabilityProbe<FixtureJournal, FaultNative, FixtureProbeTransport>,
     FixtureJournal,
     ProbeRequest,
     tempfile::TempDir,
     Arc<Mutex<NativeFaults>>,
-) {
+);
+
+fn native_fault_probe_setup(
+    remote: Arc<Mutex<Remote>>,
+    run_id: GenerationId,
+) -> NativeFaultProbeFixture {
     let staging = tempfile::tempdir().unwrap();
     let request = ProbeRequest {
         run_id,
@@ -368,13 +361,15 @@ fn native_fault_probe_setup(
     (probe, journal, request, staging, faults)
 }
 
-fn probe_setup() -> (
+type ProbeFixture = (
     Arc<std::sync::Mutex<Remote>>,
     CapabilityProbe<FixtureJournal, FixtureNative, FixtureProbeTransport>,
     FixtureJournal,
     ProbeRequest,
     tempfile::TempDir,
-) {
+);
+
+fn probe_setup() -> ProbeFixture {
     let remote = Remote::new();
     let run_id = GenerationId::new();
     let staging = tempfile::tempdir().unwrap();
@@ -1098,7 +1093,7 @@ async fn probe_transport_refuses_foreign_run_keys() {
     let transport = FixtureProbeTransport::new(remote.clone(), run_id);
     let cancel = CancellationToken::new();
     let lease = common::lease();
-    let foreign = ProbeKey::new(GenerationId::new().as_uuid().clone(), "record").unwrap();
+    let foreign = ProbeKey::new(*GenerationId::new().as_uuid(), "record").unwrap();
     let body = hfdrive_publication::transport::ProbeRecord::new(b"x".to_vec()).unwrap();
     assert!(matches!(
         ProbeTransport::create(&transport, &lease, &foreign, body, &cancel).await,

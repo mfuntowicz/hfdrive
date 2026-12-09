@@ -76,9 +76,9 @@ fn policy() -> Result<IpcPolicy, CliError> {
             .unwrap()
             .parent()
             .unwrap();
-        return Ok(policy.with_dev_allow_path(
+        Ok(policy.with_dev_allow_path(
             root.join("target/x86_64-pc-windows-msvc/debug/hfdrive-provider.exe"),
-        ));
+        ))
     }
     #[cfg(not(debug_assertions))]
     Ok(policy)
@@ -374,7 +374,7 @@ async fn run(arguments: Cli) -> Result<(), CliError> {
                         output,
                         "{}  {}  {} / {}  {}",
                         connection.connection_id,
-                        state_text(connection.state),
+                        state_text(&connection),
                         connection
                             .owner
                             .namespace
@@ -971,9 +971,40 @@ where
     }
 }
 
-fn state_text(state: hfdrive_protocol::ConnectionState) -> &'static str {
+/// The canonical inventory-unstarted diagnostic message: the exact contract
+/// text of the provider's typed `Busy` diagnostic for an unstarted ordinary
+/// inventory. Consumers key the "pending discovery" display on it.
+const INVENTORY_UNSTARTED: &str = "the ordinary inventory has not been observed yet: \
+    remote changes are unknown until the first listing completes and local files are preserved";
+
+/// The primary clause of a compound diagnostic message: secondary evidence
+/// and manual-action text are appended after `; `.
+fn primary_clause(message: &str) -> &str {
+    message
+        .split_once("; ")
+        .map_or(message, |(primary, _)| primary)
+}
+
+fn state_text(connection: &hfdrive_protocol::ConnectionStatus) -> &'static str {
     use hfdrive_protocol::ConnectionState::*;
-    match state {
+    // An unstarted inventory projects the legacy `PendingUpload` state so old
+    // decoders stay valid; its typed `Busy` diagnostic carries the real
+    // meaning. The display reads "Pending discovery" only when that
+    // diagnostic is the message's primary clause and no genuine local work is
+    // queued: secondary evidence or manual-action clauses keep the meaning
+    // beside their own primary, and real pending/dirty work keeps the
+    // ordinary queued-upload wording.
+    let discovery_pending = connection.state == PendingUpload
+        && connection.pending_files == 0
+        && connection.dirty_files == 0
+        && connection.last_error.as_ref().is_some_and(|error| {
+            error.code == hfdrive_protocol::ProtocolErrorCode::Busy
+                && primary_clause(&error.message) == INVENTORY_UNSTARTED
+        });
+    if discovery_pending {
+        return "Pending discovery";
+    }
+    match connection.state {
         UpToDate => "Up to date",
         PendingUpload => "Pending upload",
         Uploading => "Uploading",

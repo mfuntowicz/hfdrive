@@ -294,6 +294,50 @@ pub fn mark_published_in_sync(
     }
 }
 
+/// Pre-upload transition for an **already owned placeholder** a capture
+/// accepted: mark it explicitly not-in-sync so the file is provably dirty for
+/// the whole pending publication, guarded by exactly the accepted observation
+/// (identity, size, mtime and the expected USN). A replaced or newer file is
+/// `Ok(None)`: refused, and neither bytes nor state change.
+///
+/// `Ok(Some(usn))` is the USN the stamp landed at — the caller must rebind it
+/// into the capture evidence/observation it publishes ([`CaptureEvidence::rebind_usn`]),
+/// so the post-commit [`mark_published_in_sync`] guard never sees a stale one.
+pub fn mark_pending_not_in_sync(
+    path: &Path,
+    expect: &FileState,
+) -> Result<Option<i64>, &'static str> {
+    match hfdrive_windows::cfapi::ops::set_not_in_sync(path, expect) {
+        Ok(GuardOutcome::Applied { usn }) => Ok(usn),
+        Ok(GuardOutcome::Mismatch(_)) => Ok(None),
+        Err(_) => Err("the pending not-in-sync transition failed"),
+    }
+}
+
+/// Pre-upload transition for a **plain local file awaiting its first
+/// publication**: convert it into a resident placeholder carrying the pending
+/// version identity **without** marking it in-sync. The file stays dirty until
+/// the post-commit [`mark_published_in_sync`] conversion/update marks it
+/// in-sync; every byte stays resident and every failure keeps the file as the
+/// user left it. The identity is the one the durable intent already stores, so
+/// a retry or restart reuses it instead of minting a duplicate.
+///
+/// Guarded by the same accepted observation as [`mark_pending_not_in_sync`];
+/// a replaced or newer file is `Ok(None)`: refused without changing bytes or
+/// state. `Ok(Some(usn))` is the USN the conversion stamped, to be rebound
+/// into the capture evidence/observation exactly like the stamp's.
+pub fn convert_pending_placeholder(
+    path: &Path,
+    identity: &PlaceholderIdentity,
+    expect: &FileState,
+) -> Result<Option<i64>, &'static str> {
+    match hfdrive_windows::cfapi::ops::convert_pending(path, identity, expect) {
+        Ok(GuardOutcome::Applied { usn }) => Ok(usn),
+        Ok(GuardOutcome::Mismatch(_)) => Ok(None),
+        Err(_) => Err("the pending placeholder conversion failed"),
+    }
+}
+
 /// Creates placeholders for planned items. Every per-entry result is checked;
 /// an existing local path is reconciled later, never overwritten.
 pub fn create_placeholders(
@@ -346,7 +390,9 @@ pub enum RenameOutcome {
         /// rename handle before that handle is released.
         post_rename: FileState,
     },
-    AlreadyMoved { echo_path: PathBuf },
+    AlreadyMoved {
+        echo_path: PathBuf,
+    },
 }
 
 /// Renames/moves a local item by stable NTFS identity. Case-only renames go
@@ -544,10 +590,12 @@ pub(crate) mod seams {
     use std::cell::RefCell;
     use std::path::Path;
 
+    type MutationHook = Box<dyn FnMut(&Path)>;
+
     thread_local! {
-        static BEFORE_MUTATION: RefCell<Option<Box<dyn FnMut(&Path)>>> = RefCell::new(None);
-        static AFTER_RENAME: RefCell<Option<Box<dyn FnMut(&Path)>>> = RefCell::new(None);
-        static PROOF_IDENTITIES: RefCell<Vec<(std::path::PathBuf, hfdrive_windows::cfapi::identity::PlaceholderIdentity)>> = RefCell::new(Vec::new());
+        static BEFORE_MUTATION: RefCell<Option<MutationHook>> = RefCell::new(None);
+        static AFTER_RENAME: RefCell<Option<MutationHook>> = RefCell::new(None);
+        static PROOF_IDENTITIES: RefCell<Vec<(std::path::PathBuf, hfdrive_windows::cfapi::identity::PlaceholderIdentity)>> = const { RefCell::new(Vec::new()) };
     }
 
     /// Runs (and clears) the pre-mutation hook: it observes the verified
@@ -560,7 +608,7 @@ pub(crate) mod seams {
     }
 
     /// Registers a one-shot hook for the next guarded mutation boundary.
-    pub(crate) fn install_before_mutation(hook: Box<dyn FnMut(&Path)>) {
+    pub(crate) fn install_before_mutation(hook: MutationHook) {
         BEFORE_MUTATION.with(|slot| *slot.borrow_mut() = Some(hook));
     }
 
@@ -572,7 +620,7 @@ pub(crate) mod seams {
         }
     }
 
-    pub(crate) fn install_after_rename(hook: Box<dyn FnMut(&Path)>) {
+    pub(crate) fn install_after_rename(hook: MutationHook) {
         AFTER_RENAME.with(|slot| *slot.borrow_mut() = Some(hook));
     }
 
@@ -642,15 +690,14 @@ fn moved_object_outcome(
     // For a case-only rename the destination aliases the (absent) source, so
     // the object can only be waiting at the journaled intermediate.
     let intermediate_abs = root.join(intermediate);
-    if case_only {
-        if let Probe::Present(object) = probe(&intermediate_abs) {
+    if case_only
+        && let Probe::Present(object) = probe(&intermediate_abs) {
             return if relocated_object(&object, expected, generation) {
                 rename_same_handle(&intermediate_abs, &to_abs, expected, generation, to, false)
             } else {
                 Err(RENAME_OCCUPIED)
             };
         }
-    }
     Err(RENAME_UNPROVEN)
 }
 
@@ -998,11 +1045,10 @@ pub fn target_proof_with_previous(
         return TargetProof::ForeignObject;
     }
     // A journaled source object must be exactly at the target (a landed move).
-    if let Some(expected) = expected {
-        if !relocated_object(&live, expected, generation) {
+    if let Some(expected) = expected
+        && !relocated_object(&live, expected, generation) {
             return TargetProof::ForeignObject;
         }
-    }
     // A placeholder at the target must carry one of the exact HFDR identities
     // this journaled phase can actually have installed.
     if placeholder {
@@ -1276,6 +1322,42 @@ mod tests {
         assert_eq!(
             mark_published_in_sync(&path, &identity, &evidence, 2, 1).unwrap(),
             None
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer local bytes");
+        let after = hfdrive_windows::filesystem::volume::query_file_state(&path).unwrap();
+        assert!(
+            !hfdrive_windows::filesystem::volume::placeholder_state(
+                after.identity.attributes,
+                after.identity.reparse_tag,
+            )
+            .is_placeholder()
+        );
+    }
+
+    /// The capture-side pending transitions never touch a file that is newer
+    /// than the accepted observation: the conversion refuses outright and the
+    /// not-in-sync stamp refuses or fails cleanly. In every case the newer
+    /// bytes and the file's ordinary state survive exactly as they are — the
+    /// durable pending intent stays, nothing is overwritten.
+    #[test]
+    fn pending_transitions_never_touch_newer_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pending.txt");
+        std::fs::write(&path, b"captured bytes").unwrap();
+        let expect = hfdrive_windows::filesystem::volume::query_file_state(&path).unwrap();
+        std::fs::write(&path, b"newer local bytes").unwrap();
+        let identity = PlaceholderIdentity::file(
+            hfdrive_core::ids::WorkspaceId::new(),
+            ItemId::new(),
+            VersionId::new(),
+        );
+        assert_eq!(
+            convert_pending_placeholder(&path, &identity, &expect).unwrap(),
+            None
+        );
+        assert!(
+            matches!(mark_pending_not_in_sync(&path, &expect), Ok(None) | Err(_)),
+            "a newer file is never stamped against stale evidence"
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"newer local bytes");
         let after = hfdrive_windows::filesystem::volume::query_file_state(&path).unwrap();
@@ -1691,7 +1773,7 @@ mod tests {
             generation: 2,
             usn: live.usn,
         };
-        let intermediate = rename_intermediate(&to.to_path_buf(), ActionId::new());
+        let intermediate = rename_intermediate(to, ActionId::new());
 
         // The destination is occupied by a different object: the rename is
         // refused and both files keep their bytes.
@@ -1736,8 +1818,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         std::fs::write(root.join("old.txt"), b"original bytes").unwrap();
-        let live = hfdrive_windows::filesystem::volume::query_file_state(&root.join("old.txt"))
-            .unwrap();
+        let live =
+            hfdrive_windows::filesystem::volume::query_file_state(&root.join("old.txt")).unwrap();
         let expected = ExpectedLocal {
             file_id: live.identity.file_id,
             volume_serial_number: live.identity.volume_serial_number,
@@ -1802,7 +1884,7 @@ mod tests {
             generation: 2,
             usn: live.usn,
         };
-        let intermediate = rename_intermediate(&to.to_path_buf(), ActionId::new());
+        let intermediate = rename_intermediate(to, ActionId::new());
 
         // On case-insensitive NTFS the destination aliases the live source,
         // so this must fix the spelling — not report the move as already done
@@ -2117,7 +2199,7 @@ mod tests {
             generation: 2,
             usn: original.usn,
         };
-        let intermediate = rename_intermediate(&to.to_path_buf(), ActionId::new());
+        let intermediate = rename_intermediate(to, ActionId::new());
 
         // Replace A with B inside the probe -> mutation window.
         let replacement = source.clone();
@@ -2182,7 +2264,7 @@ mod tests {
             generation: 2,
             usn: original.usn,
         };
-        let intermediate = rename_intermediate(&to.to_path_buf(), ActionId::new());
+        let intermediate = rename_intermediate(to, ActionId::new());
 
         let replacement = source.clone();
         seams::install_before_mutation(Box::new(move |path| {
@@ -2219,7 +2301,7 @@ mod tests {
             generation: 2,
             usn: original.usn,
         };
-        let intermediate = rename_intermediate(&to.to_path_buf(), ActionId::new());
+        let intermediate = rename_intermediate(to, ActionId::new());
 
         let outcome =
             rename_local(root, from, to, false, &intermediate, Some(&expected), 2).unwrap();

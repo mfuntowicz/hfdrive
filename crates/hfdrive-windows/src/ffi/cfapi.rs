@@ -22,8 +22,9 @@ use windows::Win32::Storage::CloudFilters::{
     CF_CALLBACK_TYPE_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS, CF_CALLBACK_TYPE_NONE,
     CF_CALLBACK_TYPE_NOTIFY_DELETE, CF_CALLBACK_TYPE_NOTIFY_DELETE_COMPLETION,
     CF_CALLBACK_TYPE_NOTIFY_RENAME, CF_CALLBACK_TYPE_NOTIFY_RENAME_COMPLETION, CF_CONNECTION_KEY,
-    CF_CONVERT_FLAG_MARK_IN_SYNC, CF_CREATE_FLAG_NONE, CF_DEHYDRATE_FLAG_NONE, CF_FILE_RANGE,
-    CF_FS_METADATA, CF_HYDRATE_FLAG_NONE, CF_IN_SYNC_STATE_IN_SYNC, CF_OPEN_FILE_FLAG_EXCLUSIVE,
+    CF_CONVERT_FLAG_MARK_IN_SYNC, CF_CONVERT_FLAG_NONE, CF_CREATE_FLAG_NONE,
+    CF_DEHYDRATE_FLAG_NONE, CF_FILE_RANGE, CF_FS_METADATA, CF_HYDRATE_FLAG_NONE, CF_IN_SYNC_STATE,
+    CF_IN_SYNC_STATE_IN_SYNC, CF_IN_SYNC_STATE_NOT_IN_SYNC, CF_OPEN_FILE_FLAG_EXCLUSIVE,
     CF_OPEN_FILE_FLAG_FOREGROUND, CF_OPEN_FILE_FLAG_WRITE_ACCESS,
     CF_OPERATION_ACK_DELETE_FLAG_NONE, CF_OPERATION_ACK_RENAME_FLAG_NONE, CF_OPERATION_INFO,
     CF_OPERATION_PARAMETERS, CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
@@ -34,14 +35,14 @@ use windows::Win32::Storage::CloudFilters::{
     CF_PIN_STATE_UNPINNED, CF_PLACEHOLDER_BASIC_INFO, CF_PLACEHOLDER_CREATE_FLAGS,
     CF_PLACEHOLDER_CREATE_INFO, CF_PLACEHOLDER_INFO_BASIC, CF_PLACEHOLDER_MAX_FILE_IDENTITY_LENGTH,
     CF_PLACEHOLDER_RANGE_INFO_ONDISK, CF_REVERT_FLAG_NONE, CF_SET_IN_SYNC_FLAG_NONE,
-    CF_SET_PIN_FLAG_NONE, CF_SYNC_ROOT_BASIC_INFO, CF_SYNC_ROOT_INFO_BASIC,
-    CF_SYNC_ROOT_INFO_STANDARD, CF_SYNC_ROOT_STANDARD_INFO, CF_UPDATE_FLAG_DEHYDRATE,
-    CF_UPDATE_FLAG_MARK_IN_SYNC, CF_UPDATE_FLAG_VERIFY_IN_SYNC, CfConnectSyncRoot,
-    CfConvertToPlaceholder, CfCreatePlaceholders, CfDehydratePlaceholder, CfDisconnectSyncRoot,
-    CfExecute, CfGetPlaceholderInfo, CfGetPlaceholderRangeInfo,
+    CF_SET_PIN_FLAG_NONE, CF_SYNC_PROVIDER_STATUS, CF_SYNC_ROOT_BASIC_INFO,
+    CF_SYNC_ROOT_INFO_BASIC, CF_SYNC_ROOT_INFO_STANDARD, CF_SYNC_ROOT_STANDARD_INFO,
+    CF_UPDATE_FLAG_DEHYDRATE, CF_UPDATE_FLAG_MARK_IN_SYNC, CF_UPDATE_FLAG_VERIFY_IN_SYNC,
+    CfConnectSyncRoot, CfConvertToPlaceholder, CfCreatePlaceholders, CfDehydratePlaceholder,
+    CfDisconnectSyncRoot, CfExecute, CfGetPlaceholderInfo, CfGetPlaceholderRangeInfo,
     CfGetPlaceholderStateFromAttributeTag, CfGetSyncRootInfoByPath, CfHydratePlaceholder,
     CfOpenFileWithOplock, CfReportProviderProgress, CfRevertPlaceholder, CfSetInSyncState,
-    CfSetPinState, CfUpdatePlaceholder,
+    CfSetPinState, CfUpdatePlaceholder, CfUpdateSyncProviderStatus,
 };
 
 use super::handle::{CfaHandle, ProtectedHandle};
@@ -708,13 +709,13 @@ fn owned_relative(root: &RootPrefix, path: &[u16]) -> Option<String> {
         if !root.designator().compatible(designator) {
             continue;
         }
-        if let Some((rel_start, rel_end)) = match_candidate(root, path, start) {
-            if let Ok(relative) = String::from_utf16(&path[rel_start..rel_end]) {
-                return Some(relative);
-            }
-            // Not valid UTF-16: this spelling is unusable; try the next
-            // interpretation instead of fabricating replacement text.
+        if let Some((rel_start, rel_end)) = match_candidate(root, path, start)
+            && let Ok(relative) = String::from_utf16(&path[rel_start..rel_end])
+        {
+            return Some(relative);
         }
+        // Not valid UTF-16: this spelling is unusable; try the next
+        // interpretation instead of fabricating replacement text.
     }
     None
 }
@@ -740,7 +741,7 @@ fn extended_namespace(path: &[u16]) -> Option<usize> {
         [b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16],
         [b'\\' as u16, b'?' as u16, b'?' as u16, b'\\' as u16],
     ];
-    (path.len() >= 4 && FORMS.iter().any(|form| &path[..4] == &form[..])).then_some(4)
+    (path.len() >= 4 && FORMS.iter().any(|form| path[..4] == form[..])).then_some(4)
 }
 
 /// The region right after one volume designator (its end and the path end).
@@ -1055,6 +1056,16 @@ pub(crate) fn disconnect(connected: &Connected) -> Result<(), u32> {
     Ok(())
 }
 
+/// Reports provider activity to Explorer for this connection.
+pub(crate) fn update_sync_provider_status(
+    key: i64,
+    status: CF_SYNC_PROVIDER_STATUS,
+) -> Result<(), u32> {
+    // SAFETY: `key` is the live connection key returned by `CfConnectSyncRoot`.
+    unsafe { CfUpdateSyncProviderStatus(CF_CONNECTION_KEY(key), status) }
+        .map_err(|error| super::error_code(&error))
+}
+
 // ---------------------------------------------------------------------------
 // Request completions
 // ---------------------------------------------------------------------------
@@ -1288,7 +1299,7 @@ fn entry_results(array: &[CF_PLACEHOLDER_CREATE_INFO], processed: u32) -> Vec<En
 
 fn placeholder_create_info(
     entry: &PendingCreate,
-    wide_name: &mut Vec<u16>,
+    wide_name: &mut [u16],
     identity: &[u8],
 ) -> CF_PLACEHOLDER_CREATE_INFO {
     CF_PLACEHOLDER_CREATE_INFO {
@@ -1505,9 +1516,17 @@ pub(crate) fn update_placeholder(
     Ok(usn)
 }
 
-/// Convert a verified, already-published local file into a provider
-/// placeholder, preserving its identity and generation evidence.
-pub(crate) fn convert_to_placeholder(handle: &impl CfaHandle, identity: &[u8]) -> Result<i64, u32> {
+/// Convert a local file into a provider placeholder, preserving its identity,
+/// generation evidence and every resident byte. `mark_in_sync` selects the
+/// documented flag pair: `CF_CONVERT_FLAG_MARK_IN_SYNC` for a verified,
+/// already-published version, `CF_CONVERT_FLAG_NONE` for a first publication
+/// that is still pending — that placeholder stays **not-in-sync** until the
+/// post-commit transition marks it in-sync.
+pub(crate) fn convert_to_placeholder(
+    handle: &impl CfaHandle,
+    identity: &[u8],
+    mark_in_sync: bool,
+) -> Result<i64, u32> {
     let mut usn = 0i64;
     // SAFETY: `identity` outlives the synchronous call.
     unsafe {
@@ -1515,7 +1534,11 @@ pub(crate) fn convert_to_placeholder(handle: &impl CfaHandle, identity: &[u8]) -
             handle.as_cfa(),
             Some(identity.as_ptr() as *const c_void),
             identity.len() as u32,
-            CF_CONVERT_FLAG_MARK_IN_SYNC,
+            if mark_in_sync {
+                CF_CONVERT_FLAG_MARK_IN_SYNC
+            } else {
+                CF_CONVERT_FLAG_NONE
+            },
             Some(&mut usn),
             None,
         )
@@ -1542,12 +1565,25 @@ pub(crate) fn revert_to_normal(handle: &impl CfaHandle) -> Result<(), u32> {
 /// must have verified the expected USN/generation **before** calling; this
 /// call never performs that verification itself.
 pub(crate) fn set_in_sync(handle: &impl CfaHandle) -> Result<i64, u32> {
+    set_in_sync_state(handle, CF_IN_SYNC_STATE_IN_SYNC)
+}
+
+/// Mark a placeholder explicitly **not**-in-sync, returning the USN it was
+/// stamped at. Callers must have verified the expected USN/generation
+/// **before** calling; this call never performs that verification itself. The
+/// returned USN is the file's resulting USN — the caller must rebind it into
+/// whatever evidence/observation it bound the file to, never keep a stale one.
+pub(crate) fn set_not_in_sync(handle: &impl CfaHandle) -> Result<i64, u32> {
+    set_in_sync_state(handle, CF_IN_SYNC_STATE_NOT_IN_SYNC)
+}
+
+fn set_in_sync_state(handle: &impl CfaHandle, state: CF_IN_SYNC_STATE) -> Result<i64, u32> {
     let mut usn = 0i64;
     // SAFETY: handle is a live placeholder handle.
     unsafe {
         CfSetInSyncState(
             handle.as_cfa(),
-            CF_IN_SYNC_STATE_IN_SYNC,
+            state,
             CF_SET_IN_SYNC_FLAG_NONE,
             Some(&mut usn),
         )
@@ -1631,10 +1667,93 @@ pub(crate) fn sync_root_registered(path: &Path) -> Result<bool, u32> {
     })
 }
 
-/// The live sync root's opaque identity at exactly `path`. Unlike the basic
-/// query's boolean, this distinguishes a replacement registration at the same
-/// path. Absence is proved only by the same native not-under-sync-root codes.
-pub(crate) fn sync_root_identity(path: &Path) -> Result<Option<Vec<u8>>, u32> {
+/// The root directory's file ID of the sync root the *basic* query resolves
+/// at `path` (`CF_SYNC_ROOT_BASIC_INFO.SyncRootFileId`, in the same 128-bit
+/// form as [`crate::ffi::volume::id_info`]), or `None` when no root contains
+/// the path. The basic query carries no identity blob, so a foreign root with
+/// a maximal identity can never make this exact-directory check fail; the
+/// query reports the containing root for descendant paths, so callers compare
+/// the value with the candidate's own file ID.
+pub(crate) fn sync_root_root_file_id(path: &Path) -> Result<Option<[u8; 16]>, u32> {
+    let path = wide(path);
+    let mut info = CF_SYNC_ROOT_BASIC_INFO::default();
+    // SAFETY: `path` is NUL-terminated and `info` is the exact output type
+    // required for `CF_SYNC_ROOT_INFO_BASIC`.
+    let result = unsafe {
+        CfGetSyncRootInfoByPath(
+            windows::core::PCWSTR(path.as_ptr()),
+            CF_SYNC_ROOT_INFO_BASIC,
+            &mut info as *mut CF_SYNC_ROOT_BASIC_INFO as *mut c_void,
+            size_of::<CF_SYNC_ROOT_BASIC_INFO>() as u32,
+            None,
+        )
+    };
+    match result {
+        Ok(()) => Ok(Some(super::usn::frn_to_id(info.SyncRootFileId as u64))),
+        Err(error) => {
+            let code = super::error_code(&error);
+            match code {
+                // Genuine absence only. `ERROR_INVALID_FUNCTION` — the
+                // packaged-process fallback that admission accepts for an
+                // ordinary path — is **not** an absence proof: a retirement
+                // probe must never turn an unsupported query into
+                // "retired" and authorize a deletion. It surfaces as an
+                // error and the caller retains its state instead.
+                2 | 3 | ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT | ERROR_NOT_A_CLOUD_SYNC_ROOT => {
+                    Ok(None)
+                }
+                _ => Err(code),
+            }
+        }
+    }
+}
+
+/// The admission-grade variant of [`sync_root_root_file_id`]: a packaged
+/// process's `ERROR_INVALID_FUNCTION` for an ordinary path is accepted as
+/// absence here (registration itself remains the authority on whether CFAPI
+/// is supported), while the retirement probe keeps the strict mapping.
+pub(crate) fn sync_root_root_file_id_lenient(path: &Path) -> Result<Option<[u8; 16]>, u32> {
+    match sync_root_root_file_id(path) {
+        Err(1) => Ok(None),
+        other => other,
+    }
+}
+
+/// The native standard info of the sync root a `CF_SYNC_ROOT_INFO_STANDARD`
+/// query resolves at `path`. Unlike the basic query's boolean, this
+/// distinguishes a replacement registration at the same path. The query
+/// reports the *containing* root for a descendant path, so `root_file_id` —
+/// the root directory's own file ID, in the same 128-bit form as
+/// [`crate::ffi::volume::id_info`] — must equal the candidate's file ID
+/// before the root counts as "exactly at `path`"; the opaque identity alone
+/// would adopt a directory nested inside someone's root. Absence is proved
+/// only by the same native not-under-sync-root codes.
+pub(crate) struct SyncRootStandard {
+    /// The registration context (`CF_SYNC_ROOT_INFO_STANDARD`'s
+    /// `SyncRootIdentity`).
+    pub identity: Vec<u8>,
+    /// The root directory's file ID (`SyncRootFileId`, 128-bit form).
+    pub root_file_id: [u8; 16],
+}
+
+pub(crate) fn sync_root_standard_info(path: &Path) -> Result<Option<SyncRootStandard>, u32> {
+    match sync_root_standard_info_raw(path) {
+        // The admission-grade fallback: a packaged process's
+        // `ERROR_INVALID_FUNCTION` for an ordinary path is accepted as
+        // absence here; the teardown keeps the strict mapping.
+        Err(1) => Ok(None),
+        other => other,
+    }
+}
+
+/// The teardown-grade variant: an unsupported answer is an **error**, never
+/// an absence that would let a teardown retire the ID record without an
+/// established ownership answer.
+pub(crate) fn sync_root_standard_info_strict(path: &Path) -> Result<Option<SyncRootStandard>, u32> {
+    sync_root_standard_info_raw(path)
+}
+
+fn sync_root_standard_info_raw(path: &Path) -> Result<Option<SyncRootStandard>, u32> {
     let path = wide(path);
     // u64 storage meets the native structure's alignment; its byte length is
     // passed separately for the variable-length identity tail.
@@ -1656,13 +1775,23 @@ pub(crate) fn sync_root_identity(path: &Path) -> Result<Option<Vec<u8>>, u32> {
         if let Err(error) = result {
             let code = super::error_code(&error);
             // ERROR_MORE_DATA supplies the required size. Bound a malformed
-            // native answer rather than allocating without limit.
-            if code == 234 && (returned as usize) > buffer_bytes && returned <= 64 * 1024 {
+            // native answer rather than allocating without limit — but the
+            // bound must cover the answer header *plus* a legal maximal
+            // identity: an identity of the allowed 64 KiB with its header is
+            // larger than 64 KiB, and refusing it would fail a query that is
+            // perfectly legal (a foreign ancestor's identity, for instance).
+            if code == 234
+                && (returned as usize) > buffer_bytes
+                && (returned as usize) <= size_of::<CF_SYNC_ROOT_STANDARD_INFO>() + 64 * 1024
+            {
                 buffer.resize((returned as usize).div_ceil(size_of::<u64>()), 0);
                 continue;
             }
             return match code {
-                1 | 2 | 3 | ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT | ERROR_NOT_A_CLOUD_SYNC_ROOT => {
+                // Genuine absence only: `ERROR_INVALID_FUNCTION` is the
+                // packaged fallback that the admission-grade wrapper accepts,
+                // never an absence answer for a teardown.
+                2 | 3 | ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT | ERROR_NOT_A_CLOUD_SYNC_ROOT => {
                     Ok(None)
                 }
                 _ => Err(code),
@@ -1687,9 +1816,10 @@ pub(crate) fn sync_root_identity(path: &Path) -> Result<Option<Vec<u8>>, u32> {
             // native identity range was checked against `returned` above.
             std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), buffer_bytes)
         };
-        return Ok(Some(
-            bytes[identity_offset..identity_offset + identity_length].to_vec(),
-        ));
+        return Ok(Some(SyncRootStandard {
+            identity: bytes[identity_offset..identity_offset + identity_length].to_vec(),
+            root_file_id: super::usn::frn_to_id(info.SyncRootFileId as u64),
+        }));
     }
 }
 

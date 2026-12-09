@@ -32,7 +32,7 @@ public sealed partial class ConnectionViewModel
             ? string.Empty
             : $" · {CapabilityText}");
 
-    public string StateText => StatusDisplayText.Get(Status.State);
+    public string StateText => StatusDisplayText.Get(Status);
 
     public string ModeText => Status.Mode == ConnectionMode.ReadOnly ? "Read-only" : "Writable";
 
@@ -71,11 +71,27 @@ public sealed partial class ConnectionViewModel
 
     public string PendingBytesText => FormatBytes(Status.PendingUploadBytes);
 
-    public bool HasError => Status.LastError is not null;
+    public bool HasError => Status.LastError is not null && !TrayIssueProjection.IsPendingDiscoveryEvidence(Status);
 
-    public string ErrorText => Status.LastError is null
-        ? string.Empty
-        : $"Provider error {Status.LastError.Code}: {Status.LastError.Message}";
+    /// <summary>True when the shown text is a genuine failure needing the critical treatment.</summary>
+    public bool IsCriticalError => HasError && !TrayIssueProjection.IsInformationalEvidence(Status);
+
+    /// <summary>True when the shown text is a neutral informational note.</summary>
+    public bool IsInformationalNote => HasError && TrayIssueProjection.IsInformationalEvidence(Status);
+
+    public string ErrorText
+    {
+        get
+        {
+            // Standalone discovery evidence is unknown, not an error: it shows
+            // no error text at all (the state label carries the meaning).
+            if (Status.LastError is not { } error || TrayIssueProjection.IsPendingDiscoveryEvidence(Status))
+                return string.Empty;
+            return TrayIssueProjection.IsInformationalEvidence(Status)
+                ? TrayIssueProjection.DisplayEvidence(error.Message)
+                : $"Provider error {error.Code}: {TrayIssueProjection.DisplayEvidence(error.Message)}";
+        }
+    }
 
     public string UpdatedAtText => Status.UpdatedAt;
 

@@ -497,8 +497,8 @@ pub(crate) fn parse_whoami_owners(bytes: &[u8]) -> Result<Vec<WhoamiOwner>, Nati
     let mut out = vec![whoami_entry(&value, OwnerKind::Personal, "user")?];
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     seen.insert(out[0].owner_id.as_str().to_owned());
-    if let Some(orgs) = object.get("orgs") {
-        if !orgs.is_null() {
+    if let Some(orgs) = object.get("orgs")
+        && !orgs.is_null() {
             let orgs = orgs.as_array().ok_or(NativeError::InvalidResponse)?;
             if orgs.len() > 256 {
                 return Err(NativeError::InvalidResponse);
@@ -511,7 +511,6 @@ pub(crate) fn parse_whoami_owners(bytes: &[u8]) -> Result<Vec<WhoamiOwner>, Nati
                 out.push(entry);
             }
         }
-    }
     Ok(out)
 }
 

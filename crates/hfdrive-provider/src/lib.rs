@@ -167,7 +167,7 @@ pub struct Provider {
     /// regressions install the replacement session here and every account
     /// capture and switch rejection reads it first. Production never sets it.
     #[cfg(test)]
-    session_override: std::sync::Mutex<Option<hfdrive_auth::AccountProfile>>,
+    session_override: std::sync::Arc<std::sync::Mutex<Option<hfdrive_auth::AccountProfile>>>,
     /// Test gate between an IPC mutation's account reservation and its first
     /// member effect, so a regression test can switch the session in exactly
     /// that window.
@@ -213,6 +213,17 @@ impl Provider {
             }
         }
         self.auth.active_profile()
+    }
+
+    /// The shared session identity source for admission guards: the same
+    /// effective session `active_profile` reports, captured for `'static`
+    /// guards that outlive the request's borrows.
+    pub(crate) fn session_source(&self) -> storage::SessionSource {
+        #[cfg(test)]
+        let override_profile = Some(self.session_override.clone());
+        #[cfg(not(test))]
+        let override_profile = None;
+        storage::SessionSource::new(self.auth.clone(), override_profile)
     }
 
     /// Installs the session an in-flight request must observe. Used only by
@@ -390,7 +401,7 @@ impl Provider {
             #[cfg(test)]
             status_reply_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
-            session_override: std::sync::Mutex::new(None),
+            session_override: std::sync::Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             reservation_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -481,7 +492,7 @@ impl Provider {
             #[cfg(test)]
             status_reply_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
-            session_override: std::sync::Mutex::new(None),
+            session_override: std::sync::Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             reservation_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -538,6 +549,10 @@ impl Provider {
                 "unlink",
                 "update_settings",
                 "list_activity",
+                // Capability features: opt-in members gated on this
+                // advertisement (clients never send the flag to a provider
+                // that did not advertise it).
+                "activity_send_progress",
                 "prepare_upgrade",
                 "exit_provider",
                 "import",
@@ -680,6 +695,7 @@ impl Provider {
         self: &Arc<Self>,
         request: Request,
         account: Option<&hfdrive_auth::AccountProfile>,
+        evidence: crate::storage::ReservationEvidence,
     ) -> operations::MutationOutcome {
         match request {
             Request::Import(request) => {
@@ -742,7 +758,7 @@ impl Provider {
                 .into(),
             Request::Connect(request) => {
                 let outcome = match account {
-                    Some(profile) => self.connect(profile, request).await,
+                    Some(profile) => self.connect(profile, request, evidence).await,
                     None => Err(internal()),
                 };
                 let uncertain = self.operations.cancellation.is_cancelled()
@@ -796,7 +812,7 @@ impl Provider {
             }
             Request::Pause(request) => match account {
                 Some(profile) => self
-                    .set_connections_paused_for(profile, request.connection_id, true)
+                    .set_connections_paused_for_reserved(profile, request.connection_id, true, evidence)
                     .await
                     .map(|paused_connection_ids| {
                         ResponseResult::Pause(hfdrive_protocol::PauseResult {
@@ -808,7 +824,7 @@ impl Provider {
             },
             Request::Resume(request) => match account {
                 Some(profile) => self
-                    .set_connections_paused_for(profile, request.connection_id, false)
+                    .set_connections_paused_for_reserved(profile, request.connection_id, false, evidence)
                     .await
                     .map(|resumed_connection_ids| {
                         ResponseResult::Resume(hfdrive_protocol::ResumeResult {
@@ -896,8 +912,8 @@ impl Provider {
                     uncertain,
                 }
             }
-            Request::PrepareUpgrade(_) => self.prepare_upgrade(false).await.into(),
-            Request::ExitProvider(_) => self.prepare_upgrade(true).await.into(),
+            Request::PrepareUpgrade(_) => self.prepare_upgrade(false).await,
+            Request::ExitProvider(_) => self.prepare_upgrade(true).await,
             _ => Err(ProtocolError {
                 code: ProtocolErrorCode::UnsupportedProtocol,
                 message: "Requested provider operation is not advertised".into(),
@@ -963,6 +979,14 @@ impl Provider {
 
     async fn prepare_upgrade(self: &Arc<Self>, exit: bool) -> operations::MutationOutcome {
         self.operations.cancellation.cancel();
+        // The registration shutdown is signalled **before** the upgrade waits
+        // for its mutation permits: a request already inside the Windows
+        // registration fence observes it at the effect and publication
+        // boundaries and stops instead of registering while the host
+        // prepares to exit.
+        if let Some(engine) = &self.engine {
+            engine.signal_registration_shutdown();
+        }
         if self.tokens.clear().is_err() {
             return Err(internal()).into();
         }
@@ -2413,11 +2437,20 @@ mod tests {
             error.message.contains("residency") && error.message.contains("counters")
         }));
 
-        std::fs::write(
-            fixture.roots[0].join("measured.txt"),
-            b"real resident bytes",
-        )
-        .unwrap();
+        // The measurement step needs the fixture root as an ordinary writable
+        // directory: if a control turned it into a registered Windows sync
+        // root whose CFAPI pipeline is not connected, the Cloud Files filter
+        // rejects the create below with ERROR_FLT_INVALID_NAME_REQUEST —
+        // that is the regression, reported at its exact boundary.
+        let measured_root = fixture.roots[0].clone();
+        assert!(
+            std::fs::metadata(&measured_root)
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false),
+            "the fixture root {} is not a directory before the measurement step",
+            measured_root.display()
+        );
+        std::fs::write(measured_root.join("measured.txt"), b"real resident bytes").unwrap();
         fixture.provider.connection_statuses().await.unwrap();
         let measured = fixture.status(0);
         assert_eq!(measured.local_bytes, b"real resident bytes".len() as u64);
@@ -2439,6 +2472,30 @@ mod tests {
         assert_eq!(retained.online_only_files, 0);
         assert_eq!(retained.local_bytes, b"real resident bytes".len() as u64);
         assert_eq!(retained.hydration, HydrationState::Full);
+        fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn control_resume_never_installs_a_windows_sync_root() {
+        let mut fixture = ControlFixture::open(1).await;
+        fixture.attach_runtime(0).await;
+        fixture.request(true, Some(0)).await.unwrap();
+        fixture.request(false, Some(0)).await.unwrap();
+
+        // A control-plane runtime drives no connected CFAPI sync root, so no
+        // control request may ever acquire one: a Windows registration
+        // without a connected pipeline makes the Cloud Files filter reject
+        // ordinary creates in the tree (ERROR_FLT_INVALID_NAME_REQUEST) and
+        // leaks machine registration state past the fixture's teardown.
+        assert!(
+            !crate::sync::registry::registration_present(
+                &fixture.provider.user_sid,
+                fixture.connections[0],
+            )
+            .unwrap_or(true),
+            "a control-plane resume installed a Windows sync root",
+        );
+        std::fs::write(fixture.roots[0].join("after-resume.txt"), b"ordinary bytes").unwrap();
         fixture.close().await;
     }
 

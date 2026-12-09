@@ -208,6 +208,8 @@ try {
     Copy-Item -LiteralPath $providerExe -Destination (Join-Path $layoutDir 'provider\hfdrive-provider.exe') -Force
     Copy-Item -LiteralPath $cliExe -Destination (Join-Path $layoutDir 'cli\hfdrive.exe') -Force
     Copy-Item -LiteralPath $shellDll -Destination (Join-Path $layoutDir 'shell\HfDrive.Shell\HfDrive.Shell.dll') -Force
+    New-Item -ItemType Directory -Force -Path (Join-Path $layoutDir 'shell\HfDrive.Shell\assets') | Out-Null
+    Copy-Item -Path (Join-Path $repoRoot 'packaging\assets\sync*.ico') -Destination (Join-Path $layoutDir 'shell\HfDrive.Shell\assets') -Force
 
     # App-local release v145 CRT beside every executable group.
     $crtSource = Join-Path $buildEnv.VsInstallationPath `

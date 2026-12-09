@@ -1,12 +1,102 @@
+diff -r C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/Cargo.lock vendor/xet-core/xet-client/Cargo.lock
+--- C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/Cargo.lock	2006-07-24 03:21:28.000000000 +0200
++++ vendor/xet-core/xet-client/Cargo.lock	2026-12-08 02:26:24.336943300 +0100
+@@ -418,7 +418,7 @@
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
+ dependencies = [
+- "windows-sys 0.61.2",
++ "windows-sys 0.52.0",
+ ]
+ 
+ [[package]]
+@@ -659,7 +659,7 @@
+ checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
+ dependencies = [
+  "libc",
+- "windows-sys 0.61.2",
++ "windows-sys 0.52.0",
+ ]
+ 
+ [[package]]
+@@ -2132,7 +2132,7 @@
+  "errno",
+  "libc",
+  "linux-raw-sys",
+- "windows-sys 0.61.2",
++ "windows-sys 0.52.0",
+ ]
+ 
+ [[package]]
+@@ -2189,7 +2189,7 @@
+  "security-framework",
+  "security-framework-sys",
+  "webpki-root-certs",
+- "windows-sys 0.61.2",
++ "windows-sys 0.52.0",
+ ]
+ 
+ [[package]]
+@@ -2575,10 +2575,10 @@
+ checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+ dependencies = [
+  "fastrand",
+- "getrandom 0.4.2",
++ "getrandom 0.3.4",
+  "once_cell",
+  "rustix",
+- "windows-sys 0.61.2",
++ "windows-sys 0.52.0",
+ ]
+ 
+ [[package]]
+@@ -2731,9 +2731,9 @@
+ 
+ [[package]]
+ name = "tokio-retry"
+-version = "0.3.1"
++version = "0.3.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "40f644c762e9d396831ae2f8935c954b0d758c4532e924bead0f666d0c1c8640"
++checksum = "4a129d95275ebf4c493ec53bf0f8cd95f5ac161bc4f381700809a54f595d4470"
+ dependencies = [
+  "pin-project-lite",
+  "rand",
+@@ -3275,7 +3275,7 @@
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
+ dependencies = [
+- "windows-sys 0.61.2",
++ "windows-sys 0.52.0",
+ ]
+ 
+ [[package]]
+diff -r C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/Cargo.toml vendor/xet-core/xet-client/Cargo.toml
+--- C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/Cargo.toml	2006-07-24 03:21:28.000000000 +0200
++++ vendor/xet-core/xet-client/Cargo.toml	2026-12-08 14:16:14.707396500 +0100
+@@ -20,7 +20,6 @@
+ autotests = false
+ autobenches = false
+ description = "Client library for communicating with Hugging Face Xet storage servers.  Use through the hf-xet crate."
+-homepage = "https://github.com/huggingface/xet-core"
+ readme = "README.md"
+ keywords = ["huggingface"]
+ categories = [
 diff -r C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/src/cas_client/adaptive_concurrency/controller.rs vendor/xet-core/xet-client/src/cas_client/adaptive_concurrency/controller.rs
---- C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/src/cas_client/adaptive_concurrency/controller.rs
-+++ vendor/xet-core/xet-client/src/cas_client/adaptive_concurrency/controller.rs
-@@ -677 +677 @@
+--- C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/src/cas_client/adaptive_concurrency/controller.rs	2006-07-24 03:21:28.000000000 +0200
++++ vendor/xet-core/xet-client/src/cas_client/adaptive_concurrency/controller.rs	2026-11-14 20:36:46.504313600 +0100
+@@ -674,7 +674,7 @@
+             // Return if we've already recently reported a partial completion.
+             if info
+                 .last_partial_report_ms
 -                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |last_ms| {
 +                .try_update(Ordering::AcqRel, Ordering::Acquire, |last_ms| {
+                     if now_ms.saturating_sub(last_ms) >= MIN_PARTIAL_REPORT_INTERVAL_MS {
+                         Some(now_ms)
+                     } else {
 diff -r C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/src/cas_client/progress_tracked_streams.rs vendor/xet-core/xet-client/src/cas_client/progress_tracked_streams.rs
 --- C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/src/cas_client/progress_tracked_streams.rs	2006-07-24 03:21:28.000000000 +0200
-+++ vendor/xet-core/xet-client/src/cas_client/progress_tracked_streams.rs	2026-11-13 21:42:23.929668200 +0100
++++ vendor/xet-core/xet-client/src/cas_client/progress_tracked_streams.rs	2026-11-13 22:23:48.745346900 +0100
 @@ -7,6 +7,8 @@
  use futures::Stream;
  use more_asserts::debug_assert_le;
@@ -83,20 +173,38 @@ diff -r C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-
          }
 diff -r C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/src/cas_client/remote_client.rs vendor/xet-core/xet-client/src/cas_client/remote_client.rs
 --- C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/src/cas_client/remote_client.rs	2006-07-24 03:21:28.000000000 +0200
-+++ vendor/xet-core/xet-client/src/cas_client/remote_client.rs	2026-11-13 21:45:56.793660000 +0100
-@@ -499,7 +499,10 @@
-                         .post(url.clone())
-                         .with_extension(Api(api_tag))
-                         .header(CONTENT_TYPE, "application/json")
++++ vendor/xet-core/xet-client/src/cas_client/remote_client.rs	2026-12-08 02:26:50.038935100 +0100
+@@ -495,12 +495,23 @@
+             .with_expected_404()
+             .run_and_process(
+                 move || {
+-                    client
+-                        .post(url.clone())
+-                        .with_extension(Api(api_tag))
+-                        .header(CONTENT_TYPE, "application/json")
 -                        .body(body.clone())
-+                        .body(crate::common::transport_budget::gated_static_body(
-+                            body.clone(),
+-                        .send()
++                    let body = body.clone();
++                    let client = client.clone();
++                    let url = url.clone();
++                    async move {
++                        let body = crate::common::transport_budget::gated_static_body(
++                            body,
 +                            crate::common::transport_budget::Direction::Upload,
-+                        ))
-                         .send()
++                        )
++                        .await;
++                        client
++                            .post(url)
++                            .with_extension(Api(api_tag))
++                            .header(CONTENT_TYPE, "application/json")
++                            .body(body)
++                            .send()
++                            .await
++                    }
                  },
                  |resp: Response| async move {
-@@ -1116,10 +1119,12 @@
+                     match resp.status() {
+@@ -1116,10 +1127,12 @@
                          let is_multipart = content_type.contains("multipart/byteranges");
  
                          if is_multipart {
@@ -113,7 +221,7 @@ diff -r C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-
  
                              let multipart_parts = crate::cas_client::multipart::parse_multipart_byteranges(&content_type, body)
                                  .map_err(RetryableReqwestError::FatalError)?;
-@@ -1241,7 +1246,9 @@
+@@ -1241,7 +1254,9 @@
  
          // query_dedup_api returns once the response headers arrive; the shard itself is the body, read here.
          let start = Instant::now();
@@ -126,10 +234,16 @@ diff -r C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-
              prefix,
 diff -r C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/src/cas_client/retry_wrapper.rs vendor/xet-core/xet-client/src/cas_client/retry_wrapper.rs
 --- C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/src/cas_client/retry_wrapper.rs	2006-07-24 03:21:28.000000000 +0200
-+++ vendor/xet-core/xet-client/src/cas_client/retry_wrapper.rs	2026-11-13 21:45:56.861385200 +0100
-@@ -346 +346 @@
++++ vendor/xet-core/xet-client/src/cas_client/retry_wrapper.rs	2026-11-14 20:36:46.489392700 +0100
+@@ -343,7 +343,7 @@
+ 
+         let retry_info = Arc::new((make_request, process_fn, try_count, self_.clone()));
+ 
 -        let result = RetryIf::spawn(
 +        let result = RetryIf::start(
+             strategy,
+             move || {
+                 let retry_info = retry_info.clone();
 @@ -507,8 +507,11 @@
      {
          self.run_and_process(make_request, |resp: Response| {
@@ -159,12 +273,43 @@ diff -r C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-
  
      while let Some(chunk) = stream.try_next().await.map_err(map_stream_io_error)? {
          buffer.extend_from_slice(&chunk);
+diff -r C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/src/cas_client/simulation/local_client.rs vendor/xet-core/xet-client/src/cas_client/simulation/local_client.rs
+--- C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/src/cas_client/simulation/local_client.rs	2006-07-24 03:21:28.000000000 +0200
++++ vendor/xet-core/xet-client/src/cas_client/simulation/local_client.rs	2026-12-08 14:16:14.733028800 +0100
+@@ -81,8 +81,8 @@
+     {
+         let mut hash = MerkleHash::default();
+         let u64s: &mut [u64; 4] = &mut hash;
+-        for (i, chunk) in data.chunks_exact(8).enumerate() {
+-            u64s[i] = u64::from_le_bytes(chunk.try_into().unwrap());
++        for (i, chunk) in data.as_chunks::<8>().0.iter().enumerate() {
++            u64s[i] = u64::from_le_bytes(*chunk);
+         }
+         RedbHash(hash)
+     }
+@@ -140,8 +140,8 @@
+     {
+         let mut hash = MerkleHash::default();
+         let u64s: &mut [u64; 4] = &mut hash;
+-        for (i, chunk) in data[..32].chunks_exact(8).enumerate() {
+-            u64s[i] = u64::from_le_bytes(chunk.try_into().unwrap());
++        for (i, chunk) in data[..32].as_chunks::<8>().0.iter().enumerate() {
++            u64s[i] = u64::from_le_bytes(*chunk);
+         }
+         let offset = u64::from_le_bytes(data[32..40].try_into().unwrap());
+         let length = u64::from_le_bytes(data[40..48].try_into().unwrap());
 diff -r C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/src/cas_client/telemetry/sink.rs vendor/xet-core/xet-client/src/cas_client/telemetry/sink.rs
---- C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/src/cas_client/telemetry/sink.rs
-+++ vendor/xet-core/xet-client/src/cas_client/telemetry/sink.rs
-@@ -133 +133 @@
+--- C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/src/cas_client/telemetry/sink.rs	2006-07-24 03:21:28.000000000 +0200
++++ vendor/xet-core/xet-client/src/cas_client/telemetry/sink.rs	2026-11-14 20:36:46.518432300 +0100
+@@ -130,7 +130,7 @@
+     fn acquire_slot(&self) -> Option<InFlightGuard> {
+         let max = self.max_in_flight;
+         self.in_flight
 -            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1))
 +            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1))
+             .ok()?;
+         Some(InFlightGuard(self.in_flight))
+     }
 diff -r C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/src/common/mod.rs vendor/xet-core/xet-client/src/common/mod.rs
 --- C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/src/common/mod.rs	2006-07-24 03:21:28.000000000 +0200
 +++ vendor/xet-core/xet-client/src/common/mod.rs	2026-11-13 21:41:26.395154000 +0100
@@ -174,8 +319,8 @@ diff -r C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-
 +pub mod transport_budget;
 diff -r C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/src/common/transport_budget.rs vendor/xet-core/xet-client/src/common/transport_budget.rs
 --- C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-client-1.8.1/src/common/transport_budget.rs	1970-01-01 01:00:00.000000000 +0100
-+++ vendor/xet-core/xet-client/src/common/transport_budget.rs	2026-11-13 21:41:26.370258500 +0100
-@@ -0,0 +1,278 @@
++++ vendor/xet-core/xet-client/src/common/transport_budget.rs	2026-12-08 02:27:51.463049200 +0100
+@@ -0,0 +1,291 @@
 +//! HF Drive transport-budget hook (vendored patch; see `vendor/xet-core/README.md`).
 +//!
 +//! This module is the only behavioral addition HF Drive makes to `xet-client`
@@ -342,12 +487,25 @@ diff -r C:/Users/momo-/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/xet-
 +}
 +
 +/// A static request body whose encoded bytes are gated at the upload boundary
-+/// as the transport sends them.
-+pub fn gated_static_body(data: impl Into<Bytes>, direction: Direction) -> Body {
++/// as the transport sends them (native: the stream is gated as it goes).
++#[cfg(not(target_family = "wasm"))]
++pub async fn gated_static_body(data: impl Into<Bytes>, direction: Direction) -> Body {
++    let _ = &data;
 +    Body::wrap_stream(gate_stream(
 +        futures::stream::iter([Ok::<_, std::io::Error>(data.into())]),
 +        direction,
 +    ))
++}
++
++/// On wasm `reqwest::Body` has no `wrap_stream`: the budget is awaited for
++/// the whole (control-sized) payload **before** it is handed to the
++/// transport — the gate still applies at the upload boundary, it just
++/// precedes the send instead of pacing it. Bulk stream gating is native.
++#[cfg(target_family = "wasm")]
++pub async fn gated_static_body(data: impl Into<Bytes>, direction: Direction) -> Body {
++    let data = data.into();
++    gate(direction, data.len() as u64).await;
++    Body::from(data)
 +}
 +
 +#[cfg(test)]

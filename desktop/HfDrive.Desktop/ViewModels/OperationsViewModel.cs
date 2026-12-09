@@ -1205,7 +1205,7 @@ public sealed partial class OperationsViewModel : ObservableObject, IDisposable
             ConnectionStatus? connection = status.Connections.FirstOrDefault(c => c.ConnectionId == connectionId);
             UnlinkResultText += connection is null
                 ? "\nThe provider no longer lists that connection."
-                : $"\nCurrent provider state: {StatusDisplayText.Get(connection.State)}, "
+                : $"\nCurrent provider state: {StatusDisplayText.Get(connection)}, "
                   + $"{connection.OnlineOnlyFiles} online-only, {connection.DirtyFiles} dirty files remaining in view.";
         }
         catch (OperationCanceledException) { }
@@ -1405,7 +1405,7 @@ public sealed partial class OperationsViewModel : ObservableObject, IDisposable
             ConnectionStatus status = result.Status;
             HistoryResultText =
                 $"Restore accepted. Operation ID: {result.OperationId}\n"
-              + $"Connection state: {StatusDisplayText.Get(status.State)} — "
+              + $"Connection state: {StatusDisplayText.Get(status)} — "
               + $"{status.PendingFiles} pending, {status.DirtyFiles} dirty, {status.ConflictFiles} conflicts, "
               + $"{status.OnlineOnlyFiles} online-only, {status.PinnedFiles} pinned.";
         }

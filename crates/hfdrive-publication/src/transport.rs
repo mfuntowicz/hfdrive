@@ -1437,7 +1437,7 @@ enum Verdict {
     /// The request never reached the wire.
     NotSent,
     /// The request may have been sent; no usable answer came back.
-    NoVerdict,
+    NoResponse,
     /// A definite service answer with this status.
     Status(u16),
 }
@@ -1448,7 +1448,7 @@ fn verdict_of<E>(err: &SdkError<E>) -> Verdict {
         SdkError::ServiceError(service) => Verdict::Status(service.raw().status().as_u16()),
         // Timeouts, dispatch failures and unparseable responses: the mutation
         // may have been accepted, so there is no verdict.
-        _ => Verdict::NoVerdict,
+        _ => Verdict::NoResponse,
     }
 }
 
@@ -1462,7 +1462,7 @@ fn verdict_of<E>(err: &SdkError<E>) -> Verdict {
 fn classify_write_verdict(verdict: Verdict) -> Result<PublishOutcome, PublicationError> {
     match verdict {
         Verdict::NotSent => Err(PublicationError::Transport),
-        Verdict::NoVerdict => Ok(PublishOutcome::Ambiguous),
+        Verdict::NoResponse => Ok(PublishOutcome::Ambiguous),
         Verdict::Status(412) => Ok(PublishOutcome::PreconditionFailed),
         Verdict::Status(404) => Err(PublicationError::Absent),
         Verdict::Status(401) | Verdict::Status(403) => Err(PublicationError::PermissionDenied),
@@ -1493,7 +1493,7 @@ fn confirmed_destination(raw_etag: Option<&str>) -> (PublishOutcome, Option<Opaq
 /// Classifies one bounded GET attempt; reads never produce `Ambiguous`.
 fn classify_read_verdict(verdict: Verdict) -> PublicationError {
     match verdict {
-        Verdict::NotSent | Verdict::NoVerdict => PublicationError::Transport,
+        Verdict::NotSent | Verdict::NoResponse => PublicationError::Transport,
         Verdict::Status(404) => PublicationError::Absent,
         Verdict::Status(status @ (401 | 403)) => {
             tracing::warn!(
@@ -1583,19 +1583,16 @@ mod tests {
     }
 
     impl TokenSource for FixtureTokens {
-        fn access_token(
+        async fn access_token(
             &self,
             account: AccountKey,
-        ) -> impl Future<Output = Result<Arc<SecretAccessToken>, hfdrive_auth::AuthorizationError>> + Send
-        {
-            async move {
-                Ok(Arc::new(SecretAccessToken::new(
-                    Zeroizing::new("fixture-token".to_owned()),
-                    account,
-                    1,
-                    2_000_000_000,
-                )))
-            }
+        ) -> Result<Arc<SecretAccessToken>, hfdrive_auth::AuthorizationError> {
+            Ok(Arc::new(SecretAccessToken::new(
+                Zeroizing::new("fixture-token".to_owned()),
+                account,
+                1,
+                2_000_000_000,
+            )))
         }
 
         fn refresh_after_unauthorized(
@@ -1673,7 +1670,7 @@ mod tests {
             Err(PublicationError::KeyOutOfScope)
         ));
         assert!(matches!(
-            mine.delete_owned(&lease, &[foreign.clone()], &cancel).await,
+            mine.delete_owned(&lease, std::slice::from_ref(&foreign), &cancel).await,
             Err(PublicationError::KeyOutOfScope)
         ));
     }
@@ -1922,7 +1919,7 @@ mod tests {
             Err(PublicationError::InvalidResponse)
         ));
         assert!(matches!(
-            classify_write_verdict(Verdict::NoVerdict),
+            classify_write_verdict(Verdict::NoResponse),
             Ok(PublishOutcome::Ambiguous)
         ));
         assert!(matches!(
@@ -1950,7 +1947,7 @@ mod tests {
             PublicationError::Transport
         ));
         assert!(matches!(
-            classify_read_verdict(Verdict::NoVerdict),
+            classify_read_verdict(Verdict::NoResponse),
             PublicationError::Transport
         ));
         assert!(matches!(
@@ -1967,7 +1964,7 @@ mod tests {
         );
         assert_eq!(
             verdict_of(&SdkError::<()>::timeout_error("slow")),
-            Verdict::NoVerdict
+            Verdict::NoResponse
         );
     }
 

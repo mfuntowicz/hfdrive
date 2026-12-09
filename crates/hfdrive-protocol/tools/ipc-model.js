@@ -69,14 +69,17 @@ const OBJECTS = {
   import_file_result: ["key:string", "size:dec64", "sha256:string", "xet_file_id:string"],
   unlink_file_result: ["path:string", "size:dec64", "partial:bool"],
   conflict_record: ["conflict_id:uuid", "item_id:uuid", "kind:enum:conflict_kind", "competing_operation_ids:arr:uuid", "revisions:arr:uuid", "original_names:arr:string", "detected_at:string", "resolution_state:enum:conflict_resolution"],
-  activity_record: ["activity_id:uuid", "connection_id:uuid", "item_id:opt:uuid", "item_name:string", "direction:enum:activity_direction", "phase:enum:activity_phase", "bytes_completed:dec64", "bytes_total:opt:dec64", "started_at:string", "last_error:opt:obj:error_object"],
+  activity_record: ["activity_id:uuid", "connection_id:uuid", "item_id:opt:uuid", "item_name:string", "direction:enum:activity_direction", "phase:enum:activity_phase", "bytes_completed:dec64", "bytes_total:opt:dec64", "send_progress_bytes:opt:dec64", "started_at:string", "last_error:opt:obj:error_object"],
+  // The unsolicited event's record is the legacy shape: it never carries the
+  // opted-in send estimate, and its strict decoders reject that member.
+  activity_event_record: ["activity_id:uuid", "connection_id:uuid", "item_id:opt:uuid", "item_name:string", "direction:enum:activity_direction", "phase:enum:activity_phase", "bytes_completed:dec64", "bytes_total:opt:dec64", "started_at:string", "last_error:opt:obj:error_object"],
   connection_status: ["connection_id:uuid", "workspace_id:uuid", "owner:obj:owner", "bucket:obj:bucket", "root_path:string", "mode:enum:connection_mode", "capability:enum:capability_state", "state:enum:connection_state", "pin:enum:pin_state", "hydration:enum:hydration_state", "observed_commit:opt:uuid", "published_commit:opt:uuid", "applied_commit:opt:uuid", "observed_generation:opt:dec64", "pending_files:u32", "dirty_files:u32", "conflict_files:u32", "online_only_files:u32", "pinned_files:u32", "pending_upload_bytes:dec64", "local_bytes:dec64", "staging_used_bytes:dec64", "range_cache_used_bytes:dec64", "transfer_memory_used_bytes:dec64", "last_error:opt:obj:error_object", "updated_at:string"],
   status_snapshot: ["sequence:dec64", "account:obj:account_status", "connections:arr:obj:connection_status"],
   settings_patch: ["key:string", "value_json:opt:string"],
   settings_entry: ["key:string", "value_json:string"],
   inspect_item: ["item_id:uuid", "parent_id:opt:uuid", "name:string", "kind:enum:item_kind", "item_revision:uuid", "content_version_id:opt:uuid"],
   status_changed_event: ["sequence:dec64", "snapshot:bool", "account:obj:account_status", "changes:arr:obj:connection_status", "removed_connection_ids:arr:uuid"],
-  activity_changed_event: ["sequence:dec64", "changes:arr:obj:activity_record"],
+  activity_changed_event: ["sequence:dec64", "changes:arr:obj:activity_event_record"],
   conflicts_changed_event: ["sequence:dec64", "changes:arr:obj:conflict_record", "removed_conflict_ids:arr:uuid"],
 };
 
@@ -104,7 +107,7 @@ const REQUESTS = {
   free_space: ["operation_id:uuid", "connection_id:uuid", "item_id:opt:uuid", "mode:enum:free_space_mode"],
   set_selective_sync: ["operation_id:uuid", "connection_id:uuid", "exclude_item_ids:arr:uuid"],
   update_settings: ["operation_id:uuid", "scope_id:string", "expected_revision:dec64", "settings:arr:obj:settings_patch"],
-  list_activity: ["connection_id:uuid", "cursor:opt:string", "limit:u32limit"],
+  list_activity: ["connection_id:uuid", "cursor:opt:string", "limit:u32limit", "include_send_progress:opt:bool"],
   list_history: ["connection_id:uuid", "item_id:opt:uuid", "cursor:opt:string", "limit:u32limit"],
   restore: ["operation_id:uuid", "connection_id:uuid", "item_id:uuid", "version_id:uuid"],
   list_conflicts: ["connection_id:uuid", "cursor:opt:string", "limit:u32limit"],

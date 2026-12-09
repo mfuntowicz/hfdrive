@@ -599,6 +599,9 @@ impl Drop for LocalObserver {
 /// Classifies one watcher observation against the connection's item registry
 /// and local-action journal. This is the single funnel every local change
 /// passes through before an intent may exist.
+// Public boundary shared with `publish.rs`: keep root, registry and observation
+// evidence explicit at this call boundary.
+#[allow(clippy::too_many_arguments)]
 pub async fn classify_observation(
     state: &AccountStore,
     connection: hfdrive_core::ids::ConnectionId,
@@ -628,13 +631,12 @@ pub async fn classify_observation(
 
     // 2. Resolve echoes by the journaled paths even while the registry still
     //    names the rename source, or already hides a deleted item.
-    if let Some(applied_item) = echo.matching_item(relative_path, &facts) {
-        if item_id.is_none_or(|item| item == applied_item) {
+    if let Some(applied_item) = echo.matching_item(relative_path, &facts)
+        && item_id.is_none_or(|item| item == applied_item) {
             return Classification::Echo {
                 item_id: applied_item,
             };
         }
-    }
     if let Ok(actions) = state
         .list_local_actions(connection, Some(LocalActionState::InProgress))
         .await
@@ -717,11 +719,10 @@ pub async fn classify_observation(
     }
 
     // 3. Exclusion gating: excluded subtrees never produce work.
-    if let Some(item_id) = item_id {
-        if excluded_here(state, connection, item_id).await {
+    if let Some(item_id) = item_id
+        && excluded_here(state, connection, item_id).await {
             return Classification::Excluded;
         }
-    }
 
     // A plain occupant of a pending or requeued `CreatePlaceholder` target is
     // never that item's content: the interrupted creation refused to
@@ -732,8 +733,8 @@ pub async fn classify_observation(
     if !matches!(
         action,
         WatchAction::Removed | WatchAction::RenamedFrom | WatchAction::RenamedTo
-    ) {
-        if let Some(live) = live
+    )
+        && let Some(live) = live
             && is_supported_new_entry(live, &components)
         {
             let is_directory = live.identity.attributes & 0x10 != 0; // FILE_ATTRIBUTE_DIRECTORY
@@ -785,13 +786,12 @@ pub async fn classify_observation(
                 None => {}
             }
         }
-    }
 
     if !matches!(
         action,
         WatchAction::Removed | WatchAction::RenamedFrom | WatchAction::RenamedTo
-    ) {
-        if let (Some(item_id), Some(live)) = (item_id, live.as_ref()) {
+    )
+        && let (Some(item_id), Some(live)) = (item_id, live.as_ref()) {
             let observation = match state.observation(connection, item_id).await {
                 Ok(observation) => observation,
                 Err(_) => return Classification::RescanRequired,
@@ -809,7 +809,6 @@ pub async fn classify_observation(
                 return classification;
             }
         }
-    }
     // 4. Disappearances require scan evidence.
     if matches!(action, WatchAction::Removed) || live.is_none() {
         return match item_id {
@@ -961,10 +960,9 @@ pub async fn create_target_occupant(
             )
             .await
         }?;
-        if let Some(children) = state
+        if let Ok(children) = state
             .list_children(connection, Some(parent), false)
             .await
-            .ok()
         {
             for child in children {
                 if child.item_id != item.item_id
@@ -1016,9 +1014,7 @@ pub async fn resolve_item(
         }
         current = found;
         parent = current;
-        if current.is_none() {
-            return None;
-        }
+        current?;
     }
     current
 }

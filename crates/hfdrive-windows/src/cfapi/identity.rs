@@ -109,10 +109,10 @@ impl PlaceholderIdentity {
         if workspace.is_nil() || item.is_nil() {
             return Err(IdentityError::NilIdentifier);
         }
-        if let Some(expected) = expect_workspace {
-            if workspace != *expected.as_uuid() {
-                return Err(IdentityError::WorkspaceMismatch);
-            }
+        if let Some(expected) = expect_workspace
+            && workspace != *expected.as_uuid()
+        {
+            return Err(IdentityError::WorkspaceMismatch);
         }
         let workspace =
             WorkspaceId::from_uuid(workspace).map_err(|_| IdentityError::NilIdentifier)?;

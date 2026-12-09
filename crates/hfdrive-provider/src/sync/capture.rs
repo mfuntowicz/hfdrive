@@ -9,6 +9,16 @@
 //!   edited local bytes and bound to its own item/workspace identity; a
 //!   foreign reparse point (junction, symlink, another provider's
 //!   placeholder) is rejected and never followed;
+//! * before any byte of an accepted source is read, its **pending placeholder
+//!   transition** runs: an owned placeholder is marked explicitly not-in-sync
+//!   for the pending publication, and a plain local file awaiting its first
+//!   publication is converted into a resident placeholder carrying the
+//!   version identity the durable intent already stores — without marking it
+//!   in-sync, so the file stays dirty until the post-commit transition. Both
+//!   are guarded by the accepted observation (a replaced or newer file
+//!   refuses without changing bytes or state) and both stamp a USN that is
+//!   rebound into the capture evidence/observation, so no publication guard
+//!   ever matches against a stale one;
 //! * the capture reads exactly the file its gate observed: the capture's
 //!   expected observation is taken at this boundary after materialization and
 //!   bound to the coherent handle, so a replacement — a substituted plain
@@ -223,16 +233,15 @@ async fn capture_local_change_inner(
     journal_evidence: bool,
 ) -> Result<CapturedPayload, CaptureFailure> {
     // 1. Observed state, ownership gate and materialization gate.
-    let live = query_file_state(&request.source).map_err(|error| classify_missing(error))?;
-    if let Some(expected) = &request.expected {
-        if expected.identity.file_id != live.identity.file_id
-            || expected.identity.volume_serial_number != live.identity.volume_serial_number
+    let live = query_file_state(&request.source).map_err(classify_missing)?;
+    if let Some(expected) = &request.expected
+        && (expected.identity.file_id != live.identity.file_id
+            || expected.identity.volume_serial_number != live.identity.volume_serial_number)
         {
             // Atomic replacement or a different file: re-observe instead of
             // capturing against a stale identity.
             return Err(CaptureFailure::Retry(FsError::IdentityChanged));
         }
-    }
     // Ownership gate: only a verified owned HFDR placeholder of this
     // connection's workspace, carrying this very item's identity, is ever
     // recaptured in place. A foreign link — junction, symlink, another
@@ -321,9 +330,9 @@ async fn capture_local_change_inner(
                 && row.path == staged_path
                 && row.size.is_none()
                 && row.sha256.is_none()
-                && row.operation_id.is_none_or(|operation| {
-                    operation == request.operation_id
-                }) =>
+                && row
+                    .operation_id
+                    .is_none_or(|operation| operation == request.operation_id) =>
         {
             // A retryable failure before capture evidence is not a snapshot.
             // Reuse its empty registration and let File::create truncate any
@@ -357,7 +366,7 @@ async fn capture_local_change_inner(
     //     the read to the exact placeholder identity the gate approved, or
     //     refuses every reparse point for an ordinary file.
     seams::before_coherent_capture(&request.source);
-    let observed = query_file_state(&request.source).map_err(classify_missing)?;
+    let mut observed = query_file_state(&request.source).map_err(classify_missing)?;
     let lookup_now = if observed.identity.is_reparse_point() {
         hfdrive_windows::cfapi::ops::read_placeholder_identity(
             &request.source,
@@ -367,7 +376,7 @@ async fn capture_local_change_inner(
     } else {
         Ok(None)
     };
-    let policy = bind_capture_source(
+    let mut policy = bind_capture_source(
         approved,
         &live,
         &observed,
@@ -376,15 +385,82 @@ async fn capture_local_change_inner(
         request.item_id,
     )?;
 
+    // 3c. The pending placeholder transition — after the durable intent and
+    //     the staging admission, and after the boundary accepted this exact
+    //     object, but before any capture byte is read or staged. An already
+    //     owned placeholder the capture accepted is marked **explicitly**
+    //     not-in-sync for its pending publication; a plain local file awaiting
+    //     its first publication is converted into a resident placeholder that
+    //     carries the version identity the durable intent already stores and
+    //     is **not** marked in-sync (it stays dirty until the post-commit
+    //     transition). Both are guarded by exactly this accepted observation
+    //     — a replaced or newer file refuses without changing bytes or state —
+    //     and the USN they stamp is rebound into the capture
+    //     evidence/observation below, so no publication guard ever matches
+    //     against a stale one.
+    let publication = pending_publication(
+        state,
+        request.connection_id,
+        request.operation_id,
+        request.workspace,
+        request.item_id,
+    )
+    .await?;
+    let mut rebound_usn = None;
+    let mut expected_placeholder = approved;
+    if let Some(transition) = pending_transition(approved, publication)
+        && let PendingTransitionOutcome::Applied { usn } =
+            apply_pending_transition(&request.source, &transition, &observed)?
+        {
+            // Remember the provider's own stamp in the durable observation
+            // first: the watcher's USN comparison must never read it as a
+            // fresh local edit, even if the source moves on immediately after.
+            rebind_observation_usn(
+                state,
+                request.connection_id,
+                request.item_id,
+                transition.observed_generation(),
+                usn,
+            )
+            .await?;
+            // The transition is metadata-only: the source must still be the
+            // same object with the same bytes, now carrying the placeholder
+            // state the transition just stamped. This rebound observation —
+            // including the stamped USN — is what the coherent read binds to.
+            let rebound = query_file_state(&request.source).map_err(classify_missing)?;
+            if rebound.identity.file_id != observed.identity.file_id
+                || rebound.identity.volume_serial_number != observed.identity.volume_serial_number
+                || rebound.size != observed.size
+                || rebound.last_write_time_100ns != observed.last_write_time_100ns
+                || usn.is_some_and(|stamped| rebound.usn != Some(stamped))
+            {
+                // The file moved past our own transition: re-observe instead
+                // of binding the read to evidence that is already stale.
+                return Err(CaptureFailure::Retry(FsError::IdentityChanged));
+            }
+            observed = rebound;
+            if let PendingTransition::Convert { identity, .. } = transition {
+                // The source is our own placeholder now: the coherent read
+                // may only come from exactly this identity — a substituted
+                // plain target or another item's placeholder is refused
+                // before any byte is read.
+                expected_placeholder = Some(identity);
+                policy = PlaceholderPolicy::RecaptureBound(identity);
+            }
+            rebound_usn = usn;
+        }
+
     let staging_dir = request.staging_dir.clone();
     let source = request.source.clone();
     let snapshot_id = request.snapshot_id;
     // The coherent capture is bound to the **real** observation taken at step
-    // 3b (the capture boundary, after materialization) — never to `expected:
-    // None`'s "accept anything". The policy additionally binds the read to the
-    // exact placeholder identity the gate approved (or refuses every reparse
-    // point for an ordinary file), so a replacement — a substituted plain file
-    // or a link at the path — fails before any payload byte is read or staged.
+    // 3b (the capture boundary, after materialization) and rebound by the
+    // pending transition above — never to `expected: None`'s "accept
+    // anything". The policy additionally binds the read to the exact
+    // placeholder identity the gate approved or the transition created (or
+    // refuses every reparse point for an ordinary file), so a replacement — a
+    // substituted plain file or a link at the path — fails before any payload
+    // byte is read or staged.
     let captured = tokio::task::spawn_blocking(move || {
         capture_snapshot_with(&source, &staging_dir, snapshot_id, Some(&observed), policy)
     })
@@ -408,22 +484,29 @@ async fn capture_local_change_inner(
         }
     };
 
-    // 3c. The captured source must still be the one the ownership gate
-    //     approved: an owned placeholder that turned into something else
-    //     mid-capture is drift, and its staged bytes are never bound to this
-    //     work.
-    if captured.evidence.placeholder != approved {
+    // 3d. The captured source must still be the one the ownership gate
+    //     approved — or the exact placeholder the pending transition created:
+    //     an owned placeholder that turned into something else mid-capture is
+    //     drift, and its staged bytes are never bound to this work.
+    if captured.evidence.placeholder != expected_placeholder {
         return Err(CaptureFailure::Retry(FsError::IdentityChanged));
     }
 
     // 4. The staged file is flushed; only now is it safe to reference.
-    let evidence = CaptureEvidence {
+    let mut evidence = CaptureEvidence {
         volume_serial_number: captured.evidence.state_after.identity.volume_serial_number,
         file_id: captured.evidence.state_after.identity.file_id,
         size: captured.size,
         last_write_time_100ns: captured.evidence.state_after.last_write_time_100ns,
         usn: captured.evidence.usn,
     };
+    // The pending placeholder transition's stamped USN is the capture's own
+    // bound observation USN (the coherent read verified it matches); rebind it
+    // into the evidence explicitly so every post-commit publication guard
+    // compares against the current one, never a stale pre-transition value.
+    if let Some(stamped) = rebound_usn {
+        evidence.rebind_usn(stamped);
+    }
     if journal_evidence {
         let mut journal =
             crate::sync::publish::load_journal(state, request.connection_id, request.operation_id)
@@ -578,6 +661,184 @@ fn bind_capture_source(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Pending placeholder transition (before any capture byte is read)
+// ---------------------------------------------------------------------------
+
+/// The durable facts one capture reads from its pending publication intent:
+/// the placeholder identity the intent **already stores** (never minted
+/// fresh) and the observation generation it was created for — the CAS target
+/// of the USN rebinding below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingPublication {
+    identity: PlaceholderIdentity,
+    observed_generation: u64,
+}
+
+/// What one capture must do to its source's placeholder state before any byte
+/// is read. Decided purely from the ownership gate's verdict and the durable
+/// pending publication, whose stored identity it adopts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingTransition {
+    /// An already owned placeholder the capture accepted: mark it explicitly
+    /// not-in-sync for the pending publication.
+    MarkNotInSync {
+        /// The durable observation generation this publication was created
+        /// for.
+        generation: u64,
+    },
+    /// A plain local file awaiting its first publication: convert it into a
+    /// resident placeholder carrying exactly this identity, **not** marked
+    /// in-sync — it stays dirty until the post-commit transition.
+    Convert {
+        identity: PlaceholderIdentity,
+        generation: u64,
+    },
+}
+
+impl PendingTransition {
+    fn observed_generation(&self) -> u64 {
+        match self {
+            PendingTransition::MarkNotInSync { generation }
+            | PendingTransition::Convert { generation, .. } => *generation,
+        }
+    }
+}
+
+/// What the pending placeholder transition did to the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingTransitionOutcome {
+    /// Applied (or already in the desired state): the source is now a
+    /// resident, not-in-sync placeholder; `usn` is the USN it landed at and
+    /// must be rebound into the capture evidence/observation.
+    Applied { usn: Option<i64> },
+    /// The path is outside every registered sync root: ordinary content that
+    /// can never become a placeholder, captured exactly as before.
+    Ordinary,
+}
+
+/// The pending placeholder transition one capture needs, or `None` when the
+/// source needs none (no pending publication for this item). Pure: the
+/// ownership gate's verdict decides *which* transition runs, and the durable
+/// intent's stored identity decides *under which identity* — never a fresh
+/// one, so a retry or restart reuses it instead of minting a duplicate.
+fn pending_transition(
+    approved: Option<PlaceholderIdentity>,
+    publication: Option<PendingPublication>,
+) -> Option<PendingTransition> {
+    let publication = publication?;
+    Some(match approved {
+        Some(_) => PendingTransition::MarkNotInSync {
+            generation: publication.observed_generation,
+        },
+        None => PendingTransition::Convert {
+            identity: publication.identity,
+            generation: publication.observed_generation,
+        },
+    })
+}
+
+/// The pending publication behind one capture's operation, when its durable
+/// intent publishes new content for exactly this item. Read back from the
+/// stored intent on every attempt — the identity is the one that was
+/// persisted at observation time, never regenerated here.
+async fn pending_publication(
+    state: &AccountStore,
+    connection: hfdrive_core::ids::ConnectionId,
+    operation: OperationId,
+    workspace: WorkspaceId,
+    item_id: ItemId,
+) -> Result<Option<PendingPublication>, CaptureFailure> {
+    let entry = state
+        .outbox_entry(connection, operation)
+        .await
+        .map_err(|error| CaptureFailure::Blocked(leak_state_error(&error)))?;
+    let Some(entry) = entry else {
+        // No durable intent (a setup preview capture or a direct capture):
+        // no pending publication, therefore no placeholder transition.
+        return Ok(None);
+    };
+    let Ok(intent) = crate::sync::outbox::parse_intent(&entry) else {
+        return Ok(None);
+    };
+    if intent.item_id() != item_id {
+        return Ok(None);
+    }
+    Ok(intent
+        .pending_identity(workspace)
+        .map(|identity| PendingPublication {
+            identity,
+            observed_generation: entry.observed_generation,
+        }))
+}
+
+/// Applies the pending placeholder transition: the guarded CFAPI calls in
+/// production, a deterministic double in the capture regressions.
+fn apply_pending_transition(
+    source: &Path,
+    transition: &PendingTransition,
+    observed: &FileState,
+) -> Result<PendingTransitionOutcome, CaptureFailure> {
+    if let Some(outcome) = seams::placeholder_transition(source, transition, observed) {
+        return outcome;
+    }
+    native_placeholder_transition(source, transition, observed)
+}
+
+fn native_placeholder_transition(
+    source: &Path,
+    transition: &PendingTransition,
+    observed: &FileState,
+) -> Result<PendingTransitionOutcome, CaptureFailure> {
+    // A path outside every registered sync root is ordinary content that can
+    // never become a placeholder (setup previews and unmanaged folders live
+    // here): it is captured exactly as before and left untouched.
+    if !hfdrive_windows::cfapi::sync_root_registered_at_path(source).unwrap_or(false) {
+        return Ok(PendingTransitionOutcome::Ordinary);
+    }
+    let result = match transition {
+        PendingTransition::MarkNotInSync { .. } => {
+            crate::sync::apply::mark_pending_not_in_sync(source, observed)
+        }
+        PendingTransition::Convert { identity, .. } => {
+            crate::sync::apply::convert_pending_placeholder(source, identity, observed)
+        }
+    };
+    match result {
+        // A replaced or newer file refuses without changing bytes or state:
+        // the capture refuses too and re-observes the file that is there.
+        Ok(None) => Err(CaptureFailure::Retry(FsError::IdentityChanged)),
+        Ok(Some(usn)) => Ok(PendingTransitionOutcome::Applied { usn: Some(usn) }),
+        Err(reason) => Err(CaptureFailure::Blocked(reason)),
+    }
+}
+
+/// Remember the provider's own placeholder transition in the durable
+/// observation. The watcher classifies a not-in-sync file against this USN
+/// cursor and would otherwise read our own stamp as a fresh local edit —
+/// bumping a phantom generation that supersedes the in-sync marking at commit
+/// and makes every publication guard stale. The write is generation-CAS'd
+/// exactly like the post-commit one, so a genuinely newer edit's cursor is
+/// never regressed: when one exists the rebind simply does not land and that
+/// edit keeps its own publication.
+async fn rebind_observation_usn(
+    state: &AccountStore,
+    connection: hfdrive_core::ids::ConnectionId,
+    item_id: ItemId,
+    generation: u64,
+    usn: Option<i64>,
+) -> Result<(), CaptureFailure> {
+    let Some(Ok(usn)) = usn.map(u64::try_from) else {
+        // No USN evidence on this volume: there is no cursor to rebind.
+        return Ok(());
+    };
+    state
+        .update_observed_usn(connection, item_id, generation, usn)
+        .await
+        .map_err(|error| CaptureFailure::Blocked(leak_state_error(&error)))?;
+    Ok(())
+}
+
 fn leak_state_error(error: &hfdrive_state::StateError) -> &'static str {
     // State errors are structured and non-secret; the classification is all
     // the capture path needs.
@@ -592,15 +853,26 @@ fn leak_state_error(error: &hfdrive_state::StateError) -> &'static str {
 #[cfg(test)]
 pub(crate) mod seams {
     use super::CaptureFailure;
+    use super::{FileState, PendingTransition, PendingTransitionOutcome};
     use std::cell::RefCell;
     use std::path::Path;
 
+    type SnapshotHook = Box<dyn FnMut(&Path)>;
+    type EvidenceHook = Box<dyn FnMut() -> Result<(), CaptureFailure>>;
+    type PendingTransitionHook = Box<
+        dyn FnMut(
+            &Path,
+            &PendingTransition,
+            &FileState,
+        ) -> Result<PendingTransitionOutcome, CaptureFailure>,
+    >;
+
     thread_local! {
-        static BEFORE_SNAPSHOT: RefCell<Option<Box<dyn FnMut(&Path)>>> = RefCell::new(None);
+        static BEFORE_SNAPSHOT: RefCell<Option<SnapshotHook>> = RefCell::new(None);
         static RETAINED_SAMPLES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-        static AFTER_EVIDENCE: RefCell<
-            Option<Box<dyn FnMut() -> Result<(), CaptureFailure>>>,
-        > = const { RefCell::new(None) };
+        static AFTER_EVIDENCE: RefCell<Option<EvidenceHook>> = const { RefCell::new(None) };
+        static PENDING_TRANSITION: RefCell<Option<PendingTransitionHook>> =
+            const { RefCell::new(None) };
     }
 
     pub(crate) fn after_capture_evidence() -> Result<(), CaptureFailure> {
@@ -611,9 +883,7 @@ pub(crate) mod seams {
         }
     }
 
-    pub(crate) fn install_after_capture_evidence(
-        hook: Box<dyn FnMut() -> Result<(), CaptureFailure>>,
-    ) {
+    pub(crate) fn install_after_capture_evidence(hook: EvidenceHook) {
         AFTER_EVIDENCE.with(|slot| *slot.borrow_mut() = Some(hook));
     }
 
@@ -628,7 +898,7 @@ pub(crate) mod seams {
     }
 
     /// Registers a one-shot hook for the next capture boundary.
-    pub(crate) fn install_before_coherent_capture(hook: Box<dyn FnMut(&Path)>) {
+    pub(crate) fn install_before_coherent_capture(hook: SnapshotHook) {
         BEFORE_SNAPSHOT.with(|slot| *slot.borrow_mut() = Some(hook));
     }
 
@@ -645,11 +915,33 @@ pub(crate) mod seams {
     pub(crate) fn take_retained_samples() -> Vec<u64> {
         RETAINED_SAMPLES.with(|samples| std::mem::take(&mut *samples.borrow_mut()))
     }
+
+    /// Replaces the native pending placeholder transition with a
+    /// deterministic double. The hook persists across capture attempts (so a
+    /// retry/restart regression sees it twice) and observes the exact
+    /// transition decision and the observation it is guarded against.
+    pub(crate) fn placeholder_transition(
+        source: &Path,
+        transition: &PendingTransition,
+        observed: &FileState,
+    ) -> Option<Result<PendingTransitionOutcome, CaptureFailure>> {
+        PENDING_TRANSITION.with(|slot| {
+            slot.borrow_mut()
+                .as_mut()
+                .map(|hook| hook(source, transition, observed))
+        })
+    }
+
+    /// Registers the pending-transition double for the current test thread.
+    pub(crate) fn install_placeholder_transition(hook: PendingTransitionHook) {
+        PENDING_TRANSITION.with(|slot| *slot.borrow_mut() = Some(hook));
+    }
 }
 
 #[cfg(not(test))]
 mod seams {
     use super::CaptureFailure;
+    use super::{FileState, PendingTransition, PendingTransitionOutcome};
     use std::path::Path;
 
     #[inline]
@@ -661,6 +953,17 @@ mod seams {
     #[inline]
     pub(super) fn after_capture_evidence() -> Result<(), CaptureFailure> {
         Ok(())
+    }
+
+    /// Production never substitutes the pending placeholder transition: the
+    /// native guarded CFAPI calls always run.
+    #[inline]
+    pub(super) fn placeholder_transition(
+        _source: &Path,
+        _transition: &PendingTransition,
+        _observed: &FileState,
+    ) -> Option<Result<PendingTransitionOutcome, CaptureFailure>> {
+        None
     }
 }
 
@@ -1613,7 +1916,10 @@ mod tests {
             1,
             "two failures retain one reusable registration, not two ambiguous rows"
         );
-        assert_eq!(snapshots[0].status, hfdrive_state::SnapshotStatus::Capturing);
+        assert_eq!(
+            snapshots[0].status,
+            hfdrive_state::SnapshotStatus::Capturing
+        );
 
         let unrelated = CaptureRequest {
             connection_id: fixture.connection,
@@ -1649,7 +1955,10 @@ mod tests {
         .await
         .expect("the original operation captures after the writer releases");
         assert_eq!(captured.staged.snapshot_id, snapshot);
-        assert_eq!(captured.staged.sha256, hfdrive_core::storage::Sha256Digest::of(bytes));
+        assert_eq!(
+            captured.staged.sha256,
+            hfdrive_core::storage::Sha256Digest::of(bytes)
+        );
         assert_eq!(std::fs::read(captured.staged.staged_path).unwrap(), bytes);
         let rows = fixture
             .account
@@ -1817,6 +2126,270 @@ mod tests {
         assert_eq!(record.status, hfdrive_state::SnapshotStatus::Capturing);
         assert_eq!(record.size, None);
         assert_eq!(record.sha256, None);
+        fixture.state.close().await.unwrap();
+    }
+
+    /// The durable first-publication intent one capture publishes: a Create
+    /// with content, bound to its item and its observed generation.
+    async fn pending_create(
+        fixture: &crate::sync::test_support::TestConnection,
+        name: &str,
+        bytes: usize,
+    ) -> (ItemId, OperationId, hfdrive_core::ids::VersionId) {
+        use crate::sync::outbox::{IntentKind, PendingContent, SyncIntent, intent_entry};
+        let item = ItemId::new();
+        let operation = OperationId::new();
+        let version = hfdrive_core::ids::VersionId::new();
+        let upload = hfdrive_core::ids::UploadId::new();
+        let intent = SyncIntent::Create {
+            item_id: *item.as_uuid(),
+            parent_id: *fixture.root_item.as_uuid(),
+            name: name.to_owned(),
+            kind: IntentKind::File,
+            content: Some(PendingContent {
+                upload_id: *upload.as_uuid(),
+                version_id: *version.as_uuid(),
+                modified_at: "2026-12-07T00:00:00Z".to_owned(),
+            }),
+        };
+        let entry = intent_entry(
+            fixture.connection,
+            operation,
+            Some(item),
+            None,
+            None,
+            1,
+            &intent,
+        )
+        .unwrap();
+        let row = hfdrive_state::ItemRecord {
+            connection_id: fixture.connection,
+            item_id: item,
+            parent_id: Some(fixture.root_item),
+            name: name.to_owned(),
+            name_key: name.to_owned(),
+            kind: hfdrive_state::ItemKind::File,
+            revision: operation,
+            content_version_id: None,
+            deleted: false,
+            metadata_json: serde_json::json!({ "size": bytes }),
+        };
+        fixture
+            .account
+            .record_observed_work(Some(row), entry, None)
+            .await
+            .unwrap();
+        (item, operation, version)
+    }
+
+    /// The pending transition is decided purely: an owned placeholder the
+    /// capture accepted is marked explicitly not-in-sync, a plain local file
+    /// awaiting its first publication is converted under the identity the
+    /// durable intent **already stores**, and a source with no pending
+    /// publication gets no transition at all.
+    #[test]
+    fn pending_transitions_follow_the_accepted_source_and_the_stored_identity() {
+        let workspace = WorkspaceId::new();
+        let item = ItemId::new();
+        let version = hfdrive_core::ids::VersionId::new();
+        let identity = PlaceholderIdentity::file(workspace, item, version);
+        let publication = PendingPublication {
+            identity,
+            observed_generation: 4,
+        };
+
+        assert_eq!(
+            pending_transition(Some(identity), Some(publication)),
+            Some(PendingTransition::MarkNotInSync { generation: 4 })
+        );
+        assert_eq!(
+            pending_transition(None, Some(publication)),
+            Some(PendingTransition::Convert {
+                identity,
+                generation: 4
+            })
+        );
+        assert_eq!(pending_transition(Some(identity), None), None);
+        assert_eq!(pending_transition(None, None), None);
+    }
+
+    /// The pending placeholder transition runs after the durable capture
+    /// registration and the staging admission and before any byte is read or
+    /// staged: a refused transition (a replaced or newer file) stops the
+    /// capture right there. The registration is journaled and nothing else —
+    /// no staged bytes, no source mutation.
+    #[tokio::test]
+    async fn a_refused_pending_transition_stops_the_capture_before_any_staging() {
+        let fixture = crate::sync::test_support::connection_fixture().await;
+        let staging = fixture.directory.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let source = fixture.root.join("pending.txt");
+        std::fs::write(&source, b"pending bytes").unwrap();
+        let (item, operation, version) = pending_create(&fixture, "pending.txt", 13).await;
+        let workspace = fixture.workspace;
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        seams::install_placeholder_transition(Box::new(move |_path, transition, _observed| {
+            record.lock().unwrap().push(*transition);
+            Err(CaptureFailure::Retry(FsError::IdentityChanged))
+        }));
+
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let request = CaptureRequest {
+            connection_id: fixture.connection,
+            source: source.clone(),
+            staging_dir: staging.clone(),
+            item_id: item,
+            operation_id: operation,
+            snapshot_id: SnapshotId::new(),
+            upload_id: hfdrive_core::ids::UploadId::new(),
+            expected: None,
+            workspace,
+        };
+        let error = match capture_local_change(
+            &fixture.account,
+            &scheduler,
+            *workspace.as_uuid(),
+            &request,
+            &cancel,
+        )
+        .await
+        {
+            Ok(_) => panic!("a refused pending transition never lets the capture proceed"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, CaptureFailure::Retry(FsError::IdentityChanged)),
+            "got {error:?}"
+        );
+        // The transition ran for the exact identity the durable intent stores.
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![PendingTransition::Convert {
+                identity: PlaceholderIdentity::file(workspace, item, version),
+                generation: 1,
+            }]
+        );
+        // Ordering: the durable capture registration preceded the transition
+        // (a refusal earlier would have left no row at all) and no byte was
+        // staged past it; the source keeps its bytes and ordinary state.
+        let row = fixture
+            .account
+            .snapshot(fixture.connection, request.snapshot_id)
+            .await
+            .unwrap()
+            .expect("the capture registration precedes the transition");
+        assert_eq!(row.status, hfdrive_state::SnapshotStatus::Capturing);
+        assert!(
+            std::fs::read_dir(&staging)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(true),
+            "a refused transition stages nothing"
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), b"pending bytes");
+        fixture.state.close().await.unwrap();
+    }
+
+    /// The stamped USN is rebound into the durable observation before the
+    /// read binds — never left stale for the watcher's change detection or
+    /// the post-commit publication guards — and after a successful conversion
+    /// the coherent read is bound to exactly the converted placeholder
+    /// identity: the plain source is never read as one. A retry of the same
+    /// durable publication derives the identity again from the stored intent:
+    /// the same value, never a duplicate.
+    #[tokio::test]
+    async fn the_stamped_usn_is_rebound_and_the_read_binds_to_the_converted_placeholder() {
+        let fixture = crate::sync::test_support::connection_fixture().await;
+        let staging = fixture.directory.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let source = fixture.root.join("first.txt");
+        std::fs::write(&source, b"first bytes").unwrap();
+        let (item, operation, version) = pending_create(&fixture, "first.txt", 11).await;
+        let workspace = fixture.workspace;
+        let stamped = hfdrive_windows::filesystem::volume::query_file_state(&source)
+            .unwrap()
+            .usn;
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        seams::install_placeholder_transition(Box::new(move |_path, transition, observed| {
+            record.lock().unwrap().push(*transition);
+            // The transition lands and stamps the source's current USN.
+            Ok(PendingTransitionOutcome::Applied { usn: observed.usn })
+        }));
+
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let request = CaptureRequest {
+            connection_id: fixture.connection,
+            source: source.clone(),
+            staging_dir: staging.clone(),
+            item_id: item,
+            operation_id: operation,
+            snapshot_id: SnapshotId::new(),
+            upload_id: hfdrive_core::ids::UploadId::new(),
+            expected: None,
+            workspace,
+        };
+        let expected_identity = PlaceholderIdentity::file(workspace, item, version);
+        for attempt in 0..2 {
+            let error = match capture_local_change(
+                &fixture.account,
+                &scheduler,
+                *workspace.as_uuid(),
+                &request,
+                &cancel,
+            )
+            .await
+            {
+                Ok(_) => {
+                    panic!("the read is bound to the converted placeholder, not the plain file")
+                }
+                Err(error) => error,
+            };
+            assert!(
+                matches!(error, CaptureFailure::Retry(FsError::IdentityChanged)),
+                "attempt {attempt}: got {error:?}"
+            );
+        }
+        // Both the attempt and its retry/restart adopt the stored identity.
+        let expected = PendingTransition::Convert {
+            identity: expected_identity,
+            generation: 1,
+        };
+        assert_eq!(*seen.lock().unwrap(), vec![expected, expected]);
+        // The stamped USN is the durable observation's cursor now: the
+        // watcher reads the provider's own transition as bookkeeping, never
+        // as a fresh local edit.
+        let observation = fixture
+            .account
+            .observation(fixture.connection, item)
+            .await
+            .unwrap()
+            .expect("the intent recorded its observation");
+        assert_eq!(observation.generation, 1);
+        assert_eq!(
+            observation.observed_usn,
+            stamped.map(|usn| u64::try_from(usn).unwrap())
+        );
+        // The source was never staged from and never mutated by the simulated
+        // transition: its bytes and ordinary state are the user's.
+        assert!(
+            std::fs::read_dir(&staging)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(true)
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), b"first bytes");
+        let after = hfdrive_windows::filesystem::volume::query_file_state(&source).unwrap();
+        assert!(
+            !hfdrive_windows::filesystem::volume::placeholder_state(
+                after.identity.attributes,
+                after.identity.reparse_tag,
+            )
+            .is_placeholder()
+        );
         fixture.state.close().await.unwrap();
     }
 }

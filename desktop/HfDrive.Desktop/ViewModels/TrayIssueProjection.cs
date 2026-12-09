@@ -33,8 +33,14 @@ public sealed record TrayObservedError
             ? new TrayObservedError { Code = protocol.Error.Code, Message = protocol.Error.Message }
             : new TrayObservedError { Code = null, Message = error.Message };
 
-    /// <summary>Provider-style non-secret text; the bare message when no code was reported.</summary>
-    public string ErrorText => Code is { } code ? $"{code}: {Message}" : Message;
+    /// <summary>
+    /// Provider-style non-secret text with the inventory-unstarted clause
+    /// removed for display (the raw <see cref="Message"/> stays the grouping
+    /// identity); the bare message when no code was reported.
+    /// </summary>
+    public string ErrorText => Code is { } code
+        ? $"{code}: {TrayIssueProjection.DisplayEvidence(Message)}"
+        : TrayIssueProjection.DisplayEvidence(Message);
 }
 
 /// <summary>One failed tray listing request, stamped with the session generation that observed it.</summary>
@@ -101,6 +107,7 @@ public sealed class TrayRequestErrorLog
     {
         public TrayRequestStamp Latest;
         public TrayRequestFailure? Failure;
+        public bool InFlight;
     }
 
     private readonly Dictionary<(Guid ConnectionId, TrayRequestKind Kind), TrayRequestSlot> _slots = new();
@@ -116,11 +123,61 @@ public sealed class TrayRequestErrorLog
         var stamp = new TrayRequestStamp(connectionId, kind, sessionGeneration, ++_sequence);
         var key = (connectionId, kind);
         if (_slots.TryGetValue(key, out TrayRequestSlot? slot))
+        {
             slot.Latest = stamp;
+            slot.InFlight = true;
+        }
         else
-            _slots[key] = new TrayRequestSlot { Latest = stamp };
+        {
+            _slots[key] = new TrayRequestSlot { Latest = stamp, InFlight = true };
+        }
         return stamp;
     }
+
+    /// <summary>
+    /// Ends one request: the slot stops reporting in flight for the stamp that
+    /// still owns it. A superseded stamp's end is a no-op — it may not release
+    /// the newer request. The result reports whether this end released the
+    /// slot: only that release may dispatch a waiting refill.
+    /// </summary>
+    public bool EndRequest(TrayRequestStamp stamp)
+    {
+        if (!IsCurrent(stamp)) return false;
+        _slots[(stamp.ConnectionId, stamp.Kind)].InFlight = false;
+        return true;
+    }
+
+    /// <summary>
+    /// Supersedes whatever is in flight for the slot without issuing a
+    /// request: a selection reload retires the old tail's response so it can
+    /// never clear the slot's error, set the loading flags or take over the
+    /// cursors the fresh load will manage. Only the stamp rotates — the
+    /// recorded failure survives until an applied success clears it.
+    /// </summary>
+    public void Invalidate(Guid connectionId, TrayRequestKind kind)
+    {
+        var key = (connectionId, kind);
+        var retired = new TrayRequestStamp(connectionId, kind, long.MinValue, ++_sequence);
+        if (_slots.TryGetValue(key, out TrayRequestSlot? slot))
+        {
+            slot.Latest = retired;
+            slot.InFlight = false;
+        }
+        else
+        {
+            _slots[key] = new TrayRequestSlot { Latest = retired };
+        }
+    }
+
+    /// <summary>
+    /// True while the newest request of the slot awaits its response for the
+    /// given session generation — the per-connection/per-kind gate that stops
+    /// duplicate cursor requests without a global loading flag.
+    /// </summary>
+    public bool IsInFlight(Guid connectionId, TrayRequestKind kind, long sessionGeneration) =>
+        _slots.TryGetValue((connectionId, kind), out TrayRequestSlot? slot)
+        && slot.Latest.SessionGeneration == sessionGeneration
+        && slot.InFlight;
 
     /// <summary>
     /// True only for the newest request of its slot. A superseded stamp is
@@ -253,7 +310,13 @@ public static class TrayIssueProjection
             ConnectionStatus status = connections[index];
             Guid connectionId = status.ConnectionId;
             IReadOnlyList<TrayRequestFailure> failures = requestErrors.FailuresFor(connectionId, sessionGeneration);
-            if (status.LastError is null && failures.Count == 0 && !IsBlockedState(status.State)) continue;
+            // Only the standalone typed discovery diagnostic is suppressed and
+            // unmeasured-counter caveats stay informational: any genuine error
+            // keeps its card, code and guidance even when its message carries
+            // no displayable text.
+            bool pendingEvidence = IsPendingDiscoveryEvidence(status);
+            bool informational = IsInformationalEvidence(status);
+            if (pendingEvidence && failures.Count == 0 && !IsBlockedState(status.State)) continue;
             string title = ConnectionTitle(status);
 
             // One entry per distinct observed error identity for this
@@ -276,7 +339,11 @@ public static class TrayIssueProjection
                     kind is { } first ? new List<TrayRequestKind> { first } : new List<TrayRequestKind>()));
             }
 
-            if (status.LastError is { } recorded)
+            // Groups are keyed by the original typed identity (code and raw
+            // message) so one logical error from several sources merges into a
+            // single card; the merged detail strips the discovery clause at
+            // format time only. Informational caveats are notes, not issues.
+            if (status.LastError is { } recorded && !pendingEvidence && !informational)
                 Add(new TrayObservedError { Code = recorded.Code, Message = recorded.Message }, fromConnection: true, kind: null);
             foreach (TrayRequestFailure failure in failures)
                 Add(failure.Error, fromConnection: false, kind: failure.Kind);
@@ -284,7 +351,13 @@ public static class TrayIssueProjection
             // The state row describes the connection's blocked state; when an
             // error card of the same typed category already covers it, exactly
             // one merged card is shown instead.
-            bool covered = status.State == ConnectionState.Offline && status.LastError is not null;
+            // The Offline banner is covered only when an actually displayed
+            // error card accounts for the state; the suppressed standalone
+            // discovery diagnostic and informational caveats never cover it.
+            bool covered = status.State == ConnectionState.Offline
+                && status.LastError is not null
+                && !pendingEvidence
+                && !informational;
             foreach (var group in groups)
             {
                 if (!ErrorCoversState(group.Error.Code, status.State)) continue;
@@ -403,7 +476,13 @@ public static class TrayIssueProjection
         IReadOnlyList<ActivityRecord> activityRecords)
     {
         if (selected is null) return false;
-        if (IsBlockedState(selected.State) || selected.LastError is not null) return true;
+        if (IsBlockedState(selected.State)) return true;
+        // Blockers are reserved for actual failures and manual actions:
+        // standalone discovery evidence and unmeasured-counter caveats are
+        // unknown/informational, never "syncing is blocked".
+        if (selected.LastError is not null
+            && !IsPendingDiscoveryEvidence(selected)
+            && !IsInformationalEvidence(selected)) return true;
         if (requestErrors.FailuresFor(selected.ConnectionId, sessionGeneration).Count > 0) return true;
         for (int index = 0; index < recordedConflicts.Count; index++)
             if (recordedConflicts[index].ResolutionState == ConflictResolution.Unresolved) return true;
@@ -427,16 +506,23 @@ public static class TrayIssueProjection
         bool requestFailed,
         int activityCount,
         int activeCount,
-        bool syncBlocked)
+        bool syncBlocked,
+        bool discoveryPending = false)
     {
         if (!featureAvailable) return "Live activity is unavailable from this provider.";
         if (requestFailed) return "Couldn't load current sync activity — see the banner above.";
         if (!responseAccepted) return "Loading current work…";
         if (activityCount == 0)
         {
+            // A real sync blocker outranks the discovery text; only when
+            // unstarted-inventory evidence is the sole condition does the
+            // neutral line appear — and it names the unobserved remote bucket
+            // inventory, not the local files.
             return syncBlocked
                 ? "Nothing is transferring right now because syncing is blocked."
-                : "Nothing is syncing right now.";
+                : discoveryPending
+                    ? "Nothing is syncing yet — the remote bucket inventory has not been observed yet."
+                    : "Nothing is syncing right now.";
         }
         if (activeCount == 0)
         {
@@ -457,7 +543,98 @@ public static class TrayIssueProjection
             : $"{historyCount} committed change{(historyCount == 1 ? "" : "s")}.";
     }
 
-    /// <summary>States in which sync is actively progressing and are not issues by themselves.</summary>
+    /// <summary>
+    /// The provider's standing evidence message for an unstarted ordinary
+    /// inventory, shared with the protocol's <see cref="StatusDisplayText"/>
+    /// so every surface matches one string. Compared verbatim inside the
+    /// evidence object's message — the text is a defined wire marker, never
+    /// interpreted or categorized.
+    /// </summary>
+    public const string InventoryUnstartedEvidence = StatusDisplayText.InventoryUnstartedMessage;
+
+    /// <summary>
+    /// The message with the inventory-unstarted clause and exactly one
+    /// separator adjacent to it removed — every other character is preserved
+    /// verbatim (a filename like <c>a; ; b.txt</c> never loses its empty
+    /// clause). Null when nothing displayable remains: the standalone
+    /// discovery diagnostic.
+    /// </summary>
+    public static string? EvidenceText(ProtocolError error)
+    {
+        string display = DisplayEvidence(error.Message);
+        return display.Length == 0 ? null : display;
+    }
+
+    /// <summary>
+    /// The display form of an evidence message. The provider composes evidence
+    /// by joining clauses with "; " and owns the marker only as the first or
+    /// the last clause (its base message or its appended note); an occurrence
+    /// anywhere else is opaque text — an instruction filename may contain the
+    /// marker literally — and is preserved verbatim.
+    /// </summary>
+    public static string DisplayEvidence(string message)
+    {
+        if (string.Equals(message, InventoryUnstartedEvidence, StringComparison.Ordinal))
+            return string.Empty;
+        string separator = "; ";
+        string withTrailing = InventoryUnstartedEvidence + separator;
+        if (message.StartsWith(withTrailing, StringComparison.Ordinal))
+            return message[withTrailing.Length..];
+        string withLeading = separator + InventoryUnstartedEvidence;
+        if (message.EndsWith(withLeading, StringComparison.Ordinal))
+            return message[..^withLeading.Length];
+        return message;
+    }
+
+    /// <summary>
+    /// True only for the standalone pending-discovery diagnostic: the typed
+    /// Busy diagnostic as the message's primary clause (the protocol's
+    /// <see cref="StatusDisplayText.IsPrimaryInventoryUnstarted"/> rule) and no
+    /// other evidence clause, whatever the primary state (PendingUpload while
+    /// work counts exist, or any other). It is unknown evidence, not a hard
+    /// failure: it produces no issue card and never blocks the queue. A
+    /// message that also carries an actionable instruction is genuine
+    /// evidence: its card stays, with only the discovery clause stripped.
+    /// </summary>
+    public static bool IsPendingDiscoveryEvidence(ConnectionStatus? status) =>
+        status?.LastError is { } error
+        && StatusDisplayText.IsPrimaryInventoryUnstarted(error)
+        && EvidenceText(error) is null;
+
+    /// <summary>
+    /// The provider's standing caveat for cold-resume evidence whose counters
+    /// are unmeasured (its <c>COUNTS_EVIDENCE</c> contract string): a note
+    /// about the evidence itself, never a failure. Compared verbatim at clause
+    /// boundaries like the inventory marker.
+    /// </summary>
+    public const string CountsEvidence =
+        "Connection control state is current; work or storage counters are not yet known or retain their last completed values";
+
+    /// <summary>
+    /// The pending-discovery label rule (the exact
+    /// <see cref="StatusDisplayText.Get(ConnectionStatus)"/> meaning),
+    /// independent of any issue-card suppression: PendingUpload with no queued
+    /// work whose primary clause is the unstarted-inventory diagnostic.
+    /// </summary>
+    public static bool IsPendingDiscoveryState(ConnectionStatus? status) =>
+        status is { } observed
+        && observed.State == ConnectionState.PendingUpload
+        && observed.PendingFiles + observed.DirtyFiles == 0
+        && StatusDisplayText.IsPrimaryInventoryUnstarted(observed.LastError);
+
+    /// <summary>
+    /// True for unmeasured-counter/residency caveats: Busy evidence whose
+    /// display text is exactly the counts caveat (the inventory marker may sit
+    /// beside it). It is informational — visible without the provider-error
+    /// framing and never a sync blocker; blockers are reserved for actual
+    /// failures and manual actions.
+    /// </summary>
+    public static bool IsInformationalEvidence(ConnectionStatus? status) =>
+        status?.LastError is { Code: ProtocolErrorCode.Busy } error
+        && EvidenceText(error) is { } text
+        && string.Equals(text, CountsEvidence, StringComparison.Ordinal);
+
+    /// <summary>States in which sync is actively progressing and that are not issues by themselves.</summary>
     private static bool IsBlockedState(ConnectionState state) => state is not (
         ConnectionState.UpToDate or ConnectionState.PendingUpload or ConnectionState.Uploading
         or ConnectionState.PublishingChanges or ConnectionState.Downloading);

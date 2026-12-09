@@ -314,18 +314,18 @@ fn record_name(record: &[u8], offset: usize, length_bytes: usize) -> Option<Vec<
     }
     if offset < size_of::<USN_RECORD_COMMON_HEADER>()
         || offset.checked_add(length_bytes)? > record.len()
-        || length_bytes % 2 != 0
+        || !length_bytes.is_multiple_of(2)
     {
         return None;
     }
     let units: Vec<u16> = record[offset..offset + length_bytes]
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
         .collect();
     Some(units)
 }
 
-fn frn_to_id(frn: u64) -> [u8; 16] {
+pub(crate) fn frn_to_id(frn: u64) -> [u8; 16] {
     let mut id = [0u8; 16];
     id[..8].copy_from_slice(&frn.to_le_bytes());
     id

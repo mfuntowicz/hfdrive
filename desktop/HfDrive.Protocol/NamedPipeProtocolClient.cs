@@ -44,6 +44,12 @@ public sealed record NamedPipeProtocolClientOptions
     /// <summary>Per-request timeout; <see cref="TimeSpan.Zero"/> disables it.</summary>
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(60);
 
+    /// <summary>
+    /// Bound on one admitted frame's write when the per-request timeout is
+    /// disabled: the send lock is never held longer than this.
+    /// </summary>
+    public TimeSpan FrameWriteTimeout { get; init; } = ProtocolConstants.FrameWriteTimeout;
+
     /// <summary>Client build version announced in hello.</summary>
     public string BuildVersion { get; init; } = "0.1.0";
 
@@ -72,9 +78,72 @@ public sealed class NamedPipeProtocolClient : IProtocolEventStream, IAsyncDispos
     private volatile bool _eventGap;
     private long _pendingCount;
 
+    // The drain accounting behind disposal: every sending operation — an
+    // admitted writer or the best-effort cancel notification one fires — is a
+    // drain unit from its first synchronous statement to its final settle, so
+    // disposal can wait for all of them before the shared send lock and
+    // lifetime source are disposed underneath a writer reading its settled
+    // completion.
+    private readonly object _drainSync = new();
+    private int _activeSends;
+    private bool _disposed;
+    private TaskCompletionSource<bool>? _drained;
+
+    private Task? _lastCancelNotification;
+
+    /// <summary>
+    /// The most recent best-effort cancel notification's completion, or null
+    /// when none was ever attempted. It always completes successfully — a
+    /// notification refused after disposal is dropped, never faulted — so a
+    /// caller can await it after the connection closed and tell an attempted
+    /// notification from a run that never fired one.
+    /// </summary>
+    public Task? LastCancelNotification => Volatile.Read(ref _lastCancelNotification);
+
+
+    private void EnterSend()
+    {
+        if (!TryEnterSend())
+        {
+            throw new ProtocolException(ProtocolErrorCode.Closed, "connection is disposed");
+        }
+    }
+
+    /// <summary>Nonthrowing admission for the best-effort cancel notifications: a
+    /// notification whose writer is refused after disposal is simply dropped
+    /// — its fire-and-forget task is discarded, so it may never fault it.
+    /// </summary>
+    private bool TryEnterSend()
+    {
+        lock (_drainSync)
+        {
+            if (_disposed) return false;
+            _activeSends++;
+            return true;
+        }
+    }
+
+    private void ExitSend()
+    {
+        TaskCompletionSource<bool>? drained = null;
+        lock (_drainSync)
+        {
+            if (--_activeSends == 0 && _disposed)
+                drained = _drained ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+        drained?.TrySetResult(true);
+    }
+
     /// <summary>Creates a client for the given options.</summary>
     public NamedPipeProtocolClient(NamedPipeProtocolClientOptions options)
     {
+        if (options.FrameWriteTimeout <= TimeSpan.Zero
+            || options.FrameWriteTimeout > TimeSpan.FromMilliseconds(int.MaxValue - 1))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options.FrameWriteTimeout),
+                "FrameWriteTimeout must be a positive, timer-supported duration: it bounds every admitted frame's write.");
+        }
         _options = options;
         _events = Channel.CreateBounded<ProtocolEvent>(new BoundedChannelOptions(Math.Max(1, options.EventChannelCapacity))
         {
@@ -87,8 +156,9 @@ public sealed class NamedPipeProtocolClient : IProtocolEventStream, IAsyncDispos
     /// <summary>True once the pipe is connected and server-validated.</summary>
     public bool IsConnected => _stream is not null && !_lifetime.IsCancellationRequested;
 
-    /// <summary>True once the hello exchange completed successfully.</summary>
-    public bool IsReady => _ready;
+    /// <summary>True once the hello exchange completed over a still-live
+    /// transport.</summary>
+    public bool IsReady => _ready && IsConnected;
 
     /// <summary>
     /// Connects the pipe, runs the server authenticator (before any byte is
@@ -200,6 +270,10 @@ public sealed class NamedPipeProtocolClient : IProtocolEventStream, IAsyncDispos
         string method, TRequest request, bool allowBeforeHello, CancellationToken cancellationToken)
         where TRequest : notnull
     {
+        // One drain unit for the whole sending operation: see EnterSend.
+        EnterSend();
+        try
+        {
         var stream = _stream ?? throw new ProtocolException(ProtocolErrorCode.Closed, "client is not connected");
         if (!allowBeforeHello && !_helloSent)
         {
@@ -220,62 +294,107 @@ public sealed class NamedPipeProtocolClient : IProtocolEventStream, IAsyncDispos
         try
         {
             requestId = Guid.NewGuid();
-            var envelope = Envelope.Request(requestId, method, request);
             var completion = new TaskCompletionSource<Envelope>(TaskCreationOptions.RunContinuationsAsynchronously);
             if (!_pending.TryAdd(requestId, completion))
             {
                 throw new ProtocolException(ProtocolErrorCode.Internal, "request id collision");
             }
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
-            if (_options.RequestTimeout > TimeSpan.Zero)
-            {
-                timeout.CancelAfter(_options.RequestTimeout);
-            }
+
+            // Every source settles the shared completion with its own outcome
+            // the moment it occurs — registered before the encoding, so a
+            // deadline firing there is recorded as the timeout it is — and the
+            // first settlement wins: a dispatched reply included.
+            void SettleCancelled() => completion.TrySetCanceled(CancellationToken.None);
+            void SettleShutdown() => completion.TrySetException(new ProtocolException(ProtocolErrorCode.Closed, "connection closed"));
+            void SettleTimeout() => completion.TrySetException(new ProtocolException(ProtocolErrorCode.Timeout, $"request {method} timed out"));
+            using var callerSettled = cancellationToken.Register(SettleCancelled);
+            using var shutdownSettled = _lifetime.Token.Register(SettleShutdown);
+            using var deadline = new CancellationTokenSource(
+                _options.RequestTimeout > TimeSpan.Zero ? _options.RequestTimeout : Timeout.InfiniteTimeSpan);
+            using var deadlineSettled = deadline.Token.Register(SettleTimeout);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token, deadline.Token);
+
+            var envelope = Envelope.Request(requestId, method, request);
             var payload = envelope.ToCanonicalBytes();
-            await _sendLock.WaitAsync(timeout.Token).ConfigureAwait(false);
+            bool frameSent = false;
+            bool admitted = false;
+            bool lockTaken = false;
             try
             {
-                await FrameCodec.WriteFrameAsync(stream, payload, timeout.Token).ConfigureAwait(false);
+                await _sendLock.WaitAsync(timeout.Token).ConfigureAwait(false);
+                lockTaken = true;
+                // The linked request deadline is checked under the lock: a
+                // writer that acquired it just as the deadline expired must
+                // not admit an expired mutation. Nothing was written, so the
+                // connection stays intact and the settled outcome is simply
+                // returned.
+                if (!timeout.IsCancellationRequested)
+                {
+                    // The admitted frame finishes under the transport's own
+                    // frame bound — always finite, independent of the request
+                    // deadline — and a shutdown is the only other thing that
+                    // interrupts the write. The timeout settlement runs on the
+                    // independent frame timer: a shutdown can only settle
+                    // Closed, never race a timeout registered on the same
+                    // token. The request deadline settles the request's
+                    // outcome but never cuts a frame mid-write.
+                    using var frameTimer = new CancellationTokenSource(_options.FrameWriteTimeout);
+                    using var writeDeadline = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, frameTimer.Token);
+                    using var frameSettled = frameTimer.Token.Register(SettleTimeout);
+                    admitted = true;
+                    await FrameCodec.WriteFrameAsync(stream, payload, writeDeadline.Token).ConfigureAwait(false);
+                    frameSent = true;
+                }
             }
-            catch (Exception writeFailure) when (writeFailure is not OperationCanceledException)
+            catch (Exception writeFailure) when (admitted && writeFailure is not OperationCanceledException)
             {
-                // A failed write may have emitted a partial frame: the stream
-                // can no longer be trusted, close the connection.
+                // A failed admitted write may have emitted a partial frame:
+                // the stream can no longer be trusted. The shared completion
+                // receives the write failure first — a reply that already
+                // landed wins, and the mutation is reported as the success it
+                // is — then the damaged transport is closed.
+                completion.TrySetException(new ProtocolException(ProtocolErrorCode.Closed, "connection lost while sending"));
                 await CloseAsync().ConfigureAwait(false);
-                throw new ProtocolException(ProtocolErrorCode.Closed, "connection lost while sending");
+            }
+            catch (OperationCanceledException) when (admitted)
+            {
+                // The frame deadline cut an admitted frame: the same rule —
+                // the shared completion decides between the landed reply and
+                // the write failure before the damaged transport is closed.
+                if (_lifetime.IsCancellationRequested)
+                    completion.TrySetException(new ProtocolException(ProtocolErrorCode.Closed, "connection closed"));
+                else
+                    completion.TrySetException(new ProtocolException(ProtocolErrorCode.Timeout, $"frame for {method} timed out"));
+                await CloseAsync().ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
-                // A cancelled write may have emitted a partial frame too: the
-                // frame boundary is unknown, close the connection.
-                await CloseAsync().ConfigureAwait(false);
-                throw;
+                // Cancelled before admission: nothing was written, so the
+                // connection stays intact and the settled outcome stands.
             }
             finally
             {
-                _sendLock.Release();
+                if (lockTaken) _sendLock.Release();
             }
 
             Envelope response;
             try
             {
-                response = await completion.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
+                response = await completion.Task.ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 // Cancelling the caller stops this request's work; notify the
-                // provider on a best-effort basis so it can stop the operation.
-                _ = TrySendCancelAsync(requestId);
+                // provider only when this request's frame actually reached it
+                // over a still-live transport — never announce a frame that
+                // was never sent (the hello must stay the first frame).
+                if (frameSent) _lastCancelNotification = TrySendCancelAsync(requestId);
                 throw;
             }
-            catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+            catch (ProtocolException failure) when (failure.Error.Code == ProtocolErrorCode.Timeout)
             {
-                throw new ProtocolException(ProtocolErrorCode.Closed, "connection closed");
-            }
-            catch (OperationCanceledException)
-            {
-                _ = TrySendCancelAsync(requestId);
-                throw new ProtocolException(ProtocolErrorCode.Timeout, $"request {method} timed out");
+                if (frameSent) _lastCancelNotification = TrySendCancelAsync(requestId);
+                throw;
             }
 
             if (response.Method != method)
@@ -294,7 +413,11 @@ public sealed class NamedPipeProtocolClient : IProtocolEventStream, IAsyncDispos
             if (method == Commands.Hello.Method)
             {
                 _helloSent = true;
-                _ready = true;
+                // The acknowledged hello is preserved as the result above, but
+                // readiness depends on a live transport: a write that died
+                // after the reply landed must not leave the client reporting
+                // ready while the next command gets Closed.
+                _ready = IsConnected;
             }
             return result;
         }
@@ -307,10 +430,23 @@ public sealed class NamedPipeProtocolClient : IProtocolEventStream, IAsyncDispos
             // Only the sending operation releases admission, including encoding failures.
             Interlocked.Decrement(ref _pendingCount);
         }
+        }
+        finally
+        {
+            ExitSend();
+        }
     }
 
     private async Task TrySendCancelAsync(Guid targetRequestId)
     {
+        // A drain unit like the writer that fired it: entered synchronously
+        // before that writer exits, so the notification is drained too and
+        // never runs against disposed shared resources. Admission here is
+        // nonthrowing — the caller discards this task, so a notification
+        // refused after disposal is dropped, never faulted.
+        if (!TryEnterSend()) return;
+        try
+        {
         try
         {
             var envelope = Envelope.Request(
@@ -320,12 +456,27 @@ public sealed class NamedPipeProtocolClient : IProtocolEventStream, IAsyncDispos
             var payload = envelope.ToCanonicalBytes();
             if (_sendLock.Wait(0))
             {
+                bool admitted = false;
                 try
                 {
                     if (_stream is { } stream)
                     {
-                        await FrameCodec.WriteFrameAsync(stream, payload, _lifetime.Token).ConfigureAwait(false);
+                        // The notification is a frame like any other: it
+                        // finishes under the same bounded write path.
+                        using var frameTimer = new CancellationTokenSource(_options.FrameWriteTimeout);
+                        using var writeDeadline = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, frameTimer.Token);
+                        admitted = true;
+                        await FrameCodec.WriteFrameAsync(stream, payload, writeDeadline.Token).ConfigureAwait(false);
                     }
+                }
+                catch when (admitted)
+                {
+                    // A failed admitted frame leaves a partial frame on the
+                    // wire: the connection is invalidated and closed while the
+                    // lock is still held, before another writer can send into
+                    // the corruption. The notification itself stays
+                    // best-effort.
+                    await CloseAsync().ConfigureAwait(false);
                 }
                 finally
                 {
@@ -336,6 +487,11 @@ public sealed class NamedPipeProtocolClient : IProtocolEventStream, IAsyncDispos
         catch
         {
             // Best effort only: the connection may be closing.
+        }
+        }
+        finally
+        {
+            ExitSend();
         }
     }
 
@@ -484,10 +640,28 @@ public sealed class NamedPipeProtocolClient : IProtocolEventStream, IAsyncDispos
         };
     }
 
-    /// <summary>Closes the connection and releases all resources.</summary>
+    /// <summary>
+    /// Closes the connection and releases all resources. Admitted writers —
+    /// and the cancel notifications they fire — are drained first: each one
+    /// settles its acknowledged mutation or its own Closed/Timeout outcome
+    /// over live shared resources, and only then are the send lock and the
+    /// lifetime source disposed.
+    /// </summary>
     public async ValueTask DisposeAsync()
     {
+        Task drained;
+        lock (_drainSync)
+        {
+            // Idempotent: the client may be disposed through its owner and
+            // again by whoever else holds it; only the first call closes.
+            if (_disposed) return;
+            _disposed = true;
+            drained = _activeSends == 0
+                ? Task.CompletedTask
+                : (_drained ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+        }
         await CloseAsync().ConfigureAwait(false);
+        await drained.ConfigureAwait(false);
         _sendLock.Dispose();
         _lifetime.Dispose();
     }

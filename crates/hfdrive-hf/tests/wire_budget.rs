@@ -38,7 +38,9 @@ struct Fixture {
     _task: tokio::task::JoinHandle<()>,
 }
 
-async fn fixture(responses: Arc<dyn Fn(&str, &str) -> Vec<u8> + Send + Sync>) -> Fixture {
+type FixtureResponses = Arc<dyn Fn(&str, &str) -> Vec<u8> + Send + Sync>;
+
+async fn fixture(responses: FixtureResponses) -> Fixture {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let requests = Arc::new(AtomicUsize::new(0));

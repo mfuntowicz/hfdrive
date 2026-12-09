@@ -111,7 +111,8 @@ impl Provider {
                     &binding_state,
                 )
                 .map_err(|rejection| crate::setup_namespace::namespace_rejection(&rejection))?;
-                let head = match state {
+
+                match state {
                     crate::setup_namespace::WorkspaceState::Established { head, .. } => head,
                     state => {
                         return Ok(wire::InspectDriveResult {
@@ -133,8 +134,7 @@ impl Provider {
                             next_cursor: None,
                         });
                     }
-                };
-                head
+                }
             }
             Some(_) => {
                 let record = match control
@@ -335,32 +335,27 @@ struct NativePages<'a, T: hfdrive_auth::TokenSource> {
 impl<T: hfdrive_auth::TokenSource> PageSource for NativePages<'_, T> {
     type Error = NativeError;
 
-    fn load(
-        &mut self,
-        page_id: Sha256Digest,
-    ) -> impl Future<Output = Result<Option<CatalogPage>, Self::Error>> + Send {
-        async move {
-            if let Some(page) = self.cache.get(&page_id) {
-                return Ok(page.clone());
-            }
-            let key = self.prefix.immutable_key(ImmutableKey::Catalog(page_id));
-            let Some(bytes) = self
-                .native
-                .read_record(self.lease, &key, format::MAX_PAGE_BYTES, self.cancel)
-                .await?
-            else {
-                self.cache.insert(page_id, None);
-                return Ok(None);
-            };
-            let page = format::from_page_bytes(&bytes).map_err(|_| NativeError::InvalidResponse)?;
-            let (hash, _) = hfdrive_core::catalog::encode_and_hash(&page)
-                .map_err(|_| NativeError::InvalidResponse)?;
-            if hash != page_id {
-                return Err(NativeError::InvalidResponse);
-            }
-            self.cache.insert(page_id, Some(page.clone()));
-            Ok(Some(page))
+    async fn load(&mut self, page_id: Sha256Digest) -> Result<Option<CatalogPage>, Self::Error> {
+        if let Some(page) = self.cache.get(&page_id) {
+            return Ok(page.clone());
         }
+        let key = self.prefix.immutable_key(ImmutableKey::Catalog(page_id));
+        let Some(bytes) = self
+            .native
+            .read_record(self.lease, &key, format::MAX_PAGE_BYTES, self.cancel)
+            .await?
+        else {
+            self.cache.insert(page_id, None);
+            return Ok(None);
+        };
+        let page = format::from_page_bytes(&bytes).map_err(|_| NativeError::InvalidResponse)?;
+        let (hash, _) = hfdrive_core::catalog::encode_and_hash(&page)
+            .map_err(|_| NativeError::InvalidResponse)?;
+        if hash != page_id {
+            return Err(NativeError::InvalidResponse);
+        }
+        self.cache.insert(page_id, Some(page.clone()));
+        Ok(Some(page))
     }
 }
 

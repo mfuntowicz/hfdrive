@@ -21,11 +21,14 @@ use std::sync::Arc;
 
 use hfdrive_core::catalog::{CatalogReader, CatalogRoot, PageSource};
 use hfdrive_core::format::{self, ItemRecord};
-use hfdrive_core::ids::{ActionId, CommitId, ConnectionId, ItemId, OperationId, WorkspaceId};
+use hfdrive_core::ids::{
+    ActionId, CommitId, ConnectionId, ItemId, OperationId, VersionId, WorkspaceId,
+};
 use hfdrive_core::reconcile::{
-    CatalogView, ConflictRecord as CoreConflict, IdSource, ItemState, LocalAction as CoreAction,
-    LocalActionKind as CoreActionKind, LocalIntent, LocalOrigin, OrdinalIgnoreCase, PlannedVersion,
-    ReconcileError, ReconcileInput, ReconcileMode, ReconcilePlan,
+    CatalogView, ConflictOutcome as CoreConflictOutcome, ConflictRecord as CoreConflict, IdSource,
+    ItemState, LocalAction as CoreAction, LocalActionKind as CoreActionKind, LocalIntent,
+    LocalOrigin, OrdinalIgnoreCase, PlannedVersion, ReconcileError, ReconcileInput, ReconcileMode,
+    ReconcilePlan,
 };
 use hfdrive_core::storage::Sha256Digest;
 use hfdrive_state::ItemKind as StateItemKind;
@@ -250,38 +253,35 @@ impl<'a, R: RemoteOps> RemotePages<'a, R> {
 impl<R: RemoteOps> PageSource for RemotePages<'_, R> {
     type Error = RemoteError;
 
-    fn load(
+    async fn load(
         &mut self,
         page_id: Sha256Digest,
-    ) -> impl Future<Output = Result<Option<hfdrive_core::format::CatalogPage>, Self::Error>> + Send
-    {
-        async move {
-            if let Some(cached) = self.cache.get(&page_id) {
-                return Ok(cached.clone());
-            }
-            let record = hfdrive_publication::MetadataRecord::Catalog(page_id);
-            let body = tokio::select! {
-                biased;
-                _ = self.cancel.cancelled() => return Err(RemoteError::Cancelled),
-                body = self.remote.read_metadata(record, self.cancel) => body,
-            };
-            let body = match body {
-                Ok(body) => body,
-                Err(RemoteError::RemoteContentUnavailable) => {
-                    self.cache.insert(page_id, None);
-                    return Ok(None);
-                }
-                Err(error) => return Err(error),
-            };
-            let page = format::from_page_bytes(&body).map_err(|_| RemoteError::InvalidResponse)?;
-            let (hash, _) = hfdrive_core::catalog::encode_and_hash(&page)
-                .map_err(|_| RemoteError::InvalidResponse)?;
-            if hash != page_id {
-                return Err(RemoteError::InvalidResponse);
-            }
-            self.cache.insert(page_id, Some(page.clone()));
-            Ok(Some(page))
+    ) -> Result<Option<hfdrive_core::format::CatalogPage>, Self::Error> {
+        if let Some(cached) = self.cache.get(&page_id) {
+            return Ok(cached.clone());
         }
+        let record = hfdrive_publication::MetadataRecord::Catalog(page_id);
+        let body = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(RemoteError::Cancelled),
+            body = self.remote.read_metadata(record, self.cancel) => body,
+        };
+        let body = match body {
+            Ok(body) => body,
+            Err(RemoteError::RemoteContentUnavailable) => {
+                self.cache.insert(page_id, None);
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let page = format::from_page_bytes(&body).map_err(|_| RemoteError::InvalidResponse)?;
+        let (hash, _) = hfdrive_core::catalog::encode_and_hash(&page)
+            .map_err(|_| RemoteError::InvalidResponse)?;
+        if hash != page_id {
+            return Err(RemoteError::InvalidResponse);
+        }
+        self.cache.insert(page_id, Some(page.clone()));
+        Ok(Some(page))
     }
 }
 
@@ -429,7 +429,127 @@ pub fn build_local_intents(
             intents.push(local);
         }
     }
-    intents
+    // One item's newest observed generation must apply last: the merged local
+    // state is that file's latest content, so a stale capture can never
+    // republish over the content that superseded it. Generations order only
+    // **within** their own item, and a subtree's intents stay ahead of the
+    // deletion that would tombstone them (a child's move out before its
+    // former parent's deletion). A stable topological merge over those two
+    // constraint families preserves the observed cross-item order as the
+    // tiebreak and reverses neither constraint.
+    let n = intents.len();
+    let mut after: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut degree = vec![0usize; n];
+    // Per-item: each generation precedes the next.
+    let mut slots: HashMap<ItemId, Vec<usize>> = HashMap::new();
+    for (index, intent) in intents.iter().enumerate() {
+        slots.entry(intent.item_id).or_default().push(index);
+    }
+    for indices in slots.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let mut ordered = indices.clone();
+        ordered.sort_by_key(|&index| (intents[index].observed_generation, index));
+        for pair in ordered.windows(2) {
+            if !after[pair[0]].contains(&pair[1]) {
+                after[pair[0]].push(pair[1]);
+                degree[pair[1]] += 1;
+            }
+        }
+    }
+    // Namespace: a deletion of an ancestor tombstones its subtree, so every
+    // intent of a descendant (a captured child, a child move out) applies
+    // before that deletion. Each intent's ancestry is walked exactly once
+    // against an index of deleted ancestors — deleting N sibling files never
+    // costs N(N-1) repeated walks — and ordinary file deletions can never
+    // appear in another intent's ancestor chain at all.
+    let mut deleted_ancestors: HashMap<ItemId, Vec<usize>> = HashMap::new();
+    for (j, deletion) in intents.iter().enumerate() {
+        if matches!(
+            deletion.change,
+            hfdrive_core::reconcile::LocalChange::Delete
+        ) {
+            deleted_ancestors
+                .entry(deletion.item_id)
+                .or_default()
+                .push(j);
+        }
+    }
+    if !deleted_ancestors.is_empty() {
+        // The latest local parent claim for each item is independent of the
+        // ancestry walk. Index it once: looking it up by scanning every intent
+        // for every sibling (including the known root) made even a delete-free
+        // round quadratic. With no deletions there are no namespace edges to
+        // add, so skip the walks entirely.
+        let mut local_parents: HashMap<ItemId, Option<ItemId>> = HashMap::new();
+        for intent in &intents {
+            match &intent.change {
+                hfdrive_core::reconcile::LocalChange::Create { parent_id, .. }
+                | hfdrive_core::reconcile::LocalChange::Move { parent_id, .. }
+                | hfdrive_core::reconcile::LocalChange::MoveAndContent { parent_id, .. } => {
+                    local_parents.insert(intent.item_id, Some(*parent_id));
+                }
+                _ => {}
+            }
+        }
+        let root = base.root_id().or_else(|| remote.root_id());
+        for (i, other) in intents.iter().enumerate() {
+            let mut seen = std::collections::HashSet::new();
+            let mut item = other.item_id;
+            while seen.insert(item) {
+                if root == Some(item) {
+                    break;
+                }
+                // Core applies local intents to the sealed base: dependencies
+                // derive from that local application namespace (the base chain
+                // first, then the intents' own parent claims), never from a
+                // peer's remote move the local application has not adopted.
+                let Some(parent) = base
+                    .get(item)
+                    .and_then(|state| state.parent_id)
+                    .or_else(|| local_parents.get(&item).copied().flatten())
+                    .or_else(|| remote.get(item).and_then(|state| state.parent_id))
+                else {
+                    break;
+                };
+                item = parent;
+                // A deletion of this strict ancestor — never this intent itself —
+                // applies after every intent of the subtree beneath it.
+                if let Some(deletions) = deleted_ancestors.get(&item) {
+                    for &j in deletions {
+                        if i != j && !after[i].contains(&j) {
+                            after[i].push(j);
+                            degree[j] += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Stable topological merge: the observed order is the tiebreak.
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let mut ready: BinaryHeap<Reverse<usize>> = (0..n)
+        .filter(|&index| degree[index] == 0)
+        .map(Reverse)
+        .collect();
+    let mut merged = Vec::with_capacity(n);
+    while let Some(Reverse(index)) = ready.pop() {
+        merged.push(intents[index].clone());
+        for &next in &after[index] {
+            degree[next] -= 1;
+            if degree[next] == 0 {
+                ready.push(Reverse(next));
+            }
+        }
+    }
+    if merged.len() != n {
+        // These constraint families cannot cycle; never drop work if one
+        // ever appears — the observed order is the safe fallback.
+        return intents;
+    }
+    merged
 }
 
 /// Assembles only the sealed namespace of the applied base commit.
@@ -808,6 +928,34 @@ pub struct ActionFacts {
     pub expected_usn: Option<u64>,
 }
 
+/// Startup classifies every interrupted row before the executor runs any of
+/// them. A winner create must therefore wait for its unfinished vacating
+/// rename here too; classifying it against the still-resident loser would
+/// otherwise turn the winner into a fresh local creation.
+pub(crate) fn recovery_waits_for_vacating_rename(
+    action: &LocalAction,
+    actions: &VecDeque<LocalAction>,
+) -> bool {
+    if action.kind != hfdrive_state::LocalActionKind::CreatePlaceholder {
+        return false;
+    }
+    let Some(target) = action.target_path.as_deref() else {
+        return false;
+    };
+    actions.iter().any(|rename| {
+        rename.kind == hfdrive_state::LocalActionKind::Rename
+            && matches!(
+                rename.state,
+                hfdrive_state::LocalActionState::Pending
+                    | hfdrive_state::LocalActionState::InProgress
+            )
+            && rename
+                .source_path
+                .as_deref()
+                .is_some_and(|source| target.starts_with(source))
+    })
+}
+
 /// Restores the path dependencies that the durable replay sort cannot express.
 /// Equal-timestamp rows are grouped creates before renames, but a conflict-copy
 /// rename must vacate its source before the peer create claims that exact path.
@@ -1061,6 +1209,286 @@ fn persistence_order<'a>(
         }
     }
     order
+}
+
+/// One keep-both content conflict whose losing local capture is transferred
+/// physically to its preserved copy. The generated rename's guarded source is
+/// the contested item's live file, so its guard binds that item's observation.
+pub(crate) struct CaptureTransfer {
+    /// The preserved conflict copy that owns the moved capture.
+    pub copy: ItemId,
+    /// The contested item whose observation guards the physical file.
+    pub original: ItemId,
+    /// The captured operation whose journaled evidence binds the guarded
+    /// move: the physical file must still be exactly that capture.
+    pub operation: OperationId,
+}
+
+struct CaptureTransferEdit {
+    copy: ItemId,
+    original: ItemId,
+    expected: ItemState,
+    copy_target: ItemState,
+    winner: ItemState,
+    alias: Option<String>,
+    pre_transfer_version: Option<VersionId>,
+    operation: OperationId,
+}
+
+/// Resolves the inline version the captured file carried before its transfer.
+/// The sealed capture base remains authoritative after planning overlays the
+/// captured content version for recovery; a plain create has no base and its
+/// pending conversion already carries the captured version.
+pub(crate) fn capture_pre_transfer_version(
+    capture: &OutboxEntry,
+    original: ItemId,
+    captured_version: VersionId,
+) -> Result<Option<VersionId>, PlanError> {
+    match capture.base_json.as_ref() {
+        Some(base_json) => {
+            let base = format::from_item_record_bytes(base_json.as_bytes())
+                .map_err(|_| PlanError::UnsupportedFormat)?;
+            if base.item_id != original {
+                return Err(PlanError::UnsupportedFormat);
+            }
+            Ok(base.content_version_id)
+        }
+        None => Ok(Some(captured_version)),
+    }
+}
+
+/// A losing local capture **is** the contested item's resident file. Core's
+/// in-place `UpdatePlaceholder` would replace those bytes — and its
+/// `VERIFY_IN_SYNC` replacement guard can never pass the capture's deliberate
+/// pending not-in-sync stamp, so the action would refuse and loop forever.
+/// Replace that pair with the guarded move of the capture to its
+/// conflict-copy identity **before** the peer winner is materialized at the
+/// vacated path: every user byte travels with the file, the publication mark
+/// converts the moved placeholder to the copy owner's identity, and the
+/// winner's placeholder is created under the same strict guards.
+///
+/// The transfer is admitted only for a **captured** local content operation
+/// whose bound payload is exactly the resident claim: an enqueue-only command
+/// (Restore/Resolve) whose planned state is not the disk content keeps core's
+/// normal materialization, and its bytes are never moved without a capture
+/// journal. The move's action identity is deterministic and shared with the
+/// recovery path (see `stabilize_recovered_action_ids`), so a resumed round
+/// reuses the applied receipt instead of binding a second rename.
+pub(crate) fn transfer_losing_captures(
+    plan: &mut ReconcilePlan,
+    captured: &[OutboxEntry],
+) -> Result<Vec<CaptureTransfer>, PlanError> {
+    let mut transfers = Vec::new();
+    let mut removals: Vec<usize> = Vec::new();
+    let mut additions: Vec<CoreAction> = Vec::new();
+    let mut edits: Vec<CaptureTransferEdit> = Vec::new();
+    for conflict in &plan.conflicts {
+        if conflict.outcome != CoreConflictOutcome::KeepBoth {
+            continue;
+        }
+        let Some(copy) = conflict.preserved_item_id else {
+            continue;
+        };
+        if copy == conflict.item_id {
+            continue;
+        }
+        let Some(update_index) = plan.local_actions.iter().position(|action| {
+            action.item_id == conflict.item_id
+                && action.action == CoreActionKind::UpdatePlaceholder
+                && action.local_alias.is_none()
+        }) else {
+            continue;
+        };
+        let Some(create_index) = plan.local_actions.iter().position(|action| {
+            action.item_id == copy
+                && action.action == CoreActionKind::CreatePlaceholder
+                && action.local_alias.is_none()
+        }) else {
+            continue;
+        };
+        let update = &plan.local_actions[update_index];
+        let create = &plan.local_actions[create_index];
+        let (Some(expected), Some(copy_target), Some(winner)) = (
+            update.expected.as_ref(),
+            create.target.as_ref(),
+            update.target.as_ref(),
+        ) else {
+            continue;
+        };
+        // The resident object carries exactly the preserved claim's payload:
+        // the local capture is the conflict loser. Anything else keeps core's
+        // in-place replacement.
+        if expected.content_version_id != copy_target.content_version_id
+            || expected.content_sha256 != copy_target.content_sha256
+            || expected.content_size != copy_target.content_size
+        {
+            continue;
+        }
+        // The preserved claim must be a captured local content operation with
+        // that exact bound payload. Planned states are not disk: an
+        // enqueue-only command (Restore/Resolve) whose expected state is not
+        // the file's captured bytes keeps core's materialization and never
+        // moves bytes that carry no capture journal.
+        let Some(capture) = captured.iter().find(|entry| {
+            entry.object_ref.is_some()
+                && entry.item_id == Some(conflict.item_id)
+                && parse_intent(entry).is_ok_and(|intent| {
+                    intent.pending_content().is_some_and(|content| {
+                        VersionId::from_uuid(content.version_id).ok() == expected.content_version_id
+                    })
+                })
+                && entry.object_ref.as_ref().is_some_and(|object| {
+                    Some(object.sha256) == expected.content_sha256
+                        && Some(object.size) == expected.content_size
+                })
+        }) else {
+            continue;
+        };
+        let Some(captured_version) = expected.content_version_id else {
+            continue;
+        };
+        removals.push(update_index);
+        if let Some(preserve_index) = plan.local_actions.iter().position(|action| {
+            action.item_id == conflict.item_id && action.action == CoreActionKind::PreserveDirty
+        }) {
+            // The guarded move preserves the bytes physically; an in-place
+            // replacement's recovery copy is not needed.
+            removals.push(preserve_index);
+        }
+        removals.push(create_index);
+        // Startup must compare the moved object's inline identity with the
+        // sealed pre-transfer base, not the captured content version overlaid
+        // by this plan or a later recovery plan.
+        let pre_transfer_version =
+            capture_pre_transfer_version(capture, conflict.item_id, captured_version)?;
+        edits.push(CaptureTransferEdit {
+            copy,
+            original: conflict.item_id,
+            expected: expected.clone(),
+            copy_target: copy_target.clone(),
+            winner: winner.clone(),
+            alias: create.local_alias.clone(),
+            pre_transfer_version,
+            operation: capture.operation_id,
+        });
+        transfers.push(CaptureTransfer {
+            copy,
+            original: conflict.item_id,
+            operation: capture.operation_id,
+        });
+    }
+    for CaptureTransferEdit {
+        copy,
+        original,
+        expected,
+        copy_target,
+        winner,
+        alias,
+        pre_transfer_version,
+        operation,
+    } in edits
+    {
+        // The physical file becomes the preserved copy at the contested
+        // item's current location and moves to the conflict name; the winner
+        // is materialized at the vacated path afterwards.
+        let mut physical = expected.clone();
+        physical.item_id = copy;
+        let preserved_version = expected
+            .content_version_id
+            .map(|version| version.as_bytes().to_vec())
+            .unwrap_or_default();
+        physical.content_version_id = pre_transfer_version;
+        additions.push(CoreAction {
+            // The exact identity `stabilize_recovered_action_ids` derives for
+            // this transfer's recovery rebuild: one durable rename row, reused
+            // across the initial move and any recovery.
+            action_id: ActionId::from_uuid(uuid::Uuid::new_v5(
+                plan.workspace_id.as_uuid(),
+                &[
+                    operation.as_bytes().as_slice(),
+                    copy.as_bytes().as_slice(),
+                    b"rename",
+                    preserved_version.as_slice(),
+                ]
+                .concat(),
+            ))
+            .map_err(|_| PlanError::UnsupportedFormat)?,
+            item_id: copy,
+            action: CoreActionKind::Rename,
+            expected: Some(physical),
+            target: Some(copy_target),
+            local_alias: None,
+        });
+        additions.push(CoreAction {
+            action_id: ActionId::new(),
+            item_id: original,
+            action: CoreActionKind::CreatePlaceholder,
+            expected: None,
+            target: Some(winner),
+            local_alias: alias,
+        });
+    }
+    removals.sort_unstable();
+    removals.dedup();
+    for index in removals.into_iter().rev() {
+        plan.local_actions.remove(index);
+    }
+    plan.local_actions.extend(additions);
+    Ok(transfers)
+}
+
+/// Resolves the actual inline identity a physical capture transfer carried
+/// before its rename. The durable conflict binds the original item to the
+/// preserved copy named by the action; the capture's sealed base supplies its
+/// unchanged pre-transfer version. This remains available after the winner's
+/// create-target registry row replaces the original item's current version.
+pub(crate) async fn capture_transfer_identity(
+    state: &AccountStore,
+    connection: ConnectionId,
+    action: &LocalAction,
+) -> Result<Option<(ItemId, VersionId)>, PlanError> {
+    if action.kind != hfdrive_state::LocalActionKind::Rename {
+        return Ok(None);
+    }
+    let (Some(old_version), Some(new_version)) = (action.old_version, action.new_version) else {
+        return Ok(None);
+    };
+    let conflicts = state.list_conflicts(connection).await?;
+    for entry in state.list_active_outbox(connection, u32::MAX).await? {
+        // The durable rename itself proves the capture transfer was admitted;
+        // identity recovery does not need to re-prove its object binding.
+        let Ok(intent) = parse_intent(&entry) else {
+            continue;
+        };
+        let Some(content) = intent.pending_content() else {
+            continue;
+        };
+        if VersionId::from_uuid(content.version_id).ok() != Some(new_version) {
+            continue;
+        }
+        let original = intent.item_id();
+        let base_version = capture_pre_transfer_version(&entry, original, new_version)?;
+        if base_version != Some(old_version) {
+            continue;
+        }
+        for conflict in conflicts
+            .iter()
+            .filter(|conflict| conflict.item_id == original)
+        {
+            let Some(copy) = conflict
+                .revisions_json
+                .get("preserved_item_id")
+                .and_then(|value| value.as_str())
+                .and_then(|value| value.parse::<ItemId>().ok())
+            else {
+                continue;
+            };
+            if Some(copy) == action.item_id {
+                return Ok(Some((original, old_version)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The durable update half of a combined rename/content transition. Its ID is
@@ -1649,6 +2077,127 @@ mod tests {
             )
             .is_empty(),
             "an unavailable source without verified deletion stays blocked"
+        );
+    }
+
+    #[test]
+    fn local_child_capture_and_move_precede_former_parent_deletion() {
+        use crate::sync::outbox::PendingContent;
+        use hfdrive_core::ids::{UploadId, VersionId};
+        use hfdrive_core::storage::{ObjectRef, PayloadKey, XetFileId};
+
+        let connection_id = ConnectionId::new();
+        let root_id = ItemId::new();
+        let former_parent = ItemId::new();
+        let child = ItemId::new();
+        let revision = OperationId::new();
+        let root = dir_state(root_id, None, "");
+        let former = dir_state(former_parent, Some(root_id), "former");
+        let base_child = ItemState::from_record(
+            &ItemRecord {
+                item_id: child,
+                parent_id: Some(former_parent),
+                name: "child.txt".to_owned(),
+                kind: format::ItemKind::File,
+                item_revision: revision,
+                content_version_id: Some(VersionId::new()),
+                deleted: false,
+                content_operation: revision,
+                location_operation: revision,
+                deletion_operation: None,
+            },
+            Some(Sha256Digest::of(b"before")),
+            Some(6),
+        )
+        .unwrap();
+        // The peer moved the child out remotely. Local dependency ordering
+        // must still use the sealed base, where the delete's target is its
+        // former parent, rather than losing that dependency to the peer move.
+        let peer_moved = ItemState {
+            parent_id: Some(root_id),
+            name: "peer-moved.txt".to_owned(),
+            ..base_child.clone()
+        };
+        let base = CatalogView::new(vec![root.clone(), former.clone(), base_child]).unwrap();
+        let remote = CatalogView::new(vec![root, former, peer_moved]).unwrap();
+        let entry = |intent: SyncIntent, generation, object_ref| OutboxEntry {
+            connection_id,
+            operation_id: OperationId::new(),
+            item_id: Some(intent.item_id()),
+            base_commit: None,
+            base_json: None,
+            observed_generation: generation,
+            intent_json: serde_json::to_value(&intent).unwrap(),
+            state: OutboxState::PayloadReady,
+            snapshot_id: None,
+            object_ref,
+            candidate_commit: None,
+            candidate_head_json: None,
+            expected_etag: None,
+            retry_class: hfdrive_state::RetryClass::None,
+            next_attempt_at_ms: None,
+        };
+        let object = ObjectRef {
+            key: PayloadKey::new(UploadId::new()),
+            sha256: Sha256Digest::of(b"parked"),
+            size: 6,
+            xet_file_id: XetFileId::new("cd".repeat(32)).unwrap(),
+        };
+        // Deliberately present the most dangerous observed order: the child
+        // move, then its former parent's deletion, then the older capture.
+        let moved = entry(
+            SyncIntent::Move {
+                item_id: *child.as_uuid(),
+                parent_id: *root_id.as_uuid(),
+                name: "local-moved.txt".to_owned(),
+            },
+            3,
+            None,
+        );
+        let move_operation = moved.operation_id;
+        let deleted = entry(
+            SyncIntent::Delete {
+                item_id: *former_parent.as_uuid(),
+            },
+            2,
+            None,
+        );
+        let delete_operation = deleted.operation_id;
+        let captured = entry(
+            SyncIntent::Content {
+                item_id: *child.as_uuid(),
+                content: PendingContent {
+                    upload_id: *UploadId::new().as_uuid(),
+                    version_id: *VersionId::new().as_uuid(),
+                    modified_at: "2026-12-07T00:00:00Z".to_owned(),
+                },
+            },
+            1,
+            Some(object),
+        );
+        let capture_operation = captured.operation_id;
+
+        let intents = build_local_intents(&[moved, deleted, captured], &base, &remote);
+        let position = |operation| {
+            intents
+                .iter()
+                .position(|intent| intent.operation_id == operation)
+                .unwrap()
+        };
+        let capture = position(capture_operation);
+        let relocation = position(move_operation);
+        let deletion = position(delete_operation);
+        assert!(
+            capture < relocation,
+            "the older capture applies before the child's newer move"
+        );
+        assert!(
+            relocation < deletion,
+            "the child moves out before its former parent is deleted"
+        );
+        assert!(
+            capture < deletion,
+            "the parked child capture is not tombstoned before it applies"
         );
     }
 
@@ -3889,5 +4438,374 @@ mod tests {
             resolve_version_body(workspace, requested, wrong_workspace).await,
             Err(RemoteError::InvalidResponse)
         ));
+    }
+
+    /// A mixed batch can list a stale capture after the current one (equal
+    /// timestamps fall back to the operation id). The merged local state must
+    /// still carry the newer capture's payload: an older capture can never
+    /// republish over the content that superseded it.
+    #[test]
+    fn stale_generation_capture_never_applies_over_the_newer_one() {
+        use crate::sync::outbox::PendingContent;
+        use hfdrive_core::ids::{UploadId, VersionId};
+        use hfdrive_core::storage::{ObjectRef, PayloadKey, XetFileId};
+
+        let connection_id = ConnectionId::new();
+        let root_id = ItemId::new();
+        let item_id = ItemId::new();
+        let revision = OperationId::new();
+        let base_version = VersionId::new();
+        let record =
+            |item: ItemId, parent: Option<ItemId>, name: &str, version: Option<VersionId>| {
+                ItemState::from_record(
+                    &ItemRecord {
+                        item_id: item,
+                        parent_id: parent,
+                        name: name.to_owned(),
+                        kind: format::ItemKind::File,
+                        item_revision: revision,
+                        content_version_id: version,
+                        deleted: false,
+                        content_operation: revision,
+                        location_operation: revision,
+                        deletion_operation: None,
+                    },
+                    version.map(|_| Sha256Digest::of(b"base")),
+                    version.map(|_| 4),
+                )
+                .unwrap()
+            };
+        let root = ItemState::from_record(
+            &ItemRecord {
+                item_id: root_id,
+                parent_id: None,
+                name: String::new(),
+                kind: format::ItemKind::Directory,
+                item_revision: revision,
+                content_version_id: None,
+                deleted: false,
+                content_operation: revision,
+                location_operation: revision,
+                deletion_operation: None,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let base = CatalogView::new(vec![
+            root,
+            record(item_id, Some(root_id), "same.txt", Some(base_version)),
+        ])
+        .unwrap();
+        let capture = |generation: u64, operation: OperationId, bytes: &'static [u8]| {
+            let pending = PendingContent {
+                upload_id: *UploadId::new().as_uuid(),
+                version_id: *VersionId::new().as_uuid(),
+                modified_at: "2026-12-03T22:10:00Z".to_owned(),
+            };
+            OutboxEntry {
+                connection_id,
+                operation_id: operation,
+                item_id: Some(item_id),
+                base_commit: None,
+                base_json: None,
+                observed_generation: generation,
+                intent_json: serde_json::to_value(&SyncIntent::Content {
+                    item_id: *item_id.as_uuid(),
+                    content: pending,
+                })
+                .unwrap(),
+                state: OutboxState::PayloadReady,
+                snapshot_id: None,
+                object_ref: Some(ObjectRef {
+                    key: PayloadKey::new(UploadId::new()),
+                    sha256: Sha256Digest::of(bytes),
+                    size: bytes.len() as u64,
+                    xet_file_id: XetFileId::new("ab".repeat(32)).unwrap(),
+                }),
+                candidate_commit: None,
+                candidate_head_json: None,
+                expected_etag: None,
+                retry_class: hfdrive_state::RetryClass::None,
+                next_attempt_at_ms: None,
+            }
+        };
+        let stale_operation = OperationId::new();
+        let fresh_operation = OperationId::new();
+        // The mixed batch lists the stale capture last.
+        let entries = vec![
+            capture(2, fresh_operation, b"fresh"),
+            capture(1, stale_operation, b"stale"),
+        ];
+        let intents = build_local_intents(&entries, &base, &base);
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| (intent.operation_id, intent.observed_generation))
+                .collect::<Vec<_>>(),
+            vec![(stale_operation, 1), (fresh_operation, 2)],
+            "the newer generation always applies last"
+        );
+    }
+
+    #[test]
+    fn delete_free_sibling_order_skips_ancestry_walks() {
+        let root_id = ItemId::new();
+        let connection_id = ConnectionId::new();
+        let mut records = vec![dir_state(root_id, None, "")];
+        let mut entries = Vec::new();
+        // This scale used to force every sibling's walk to rescan the whole
+        // intent list once more at the root. With no deletes there are no
+        // namespace dependencies to discover, so the pass is linear in the
+        // actual intents and retains their stable order.
+        for index in 0..4096 {
+            let item = ItemId::new();
+            let revision = OperationId::new();
+            records.push(
+                ItemState::from_record(
+                    &ItemRecord {
+                        item_id: item,
+                        parent_id: Some(root_id),
+                        name: format!("before-{index}.txt"),
+                        kind: format::ItemKind::File,
+                        item_revision: revision,
+                        content_version_id: Some(VersionId::new()),
+                        deleted: false,
+                        content_operation: revision,
+                        location_operation: revision,
+                        deletion_operation: None,
+                    },
+                    Some(Sha256Digest::of(index.to_string().as_bytes())),
+                    Some(1),
+                )
+                .unwrap(),
+            );
+            entries.push(OutboxEntry {
+                connection_id,
+                operation_id: revision,
+                item_id: Some(item),
+                base_commit: None,
+                base_json: None,
+                observed_generation: 1,
+                intent_json: serde_json::to_value(&SyncIntent::Move {
+                    item_id: *item.as_uuid(),
+                    parent_id: *root_id.as_uuid(),
+                    name: format!("after-{index}.txt"),
+                })
+                .unwrap(),
+                state: OutboxState::PayloadReady,
+                snapshot_id: None,
+                object_ref: None,
+                candidate_commit: None,
+                candidate_head_json: None,
+                expected_etag: None,
+                retry_class: hfdrive_state::RetryClass::None,
+                next_attempt_at_ms: None,
+            });
+        }
+        let view = CatalogView::new(records).unwrap();
+        let ordered = build_local_intents(&entries, &view, &view);
+        assert_eq!(ordered.len(), entries.len());
+        assert!(
+            ordered
+                .iter()
+                .zip(&entries)
+                .all(|(intent, entry)| intent.operation_id == entry.operation_id),
+            "skipping deletion-only walks never changes sibling ordering"
+        );
+    }
+
+    /// The capture transfer is admitted only for a **captured** local content
+    /// operation whose bound payload is exactly the resident claim — planned
+    /// states are not disk, so an enqueue-only command keeps core's normal
+    /// materialization — and its move keeps the deterministic identity the
+    /// recovery path derives, so both paths share one durable rename row.
+    #[test]
+    fn capture_transfer_requires_a_captured_operation_and_a_deterministic_id() {
+        use crate::sync::outbox::PendingContent;
+        use hfdrive_core::ids::{ConflictId, UploadId};
+        use hfdrive_core::storage::{ObjectRef, PayloadKey, XetFileId};
+
+        let workspace = WorkspaceId::new();
+        let connection_id = ConnectionId::new();
+        let root_id = ItemId::new();
+        let item = ItemId::new();
+        let copy = ItemId::new();
+        let revision = OperationId::new();
+        let capture_operation = OperationId::new();
+        let version = VersionId::new();
+        let base_version = VersionId::new();
+        let bytes: &'static [u8] = b"capture";
+        let state = |item_id: ItemId,
+                     name: &str,
+                     version: Option<VersionId>,
+                     bytes: Option<&'static [u8]>| {
+            ItemState::from_record(
+                &ItemRecord {
+                    item_id,
+                    parent_id: Some(root_id),
+                    name: name.to_owned(),
+                    kind: format::ItemKind::File,
+                    item_revision: revision,
+                    content_version_id: version,
+                    deleted: false,
+                    content_operation: revision,
+                    location_operation: revision,
+                    deletion_operation: None,
+                },
+                bytes.map(Sha256Digest::of),
+                bytes.map(|payload| payload.len() as u64),
+            )
+            .unwrap()
+        };
+        let expected = state(item, "same.txt", Some(version), Some(bytes));
+        let copy_target = state(
+            copy,
+            "same (conflict 01234567).txt",
+            Some(version),
+            Some(bytes),
+        );
+        let winner = state(item, "same.txt", Some(VersionId::new()), Some(b"peer"));
+        let mut plan = ReconcilePlan {
+            workspace_id: workspace,
+            mode: ReconcileMode::Writable,
+            remote_ops: Vec::new(),
+            versions: Vec::new(),
+            changes: Vec::new(),
+            operation_ids: Vec::new(),
+            local_actions: vec![
+                CoreAction {
+                    action_id: ActionId::new(),
+                    item_id: item,
+                    action: CoreActionKind::UpdatePlaceholder,
+                    expected: Some(expected.clone()),
+                    target: Some(winner),
+                    local_alias: None,
+                },
+                CoreAction {
+                    action_id: ActionId::new(),
+                    item_id: copy,
+                    action: CoreActionKind::CreatePlaceholder,
+                    expected: None,
+                    target: Some(copy_target),
+                    local_alias: None,
+                },
+            ],
+            conflicts: vec![CoreConflict {
+                conflict_id: ConflictId::new(),
+                kind: hfdrive_core::reconcile::ConflictKind::ContentDivergence,
+                item_id: item,
+                competing_operations: vec![capture_operation],
+                sides: Vec::new(),
+                outcome: CoreConflictOutcome::KeepBoth,
+                preserved_item_id: Some(copy),
+                preserved_version_id: Some(version),
+                preserved_name: None,
+                preserved_parent_id: None,
+            }],
+            aliases: Vec::new(),
+            intents: Vec::new(),
+        };
+        // Without a captured operation (an enqueue-only Restore/Resolve whose
+        // planned state is not disk) the pair keeps core's materialization.
+        assert!(transfer_losing_captures(&mut plan, &[]).unwrap().is_empty());
+        assert!(
+            plan.local_actions
+                .iter()
+                .any(|action| action.action == CoreActionKind::UpdatePlaceholder)
+        );
+        // The captured content operation with exactly the resident payload
+        // transfers, and its move is the deterministic recovery identity.
+        let capture = OutboxEntry {
+            connection_id,
+            operation_id: capture_operation,
+            item_id: Some(item),
+            base_commit: None,
+            base_json: Some(
+                String::from_utf8(
+                    format::to_item_record_bytes(&ItemRecord {
+                        item_id: item,
+                        parent_id: Some(root_id),
+                        name: "same.txt".to_owned(),
+                        kind: format::ItemKind::File,
+                        item_revision: revision,
+                        content_version_id: Some(base_version),
+                        deleted: false,
+                        content_operation: revision,
+                        location_operation: revision,
+                        deletion_operation: None,
+                    })
+                    .unwrap(),
+                )
+                .unwrap(),
+            ),
+            observed_generation: 1,
+            intent_json: serde_json::to_value(&SyncIntent::Content {
+                item_id: *item.as_uuid(),
+                content: PendingContent {
+                    upload_id: *UploadId::new().as_uuid(),
+                    version_id: *version.as_uuid(),
+                    modified_at: "2026-12-03T22:10:00Z".to_owned(),
+                },
+            })
+            .unwrap(),
+            state: OutboxState::PayloadReady,
+            snapshot_id: None,
+            object_ref: Some(ObjectRef {
+                key: PayloadKey::new(UploadId::new()),
+                sha256: Sha256Digest::of(bytes),
+                size: bytes.len() as u64,
+                xet_file_id: XetFileId::new("ab".repeat(32)).unwrap(),
+            }),
+            candidate_commit: None,
+            candidate_head_json: None,
+            expected_etag: None,
+            retry_class: hfdrive_state::RetryClass::None,
+            next_attempt_at_ms: None,
+        };
+        let transfers = transfer_losing_captures(&mut plan, &[capture]).unwrap();
+        assert_eq!(transfers.len(), 1);
+        assert!(
+            !plan
+                .local_actions
+                .iter()
+                .any(|action| action.action == CoreActionKind::UpdatePlaceholder)
+        );
+        let rename = plan
+            .local_actions
+            .iter()
+            .find(|action| action.action == CoreActionKind::Rename)
+            .unwrap();
+        let expected_id = ActionId::from_uuid(uuid::Uuid::new_v5(
+            workspace.as_uuid(),
+            &[
+                capture_operation.as_bytes().as_slice(),
+                copy.as_bytes().as_slice(),
+                b"rename",
+                version.as_bytes().as_slice(),
+            ]
+            .concat(),
+        ))
+        .unwrap();
+        assert_eq!(
+            rename.action_id, expected_id,
+            "the initial transfer and the recovery rebuild share one durable rename row"
+        );
+        assert_eq!(
+            rename
+                .expected
+                .as_ref()
+                .and_then(|expected| expected.content_version_id),
+            Some(base_version),
+            "the durable old identity is the edited placeholder's actual inline base version"
+        );
+        assert_eq!(
+            rename
+                .target
+                .as_ref()
+                .and_then(|target| target.content_version_id),
+            Some(version),
+            "only the post-transfer target advances to the captured copy version"
+        );
     }
 }

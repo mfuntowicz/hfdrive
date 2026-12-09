@@ -61,7 +61,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use hfdrive_core::ids::{ConnectionId, ItemId, VersionId, WorkspaceId};
 use hfdrive_core::storage::ByteRange;
-use hfdrive_windows::cfapi::CfConnection;
 use hfdrive_windows::cfapi::events::{
     CancelTarget, CompletionEvent, DeleteNotification, FetchFailure, FetchRequest,
     PlaceholdersRequest, RenameNotification, TransferStatus,
@@ -69,6 +68,7 @@ use hfdrive_windows::cfapi::events::{
 use hfdrive_windows::cfapi::identity::PlaceholderIdentity;
 use hfdrive_windows::cfapi::ops::{MetadataSpec, PlaceholderCreate, PlaceholderRequestOutcome};
 use hfdrive_windows::cfapi::transfers::{TransferChunk, TransferCompletion, plan_chunks};
+use hfdrive_windows::cfapi::{CfConnection, SyncProviderStatus};
 use hfdrive_windows::filesystem::WatchAction;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -102,6 +102,13 @@ pub trait PumpHost<R: RemoteOps>: Send + Sync + 'static {
     /// accepted fetch/population request and holds it until that request's
     /// terminal outcome.
     fn activity(&self) -> &ActivityRegistry;
+    /// Current runtime health used to report provider activity to Explorer.
+    fn health_watch(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::sync::controller::ConnectionHealth>;
+    /// The local sync root and its per-connection status document.
+    fn root(&self) -> &std::path::Path;
+    fn status_file_path(&self) -> std::path::PathBuf;
     /// The connection identity (scheduler fairness key).
     fn connection_id(&self) -> ConnectionId;
     /// The connection's workspace (placeholder identity validation).
@@ -137,7 +144,6 @@ pub trait PumpHost<R: RemoteOps>: Send + Sync + 'static {
 /// Outcome of one pump run: the shutdown's connection result plus any
 /// abnormal worker termination. Both are reported; a disconnect failure is
 /// never hidden behind a clean `Ok`.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PumpOutcome {
     /// `Ok(())` when the final owner's [`CfConnection::shutdown`] disconnected
     /// the sync root. `Err(code)` when `CfDisconnectSyncRoot` failed
@@ -147,6 +153,20 @@ pub struct PumpOutcome {
     /// True when a request worker terminated abnormally. Its guard still
     /// completed that request truthfully on the way out.
     pub worker_panicked: bool,
+    /// The still-connected native handle after a failed disconnect. The pump
+    /// task is finished, but the engine can retry this exact handle.
+    pub retry: Option<CfConnection>,
+}
+
+impl std::fmt::Debug for PumpOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PumpOutcome")
+            .field("disconnect", &self.disconnect)
+            .field("worker_panicked", &self.worker_panicked)
+            .field("retry", &self.retry.is_some())
+            .finish()
+    }
 }
 
 impl PumpOutcome {
@@ -154,6 +174,131 @@ impl PumpOutcome {
     /// and the sync root disconnected successfully.
     pub fn is_clean(&self) -> bool {
         self.disconnect.is_ok() && !self.worker_panicked
+    }
+}
+
+/// Maps durable runtime health to the activity Explorer displays. Pending
+/// evidence is never reported as idle, and a failure is never hidden by work
+/// that happens to continue in the background.
+fn status_for_health(health: &crate::sync::controller::ConnectionHealth) -> SyncProviderStatus {
+    use crate::remote_watch::WatchIssue;
+    use crate::sync::controller::{HealthError, WatchFailure};
+
+    let discovery_starting = matches!(
+        &health.last_error,
+        Some(HealthError::LocalDiscovery(message))
+            if message == "Local filesystem discovery is starting"
+    );
+    let failed = health.local_error.is_some()
+        || health.conflict_files > 0
+        || matches!(health.last_error, Some(HealthError::Work(_)))
+        || (matches!(health.last_error, Some(HealthError::LocalDiscovery(_)))
+            && !discovery_starting);
+    if failed {
+        SyncProviderStatus::Error
+    } else if let Some(failure) = health.watch_error {
+        match failure {
+            WatchFailure::Persistence
+            | WatchFailure::Stream(WatchIssue::AuthRequired | WatchIssue::PermissionDenied) => {
+                SyncProviderStatus::Error
+            }
+            WatchFailure::Stream(_) => SyncProviderStatus::ConnectivityLost,
+        }
+    } else if health.paused {
+        if health.pending_files > 0 || health.dirty_files > 0 || health.ordinary_incomplete {
+            SyncProviderStatus::PausedPending
+        } else {
+            SyncProviderStatus::Paused
+        }
+    } else if health.pending_files > 0 || health.dirty_files > 0 {
+        SyncProviderStatus::SyncIncremental
+    } else if discovery_starting {
+        SyncProviderStatus::PopulateNamespace
+    } else if health.ordinary_incomplete {
+        SyncProviderStatus::SyncFull
+    } else if health.ordinary_current {
+        SyncProviderStatus::Idle
+    } else {
+        SyncProviderStatus::PopulateNamespace
+    }
+}
+
+fn status_name(status: SyncProviderStatus) -> &'static str {
+    match status {
+        SyncProviderStatus::Disconnected => "disconnected",
+        SyncProviderStatus::Idle => "idle",
+        SyncProviderStatus::Paused => "paused",
+        SyncProviderStatus::PausedPending => "paused",
+        SyncProviderStatus::PopulateNamespace => "populate_namespace",
+        SyncProviderStatus::PopulateMetadata => "populate_metadata",
+        SyncProviderStatus::PopulateContent => "populate_content",
+        SyncProviderStatus::SyncIncremental => "sync_incremental",
+        SyncProviderStatus::SyncFull => "sync_full",
+        SyncProviderStatus::ConnectivityLost => "connectivity_lost",
+        SyncProviderStatus::Error => "error",
+    }
+}
+
+pub(crate) fn write_status_file(
+    path: &std::path::Path,
+    root: &std::path::Path,
+    status: SyncProviderStatus,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "status path has no parent",
+        )
+    })?;
+    std::fs::create_dir_all(directory)?;
+    let document = serde_json::json!({
+        "format": 1,
+        "root_path": root.to_string_lossy(),
+        "status": status_name(status),
+        "updated_at_ms": now_unix_ms(),
+    });
+    let bytes = serde_json::to_vec(&document)?;
+    let temporary = path.with_extension("tmp");
+    let mut file = std::fs::File::create(&temporary)?;
+    use std::io::Write as _;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    hfdrive_windows::filesystem::replace_file(&temporary, path)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    Ok(())
+}
+
+fn report_provider_status(
+    connection: &CfConnection,
+    health: &crate::sync::controller::ConnectionHealth,
+    root: &std::path::Path,
+    status_path: &std::path::Path,
+    force_file: bool,
+    last_native_status: &mut Option<SyncProviderStatus>,
+    last_file_status: &mut Option<SyncProviderStatus>,
+) {
+    let status = status_for_health(health);
+    if *last_native_status != Some(status) {
+        match connection.update_sync_provider_status(status) {
+            Ok(()) => *last_native_status = Some(status),
+            Err(error) => {
+                // Explorer status is advisory only. Synchronization and
+                // callback ownership continue unchanged when the shell
+                // rejects an update; the heartbeat retries it.
+                tracing::debug!(%error, "could not update Explorer provider status");
+                *last_native_status = None;
+            }
+        }
+    }
+    if force_file || *last_file_status != Some(status) {
+        match write_status_file(status_path, root, status) {
+            Ok(()) => *last_file_status = Some(status),
+            Err(error) => {
+                tracing::debug!(%error, "could not publish Explorer status document");
+                *last_file_status = None;
+            }
+        }
     }
 }
 
@@ -170,6 +315,19 @@ pub async fn run_pump<R: RemoteOps, H: PumpHost<R>>(
     cancel: CancellationToken,
 ) -> PumpOutcome {
     let connection = Arc::new(connection);
+    let mut health = host.health_watch();
+    let status_path = host.status_file_path();
+    let mut last_native_status = None;
+    let mut last_file_status = None;
+    report_provider_status(
+        &connection,
+        &health.borrow(),
+        host.root(),
+        &status_path,
+        false,
+        &mut last_native_status,
+        &mut last_file_status,
+    );
     let hfdrive_windows::cfapi::ProviderStreams {
         mut fetch,
         mut fetch_placeholders,
@@ -180,9 +338,37 @@ pub async fn run_pump<R: RemoteOps, H: PumpHost<R>>(
     } = streams;
     let mut inflight: JoinSet<()> = JoinSet::new();
     let mut worker_panicked = false;
+    let mut status_heartbeat = tokio::time::interval(std::time::Duration::from_secs(5));
+    status_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
+            changed = health.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                report_provider_status(
+                    &connection,
+                    &health.borrow_and_update(),
+                    host.root(),
+                    &status_path,
+                    false,
+                    &mut last_native_status,
+                    &mut last_file_status,
+                );
+            }
+            _ = status_heartbeat.tick() => {
+                let current = health.borrow();
+                report_provider_status(
+                    &connection,
+                    &current,
+                    host.root(),
+                    &status_path,
+                    true,
+                    &mut last_native_status,
+                    &mut last_file_status,
+                );
+            }
             result = inflight.join_next(), if !inflight.is_empty() => {
                 // A fetch worker that panicked already failed its request
                 // truthfully from its own guard on the way out; record the
@@ -292,23 +478,35 @@ pub async fn run_pump<R: RemoteOps, H: PumpHost<R>>(
     // `try_unwrap` proves it before the single disconnect. If a stale owner
     // were ever present, never fall back to the best-effort `Drop` disconnect
     // that would hide `CfDisconnectSyncRoot` failures — surface the anomaly.
-    let connection = match Arc::try_unwrap(connection) {
+    let mut connection = match Arc::try_unwrap(connection) {
         Ok(connection) => connection,
         Err(connection) => {
             tracing::error!("pump connection owner leaked; refusing best-effort disconnect");
             drop(connection);
+            let _ = write_status_file(&status_path, host.root(), SyncProviderStatus::Error);
             return PumpOutcome {
                 disconnect: Err(u32::MAX),
                 worker_panicked,
+                retry: None,
             };
         }
     };
-    // Exactly one disconnect, whatever the workers did; its result is the
-    // outcome, never swallowed.
-    let disconnect = match connection.shutdown() {
-        Ok(()) => Ok(()),
+    // Exactly one attempt per drain, whatever the workers did. Failure
+    // returns the still-connected handle so a later engine drain can retry
+    // instead of treating a consumed pump as proof of retirement.
+    // Native provider status lives only as long as the connection, so publish
+    // the terminal state before tearing it down. The JSON document is written
+    // after the native result is known.
+    let _ = connection.update_sync_provider_status(SyncProviderStatus::Disconnected);
+    let disconnect = match connection.disconnect() {
+        Ok(()) => {
+            let _ = write_status_file(&status_path, host.root(), SyncProviderStatus::Disconnected);
+            Ok(())
+        }
         Err(error) => {
             tracing::warn!(%error, "sync root disconnect failed");
+            let _ = connection.update_sync_provider_status(SyncProviderStatus::Error);
+            let _ = write_status_file(&status_path, host.root(), SyncProviderStatus::Error);
             match error {
                 hfdrive_windows::cfapi::CfError::Win32 { code, .. } => Err(code),
                 _ => Err(u32::MAX),
@@ -316,6 +514,7 @@ pub async fn run_pump<R: RemoteOps, H: PumpHost<R>>(
         }
     };
     PumpOutcome {
+        retry: disconnect.is_err().then_some(connection),
         disconnect,
         worker_panicked,
     }
@@ -981,17 +1180,15 @@ async fn handle_delete<R: RemoteOps, H: PumpHost<R>>(
         .filter(|component| !component.as_os_str().is_empty())
         .map(|component| component.as_os_str().to_string_lossy().into_owned())
         .collect();
-    if let Some(item_id) = host.resolve(&components).await {
-        if host.is_dirty(item_id).await
-            && host
-                .preserve_dirty(std::path::Path::new(&normalized_path))
-                .await
-                .is_err()
-        {
-            let _ =
-                connection.ack_delete(ack, TransferStatus::Failed(FetchFailure::ResourceExhausted));
-            return;
-        }
+    if let Some(item_id) = host.resolve(&components).await
+        && host.is_dirty(item_id).await
+        && host
+            .preserve_dirty(std::path::Path::new(&normalized_path))
+            .await
+            .is_err()
+    {
+        let _ = connection.ack_delete(ack, TransferStatus::Failed(FetchFailure::ResourceExhausted));
+        return;
     }
     let observed = host
         .observe(vec![RawObservation {
@@ -1129,5 +1326,128 @@ mod tests {
         let (entries, complete) = plan_population(workspace, Some("*"), children);
         assert_eq!(entries.len(), 2500, "the delivery dropped children");
         assert!(complete);
+    }
+
+    #[test]
+    fn provider_status_tracks_discovery_work_idle_and_failures() {
+        use crate::sync::controller::{ConnectionHealth, HealthError, WatchFailure};
+
+        let mut health = ConnectionHealth::default();
+        assert_eq!(
+            status_for_health(&health),
+            SyncProviderStatus::PopulateNamespace,
+            "an unobserved inventory is pending discovery, not idle"
+        );
+
+        health.ordinary_incomplete = true;
+        assert_eq!(status_for_health(&health), SyncProviderStatus::SyncFull);
+
+        health.ordinary_incomplete = false;
+        health.pending_files = 1;
+        assert_eq!(
+            status_for_health(&health),
+            SyncProviderStatus::SyncIncremental
+        );
+        health.pending_files = 0;
+        health.dirty_files = 1;
+        assert_eq!(
+            status_for_health(&health),
+            SyncProviderStatus::SyncIncremental
+        );
+
+        health.dirty_files = 0;
+        health.ordinary_current = true;
+        assert_eq!(status_for_health(&health), SyncProviderStatus::Idle);
+
+        health.pending_files = 2;
+        health.paused = true;
+        assert_eq!(
+            status_for_health(&health),
+            SyncProviderStatus::PausedPending,
+            "paused work must not display as up to date"
+        );
+        health.pending_files = 0;
+        assert_eq!(
+            status_for_health(&health),
+            SyncProviderStatus::Paused,
+            "a paused connection with no pending work is not actively syncing"
+        );
+        health.paused = false;
+        health.last_error = Some(HealthError::InventoryIncomplete(
+            "the ordinary inventory walk is incomplete".to_owned(),
+        ));
+        health.ordinary_incomplete = true;
+        assert_eq!(
+            status_for_health(&health),
+            SyncProviderStatus::SyncFull,
+            "an incomplete walk is ongoing full synchronization, not an error"
+        );
+        health.last_error = None;
+        health.ordinary_incomplete = false;
+
+        health.watch_error = Some(WatchFailure::Stream(
+            crate::remote_watch::WatchIssue::Transport,
+        ));
+        assert_eq!(
+            status_for_health(&health),
+            SyncProviderStatus::ConnectivityLost
+        );
+        health.watch_error = Some(WatchFailure::Persistence);
+        assert_eq!(status_for_health(&health), SyncProviderStatus::Error);
+        health.watch_error = Some(WatchFailure::Stream(
+            crate::remote_watch::WatchIssue::AuthRequired,
+        ));
+        assert_eq!(status_for_health(&health), SyncProviderStatus::Error);
+        health.watch_error = Some(WatchFailure::Stream(
+            crate::remote_watch::WatchIssue::PermissionDenied,
+        ));
+        assert_eq!(status_for_health(&health), SyncProviderStatus::Error);
+        health.watch_error = Some(WatchFailure::Stream(
+            crate::remote_watch::WatchIssue::RateLimited,
+        ));
+        assert_eq!(
+            status_for_health(&health),
+            SyncProviderStatus::ConnectivityLost
+        );
+        health.watch_error = None;
+
+        health.last_error = Some(HealthError::LocalDiscovery(
+            "Local filesystem discovery is starting".to_owned(),
+        ));
+        assert_eq!(
+            status_for_health(&health),
+            SyncProviderStatus::PopulateNamespace,
+            "the startup sentinel is pending discovery, not a failure"
+        );
+        health.last_error = Some(HealthError::LocalDiscovery("scan failed".to_owned()));
+        assert_eq!(status_for_health(&health), SyncProviderStatus::Error);
+
+        health.last_error = Some(HealthError::Work("publication failed".to_owned()));
+        assert_eq!(status_for_health(&health), SyncProviderStatus::Error);
+        health.last_error = None;
+        health.conflict_files = 1;
+        assert_eq!(status_for_health(&health), SyncProviderStatus::Error);
+        health.conflict_files = 0;
+        health.local_error = Some(HealthError::LocalDiscovery("scan failed".to_owned()));
+        assert_eq!(status_for_health(&health), SyncProviderStatus::Error);
+    }
+
+    #[test]
+    fn status_file_is_atomic_and_scoped_to_connection() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sync-status").join("connection.json");
+        write_status_file(
+            &path,
+            std::path::Path::new("C:\\Users\\test\\drive"),
+            SyncProviderStatus::SyncIncremental,
+        )
+        .unwrap();
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(document["format"], 1);
+        assert_eq!(document["root_path"], "C:\\Users\\test\\drive");
+        assert_eq!(document["status"], "sync_incremental");
+        assert!(document["updated_at_ms"].as_u64().unwrap() > 0);
+        assert!(!path.with_extension("tmp").exists());
     }
 }
