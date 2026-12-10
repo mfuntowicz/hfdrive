@@ -237,11 +237,11 @@ async fn capture_local_change_inner(
     if let Some(expected) = &request.expected
         && (expected.identity.file_id != live.identity.file_id
             || expected.identity.volume_serial_number != live.identity.volume_serial_number)
-        {
-            // Atomic replacement or a different file: re-observe instead of
-            // capturing against a stale identity.
-            return Err(CaptureFailure::Retry(FsError::IdentityChanged));
-        }
+    {
+        // Atomic replacement or a different file: re-observe instead of
+        // capturing against a stale identity.
+        return Err(CaptureFailure::Retry(FsError::IdentityChanged));
+    }
     // Ownership gate: only a verified owned HFDR placeholder of this
     // connection's workspace, carrying this very item's identity, is ever
     // recaptured in place. A foreign link — junction, symlink, another
@@ -411,44 +411,44 @@ async fn capture_local_change_inner(
     if let Some(transition) = pending_transition(approved, publication)
         && let PendingTransitionOutcome::Applied { usn } =
             apply_pending_transition(&request.source, &transition, &observed)?
+    {
+        // Remember the provider's own stamp in the durable observation
+        // first: the watcher's USN comparison must never read it as a
+        // fresh local edit, even if the source moves on immediately after.
+        rebind_observation_usn(
+            state,
+            request.connection_id,
+            request.item_id,
+            transition.observed_generation(),
+            usn,
+        )
+        .await?;
+        // The transition is metadata-only: the source must still be the
+        // same object with the same bytes, now carrying the placeholder
+        // state the transition just stamped. This rebound observation —
+        // including the stamped USN — is what the coherent read binds to.
+        let rebound = query_file_state(&request.source).map_err(classify_missing)?;
+        if rebound.identity.file_id != observed.identity.file_id
+            || rebound.identity.volume_serial_number != observed.identity.volume_serial_number
+            || rebound.size != observed.size
+            || rebound.last_write_time_100ns != observed.last_write_time_100ns
+            || usn.is_some_and(|stamped| rebound.usn != Some(stamped))
         {
-            // Remember the provider's own stamp in the durable observation
-            // first: the watcher's USN comparison must never read it as a
-            // fresh local edit, even if the source moves on immediately after.
-            rebind_observation_usn(
-                state,
-                request.connection_id,
-                request.item_id,
-                transition.observed_generation(),
-                usn,
-            )
-            .await?;
-            // The transition is metadata-only: the source must still be the
-            // same object with the same bytes, now carrying the placeholder
-            // state the transition just stamped. This rebound observation —
-            // including the stamped USN — is what the coherent read binds to.
-            let rebound = query_file_state(&request.source).map_err(classify_missing)?;
-            if rebound.identity.file_id != observed.identity.file_id
-                || rebound.identity.volume_serial_number != observed.identity.volume_serial_number
-                || rebound.size != observed.size
-                || rebound.last_write_time_100ns != observed.last_write_time_100ns
-                || usn.is_some_and(|stamped| rebound.usn != Some(stamped))
-            {
-                // The file moved past our own transition: re-observe instead
-                // of binding the read to evidence that is already stale.
-                return Err(CaptureFailure::Retry(FsError::IdentityChanged));
-            }
-            observed = rebound;
-            if let PendingTransition::Convert { identity, .. } = transition {
-                // The source is our own placeholder now: the coherent read
-                // may only come from exactly this identity — a substituted
-                // plain target or another item's placeholder is refused
-                // before any byte is read.
-                expected_placeholder = Some(identity);
-                policy = PlaceholderPolicy::RecaptureBound(identity);
-            }
-            rebound_usn = usn;
+            // The file moved past our own transition: re-observe instead
+            // of binding the read to evidence that is already stale.
+            return Err(CaptureFailure::Retry(FsError::IdentityChanged));
         }
+        observed = rebound;
+        if let PendingTransition::Convert { identity, .. } = transition {
+            // The source is our own placeholder now: the coherent read
+            // may only come from exactly this identity — a substituted
+            // plain target or another item's placeholder is refused
+            // before any byte is read.
+            expected_placeholder = Some(identity);
+            policy = PlaceholderPolicy::RecaptureBound(identity);
+        }
+        rebound_usn = usn;
+    }
 
     let staging_dir = request.staging_dir.clone();
     let source = request.source.clone();
@@ -795,6 +795,15 @@ fn native_placeholder_transition(
     // here): it is captured exactly as before and left untouched.
     if !hfdrive_windows::cfapi::sync_root_registered_at_path(source).unwrap_or(false) {
         return Ok(PendingTransitionOutcome::Ordinary);
+    }
+    // Without a usable USN change journal the guarded transition below can
+    // never prove the accepted observation: its strict-USN comparison would
+    // fail forever and recapture the same file every pass. Refuse once as a
+    // user-visible blocked condition instead.
+    if observed.usn.is_none() {
+        return Err(CaptureFailure::Blocked(
+            "the volume has no usable USN change journal",
+        ));
     }
     let result = match transition {
         PendingTransition::MarkNotInSync { .. } => {

@@ -319,7 +319,9 @@ fn record_name(record: &[u8], offset: usize, length_bytes: usize) -> Option<Vec<
         return None;
     }
     let units: Vec<u16> = record[offset..offset + length_bytes]
-        .as_chunks::<2>().0.iter()
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
         .collect();
     Some(units)

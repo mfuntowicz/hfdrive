@@ -700,19 +700,21 @@ impl Provider {
         // The reviewed owner/bucket/workspace must be exactly the one the
         // remote records name; nothing is silently reassigned.
         if let Some(record) = state.binding_record()
-            && !record.covers(&setup.binding) {
-                return Err(error(
-                    wire::ProtocolErrorCode::Conflict,
-                    "The reserved namespace holds a binding record for a different bucket or workspace",
-                ));
-            }
+            && !record.covers(&setup.binding)
+        {
+            return Err(error(
+                wire::ProtocolErrorCode::Conflict,
+                "The reserved namespace holds a binding record for a different bucket or workspace",
+            ));
+        }
         if let crate::setup_namespace::WorkspaceState::Established { head, .. } = &state
-            && head.workspace_id != setup.binding.workspace_id {
-                return Err(error(
-                    wire::ProtocolErrorCode::Conflict,
-                    "The prefix holds a different managed workspace; ordinary drives are never imported or relabeled",
-                ));
-            }
+            && head.workspace_id != setup.binding.workspace_id
+        {
+            return Err(error(
+                wire::ProtocolErrorCode::Conflict,
+                "The prefix holds a different managed workspace; ordinary drives are never imported or relabeled",
+            ));
+        }
         let enable = state.enable();
         let established = reviewed_workspace_was_established(
             setup.status == SetupStatus::Connected || registration_established,

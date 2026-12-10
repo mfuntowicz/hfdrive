@@ -812,7 +812,12 @@ impl Provider {
             }
             Request::Pause(request) => match account {
                 Some(profile) => self
-                    .set_connections_paused_for_reserved(profile, request.connection_id, true, evidence)
+                    .set_connections_paused_for_reserved(
+                        profile,
+                        request.connection_id,
+                        true,
+                        evidence,
+                    )
                     .await
                     .map(|paused_connection_ids| {
                         ResponseResult::Pause(hfdrive_protocol::PauseResult {
@@ -824,7 +829,12 @@ impl Provider {
             },
             Request::Resume(request) => match account {
                 Some(profile) => self
-                    .set_connections_paused_for_reserved(profile, request.connection_id, false, evidence)
+                    .set_connections_paused_for_reserved(
+                        profile,
+                        request.connection_id,
+                        false,
+                        evidence,
+                    )
                     .await
                     .map(|resumed_connection_ids| {
                         ResponseResult::Resume(hfdrive_protocol::ResumeResult {

@@ -47,6 +47,40 @@ public sealed class TypedSerializationTests
     }
 
     [Fact]
+    public void Connect_Request_Carries_Review_And_Public_History_Consent()
+    {
+        var request = new ConnectRequest
+        {
+            OperationId = Guid.Parse("11111111-1111-4111-8111-111111111111"),
+            PreviewId = Guid.Parse("99999999-9999-4999-8999-999999999999"),
+            AcceptPublicHistory = true,
+            AcceptReview = true,
+        };
+        var text = Encoding.UTF8.GetString(ProtocolJson.SerializeCanonical(request));
+        Assert.Contains("\"accept_public_history\":true", text, StringComparison.Ordinal);
+        Assert.Contains("\"accept_review\":true", text, StringComparison.Ordinal);
+
+        var parsed = ProtocolJson.Deserialize<ConnectRequest>(Encoding.UTF8.GetBytes(text));
+        Assert.True(parsed.AcceptPublicHistory);
+        Assert.True(parsed.AcceptReview);
+
+        // Both consent flags are explicit on the wire, including when declined.
+        var declined = request with { AcceptPublicHistory = false, AcceptReview = false };
+        text = Encoding.UTF8.GetString(ProtocolJson.SerializeCanonical(declined));
+        Assert.Contains("\"accept_public_history\":false", text, StringComparison.Ordinal);
+        Assert.Contains("\"accept_review\":false", text, StringComparison.Ordinal);
+        Assert.False(ProtocolJson.Deserialize<ConnectRequest>(Encoding.UTF8.GetBytes(text)).AcceptReview);
+    }
+
+    [Fact]
+    public void Connect_Request_Accept_Review_Is_Optional_And_Defaults_To_False()
+    {
+        const string text = "{\"operation_id\":\"11111111-1111-4111-8111-111111111111\",\"preview_id\":\"99999999-9999-4999-8999-999999999999\",\"accept_public_history\":true}";
+        var parsed = ProtocolJson.Deserialize<ConnectRequest>(Encoding.UTF8.GetBytes(text));
+        Assert.False(parsed.AcceptReview);
+    }
+
+    [Fact]
     public void Activity_Progress_Splits_Durable_Completion_From_The_Send_Estimate()
     {
         var record = new ActivityRecord

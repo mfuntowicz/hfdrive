@@ -86,6 +86,12 @@ pub(crate) struct OrdinaryOverlay {
     /// suppressed cleanup targets, objects changed under an import). They
     /// stay pending and are never claimed current.
     pub drift: usize,
+    /// The exact manual Hub actions still outstanding on this device's local
+    /// path-agreement rows (each counted row's recorded pending transition
+    /// carries its exact manual action). This is durable row state, not this
+    /// pass's accounting: it persists across rounds and read-only passes, and
+    /// falls only when an observed removal settles the row's transition.
+    pub manual: usize,
     /// Paths whose latest agreement item/version disagrees with the catalog
     /// this round planned against: their writes wait for a refreshed round
     /// and are never authorized by a guard captured against stale evidence.
@@ -1222,13 +1228,52 @@ async fn local_agreement_rows(
     Ok(rows)
 }
 
+/// The exact manual Hub actions still outstanding in this device's local
+/// path-agreement rows: every mirrored record whose pending transition
+/// carries its exact manual action. Counting the durable rows — never this
+/// pass's fresh requests — keeps the count meaningful on every round and on
+/// read-only connections.
+pub(crate) async fn manual_action_rows(
+    state: &hfdrive_state::AccountStore,
+    connection: hfdrive_core::ids::ConnectionId,
+) -> Result<usize, OrdinaryError> {
+    let mut manual = 0;
+    for row in local_agreement_rows(state, connection).await?.values() {
+        if ordinary_agreement::decode_work(row)?
+            .record
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.manual_action.is_some())
+        {
+            manual += 1;
+        }
+    }
+    Ok(manual)
+}
+
 /// Runs one ordinary pass over the remote bucket tree and the per-path
-/// agreements, importing verified ordinary deltas into the planned overlay.
+/// agreements, importing verified ordinary deltas into the planned overlay,
+/// and reports the outstanding exact manual Hub actions of the durable rows.
 ///
 /// Read-only connections observe only: no import, no shared agreement-record
 /// write and no ordinary write ever runs, and unabsorbed drift stays pending.
 /// The local mirror only carries this device's own recorded evidence forward.
 pub(crate) async fn collect_ordinary<R: RemoteOps>(
+    ctx: &OrdinaryContext<'_, R>,
+    committed: &CatalogView,
+) -> Result<OrdinaryOverlay, OrdinaryError> {
+    // The pass is boxed: `run_round` already embeds a very large async state
+    // machine in the caller's stack, and keeping this pass inline as well has
+    // overflowed a test thread's stack in debug builds.
+    let mut overlay = Box::pin(collect_ordinary_pass(ctx, committed)).await?;
+    // The manual count is durable row state read after the pass settled its
+    // decisions, so an observed removal drops its count in the round that
+    // settles it and an inventory failure never hides outstanding actions.
+    overlay.manual = manual_action_rows(ctx.state, ctx.connection).await?;
+    Ok(overlay)
+}
+
+async fn collect_ordinary_pass<R: RemoteOps>(
     ctx: &OrdinaryContext<'_, R>,
     committed: &CatalogView,
 ) -> Result<OrdinaryOverlay, OrdinaryError> {
@@ -5094,6 +5139,7 @@ async fn cleanup_path<R: RemoteOps>(
     )
     .await?;
     publication.manual += 1;
+    publication.drift += 1;
     Ok(())
 }
 
@@ -8641,6 +8687,154 @@ mod tests {
         fixture.state.close().await.unwrap();
     }
 
+    /// The exact manual Hub actions of the durable rows are counted on every
+    /// round and every read-only pass — the request outlives the round that
+    /// made it and is never hidden from a read-only device — and the count
+    /// falls in the round whose direct observation settles the removal.
+    #[tokio::test]
+    async fn manual_actions_persist_across_rounds_and_read_only_passes() {
+        let fixture = connection_fixture().await;
+        let remote = EngineRemote::default();
+        let scheduler = Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let root = view(vec![root_state(fixture.root_item)]);
+        let ctx = context(&fixture, &remote, &scheduler, &cancel, true);
+        let committed = adopt(&fixture, &ctx, &remote, &root, "docs/gone.txt", b"bye!").await;
+        let item = state_at(&committed, fixture.root_item, "docs/gone.txt");
+        let version = item.content_version_id.unwrap();
+        // The committed version record binds the digest to the content
+        // identity the service reports, so the read-only revalidation below
+        // can re-prove the removal's exact source bytes.
+        let object = seed_payload(&remote.bucket, b"bye!");
+        seed_version(
+            &remote.bucket,
+            fixture.workspace,
+            version,
+            &object,
+            "docs/gone.txt",
+        );
+        let op = OperationId::new();
+        let tombstone = ItemRecord {
+            deleted: true,
+            deletion_operation: Some(op),
+            item_revision: op,
+            ..item.to_record()
+        };
+        let plan = plan_for(
+            fixture.workspace,
+            vec![RemoteOp {
+                record: tombstone,
+                change: ChangeKind::Deletion,
+                old_revision: None,
+            }],
+            vec![],
+        );
+        let publication = publish_ordinary(
+            &ctx,
+            &committed,
+            &plan.remote_ops,
+            &plan.versions,
+            &OrdinaryOverlay::default(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(publication.manual, 1);
+
+        // A second, disjoint manual action must be counted separately; taking
+        // the maximum of the two per-pass counts would hide one as drift.
+        let committed_two = adopt(&fixture, &ctx, &remote, &root, "docs/gone2.txt", b"bye2!").await;
+        let item_two = state_at(&committed_two, fixture.root_item, "docs/gone2.txt");
+        let version_two = item_two.content_version_id.unwrap();
+        let object_two = seed_payload(&remote.bucket, b"bye2!");
+        seed_version(
+            &remote.bucket,
+            fixture.workspace,
+            version_two,
+            &object_two,
+            "docs/gone2.txt",
+        );
+        let op_two = OperationId::new();
+        let tombstone_two = ItemRecord {
+            deleted: true,
+            deletion_operation: Some(op_two),
+            item_revision: op_two,
+            ..item_two.to_record()
+        };
+        let plan_two = plan_for(
+            fixture.workspace,
+            vec![RemoteOp {
+                record: tombstone_two,
+                change: ChangeKind::Deletion,
+                old_revision: None,
+            }],
+            vec![],
+        );
+        let publication_two = publish_ordinary(
+            &ctx,
+            &committed_two,
+            &plan_two.remote_ops,
+            &plan_two.versions,
+            &OrdinaryOverlay::default(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(publication_two.manual, 1);
+        assert_eq!(
+            manual_action_rows(&fixture.account, fixture.connection)
+                .await
+                .unwrap(),
+            2,
+            "disjoint manual actions are counted separately"
+        );
+        // Replaying the same deletion before HEAD commit is the same manual
+        // action, not new non-manual drift.
+        let replay = publish_ordinary(
+            &ctx,
+            &committed_two,
+            &plan_two.remote_ops,
+            &plan_two.versions,
+            &OrdinaryOverlay::default(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay.manual, 1);
+        assert_eq!(
+            replay.drift, 0,
+            "an already-installed manual action adds no phantom drift"
+        );
+
+        // The durable rows carry both actions: every later round counts them
+        // and never claims the removals current.
+        let second = collect_ordinary(&ctx, &committed).await.unwrap();
+        assert_eq!(
+            second.manual, 2,
+            "both requests outlive the rounds that made them"
+        );
+        assert!(second.drift >= 1, "the removal is never claimed current");
+
+        // A read-only pass observes the same durable rows with zero writes.
+        let read_only = context(&fixture, &remote, &scheduler, &cancel, false);
+        let observed = collect_ordinary(&read_only, &committed).await.unwrap();
+        assert_eq!(
+            observed.manual, 2,
+            "read-only passes keep both actions visible"
+        );
+        assert!(observed.ops.is_empty());
+
+        // The user removes the first object: only its action settles.
+        remote.bucket.direct_delete("docs/gone.txt");
+        let committed = apply_ops(&committed, &plan.remote_ops, &plan.versions).unwrap();
+        let settle = collect_ordinary(&ctx, &committed).await.unwrap();
+        assert_eq!(settle.manual, 1, "one removal settles one action");
+        fixture.state.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn listing_gaps_never_delete_but_direct_deletions_settle() {
         let fixture = connection_fixture().await;
@@ -10987,7 +11181,9 @@ mod tests {
         // An invalid response is never weakened into an absence.
         remote.bucket.poison_open_of("a.txt");
         assert!(
-            verify_destination(&ctx, &path("a.txt"), 4, &Sha256Digest::of(b"aaaa")).await.is_err(),
+            verify_destination(&ctx, &path("a.txt"), 4, &Sha256Digest::of(b"aaaa"))
+                .await
+                .is_err(),
             "an invalid response stays hard damage"
         );
         fixture.state.close().await.unwrap();
@@ -14863,7 +15059,11 @@ mod tests {
                 object.key.upload_id(),
                 staged_source(&fixture, object.key.upload_id(), b"new!"),
             );
-            let restore_items = if kind == TransitionKind::Restore { BTreeSet::from([old_item.item_id]) } else { Default::default() };
+            let restore_items = if kind == TransitionKind::Restore {
+                BTreeSet::from([old_item.item_id])
+            } else {
+                Default::default()
+            };
             let publication = publish_ordinary(
                 &ctx,
                 &committed,

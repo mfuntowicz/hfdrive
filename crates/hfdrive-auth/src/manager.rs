@@ -374,11 +374,12 @@ impl AuthManager {
         lock(&self.0.accounts).insert(account, entry);
         *lock(&self.0.active) = Some(account);
         if mode == RestoreMode::Rejected
-            && let Err(error) = self.persist_rejection(account) {
-                self.set_last_error(Some(error.clone()));
-                self.publish();
-                return Err(error);
-            }
+            && let Err(error) = self.persist_rejection(account)
+        {
+            self.set_last_error(Some(error.clone()));
+            self.publish();
+            return Err(error);
+        }
         self.set_last_error(needs_sign_in.then_some(AuthError::NeedsSignIn));
         self.publish();
         Ok(profile)
@@ -635,9 +636,10 @@ impl AuthManager {
                 let dir = account_credentials_dir(&manager.0.state_base, entry.account);
                 if let Err(error) = AccountCredentialStore::open(dir, entry.account)
                     .and_then(|store| store.delete().map(|_| ()))
-                    && result.is_ok() {
-                        result = Err(error);
-                    }
+                    && result.is_ok()
+                {
+                    result = Err(error);
+                }
             }
             // Retain only non-secret identity/generation metadata so native client caches
             // can never mistake a later login for the previous credential generation.
@@ -978,9 +980,10 @@ impl AuthManager {
 
         // Persist first: a failed replacement must not revoke the usable previous login.
         if let Some(old) = (*lock(&self.0.active)).filter(|old| *old != account)
-            && let Some(entry) = self.entry_opt(old) {
-                revoke_entry(&entry);
-            }
+            && let Some(entry) = self.entry_opt(old)
+        {
+            revoke_entry(&entry);
+        }
         if let Some(entry) = self.entry_opt(account) {
             revoke_entry(&entry);
         }
@@ -1194,9 +1197,11 @@ impl AuthManager {
                 // Transient failure: a still-valid token remains usable.
                 let shared = lock(&entry.shared);
                 if let Some(token) = &shared.token
-                    && rejected_generation.is_none() && unix_now() < token.expires_at() {
-                        return Ok(token.clone());
-                    }
+                    && rejected_generation.is_none()
+                    && unix_now() < token.expires_at()
+                {
+                    return Ok(token.clone());
+                }
                 Err(error)
             }
         }

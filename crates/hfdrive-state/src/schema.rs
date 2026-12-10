@@ -119,11 +119,12 @@ fn quick_check(conn: &Connection) -> Result<(), StateError> {
 
 fn classify_open(error: rusqlite::Error) -> StateError {
     if let rusqlite::Error::SqliteFailure(_, Some(message)) = &error
-        && (message.contains("not a database") || message.contains("file is encrypted")) {
-            return StateError::Corrupt {
-                detail: message.clone(),
-            };
-        }
+        && (message.contains("not a database") || message.contains("file is encrypted"))
+    {
+        return StateError::Corrupt {
+            detail: message.clone(),
+        };
+    }
     StateError::Database(error)
 }
 
@@ -254,10 +255,10 @@ pub(crate) fn map_corruption(error: rusqlite::Error) -> StateError {
         && (message.contains("not a database")
             || message.contains("malformed")
             || message.contains("encrypted"))
-        {
-            return StateError::Corrupt {
-                detail: message.clone(),
-            };
-        }
+    {
+        return StateError::Corrupt {
+            detail: message.clone(),
+        };
+    }
     StateError::Database(error)
 }

@@ -136,7 +136,9 @@ fn candidate_registration_does_not_require_enumerating_deleted_roots() {
                 retained.display()
             );
         }
-        panic!("the disposable registration failed ({first:?}); the retirement proved and the tree is gone");
+        panic!(
+            "the disposable registration failed ({first:?}); the retirement proved and the tree is gone"
+        );
     }
     let registered = hfdrive_windows::cfapi::sync_root_registered_at_path(&validated.final_path);
     let presence = hfdrive_windows::cfapi::registration::sync_root_registered(sid, connection);

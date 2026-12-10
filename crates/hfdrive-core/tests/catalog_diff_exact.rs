@@ -236,10 +236,9 @@ impl PageSource for CorruptStore {
         async move {
             let page = page.await?;
             Ok(page.map(|mut page| {
-                if corrupt
-                    && let CatalogPage::Leaf(leaf) = &mut page {
-                        leaf.entries.clear();
-                    }
+                if corrupt && let CatalogPage::Leaf(leaf) = &mut page {
+                    leaf.entries.clear();
+                }
                 page
             }))
         }

@@ -253,7 +253,7 @@ pub fn unregister_connection(
 /// precondition that stopped holding while the request waited for the fence
 /// refuses the teardown ([`AdmissionError::TeardownRefused`]) and nothing is
 /// touched.
-    pub fn unregister_connection_if(
+pub fn unregister_connection_if(
     user_sid: &str,
     connection: ConnectionId,
     known_root: &Path,

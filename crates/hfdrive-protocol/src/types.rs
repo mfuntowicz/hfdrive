@@ -1232,6 +1232,11 @@ pub struct ConnectRequest {
     /// history are accessible under the bucket's permissions; required when
     /// the preview reports a public bucket.
     pub accept_public_history: bool,
+    /// Explicit acceptance of the reviewed collision plan; required when the
+    /// preview reports `requires_review`. Defaults to false so an older
+    /// client cannot silently accept collisions it never displayed.
+    #[serde(default)]
+    pub accept_review: bool,
 }
 request_method!(ConnectRequest, "connect");
 

@@ -207,8 +207,7 @@ impl DirectionBudget {
             guard.tokens = guard.burst_bytes as f64;
         }
         drop(guard);
-        self
-            .changed
+        self.changed
             .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 }

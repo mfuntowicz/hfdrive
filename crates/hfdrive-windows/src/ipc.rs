@@ -299,9 +299,10 @@ impl IpcPolicy {
                 }
                 // "its image belongs to the installed package"
                 if let Some(install) = &self.expected_package_path
-                    && !path_under(&peer.image_path, install) {
-                        return Err(IpcError::ImageMismatch);
-                    }
+                    && !path_under(&peer.image_path, install)
+                {
+                    return Err(IpcError::ImageMismatch);
+                }
             }
             (Some(_), None) => {
                 // We are packaged; an unpackaged peer is only acceptable as

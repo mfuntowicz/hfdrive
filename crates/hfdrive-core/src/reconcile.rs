@@ -1019,9 +1019,10 @@ fn apply_intents(
                 }
                 state.validate_shape()?;
                 if let Some(digest) = state.content_sha256
-                    && !known_digests.contains(&digest) {
-                        return Err(ReconcileError::MaterializationEchoMismatch);
-                    }
+                    && !known_digests.contains(&digest)
+                {
+                    return Err(ReconcileError::MaterializationEchoMismatch);
+                }
                 map.insert(state.item_id, state.clone());
             }
             LocalChange::Create {
@@ -1201,11 +1202,12 @@ fn apply_intents(
                 }
                 for id in subtree {
                     if let Some(state) = map.get_mut(&id)
-                        && !state.deleted {
-                            state.deleted = true;
-                            state.deletion_operation = Some(intent.operation_id);
-                            state.item_revision = intent.operation_id;
-                        }
+                        && !state.deleted
+                    {
+                        state.deleted = true;
+                        state.deletion_operation = Some(intent.operation_id);
+                        state.item_revision = intent.operation_id;
+                    }
                 }
             }
             LocalChange::Create { .. } | LocalChange::Materialized { .. } => {}
@@ -1398,15 +1400,17 @@ impl<'s> Builder<'s> {
             _ => {}
         }
         if let (Some(a), Some(c)) = (&b, &l)
-            && a.kind != c.kind {
-                return Err(ReconcileError::InconsistentIntent(
-                    "item kind changed locally",
-                ));
-            }
+            && a.kind != c.kind
+        {
+            return Err(ReconcileError::InconsistentIntent(
+                "item kind changed locally",
+            ));
+        }
         if let (Some(a), Some(c)) = (&b, &r)
-            && a.kind != c.kind {
-                return Err(ReconcileError::InvalidView("item kind changed remotely"));
-            }
+            && a.kind != c.kind
+        {
+            return Err(ReconcileError::InvalidView("item kind changed remotely"));
+        }
         // A state produced by remote materialization never publishes and
         // never produces local actions: adopt the committed record (if any)
         // and leave any local residue to the provider's recovery engine.
@@ -1811,10 +1815,10 @@ impl<'s> Builder<'s> {
                         .sides
                         .iter()
                         .any(|side| side.operation_id == survivor_side.operation_id)
-                    {
-                        build.sides.push(survivor_side);
-                        build.sides = sorted_sides(std::mem::take(&mut build.sides));
-                    }
+                {
+                    build.sides.push(survivor_side);
+                    build.sides = sorted_sides(std::mem::take(&mut build.sides));
+                }
             }
             for cycle in cycles {
                 let mut members = cycle;
@@ -2814,24 +2818,24 @@ fn place_one(
     let target = (!state.deleted).then(|| (state.parent_id, names::collision_key(&state.name)));
     if let Some(target) = &target
         && let Some(&other) = occ.get(target)
-            && other != id
-                && (place_one(
-                    builder,
-                    other,
-                    needs,
-                    placed,
-                    occ,
-                    children,
-                    order,
-                    in_progress,
-                )
-                .is_err()
-                    || occ.get(target).is_some_and(|occupant| *occupant != id))
-                {
-                    // Propagate the outer name claimant, preserving the
-                    // deterministic transient-swap demotion policy.
-                    return Err(Some(id));
-                }
+        && other != id
+        && (place_one(
+            builder,
+            other,
+            needs,
+            placed,
+            occ,
+            children,
+            order,
+            in_progress,
+        )
+        .is_err()
+            || occ.get(target).is_some_and(|occupant| *occupant != id))
+    {
+        // Propagate the outer name claimant, preserving the
+        // deterministic transient-swap demotion policy.
+        return Err(Some(id));
+    }
     // A destination can exist while its current ancestor is still the item
     // being moved. Finalize the ancestor relocation that breaks that cycle
     // before attaching this record, including coalesced move-and-delete ops.
@@ -2872,9 +2876,10 @@ fn place_one(
             occ.remove(&old_key);
         }
         if let Some(parent) = old.parent_id
-            && let Some(siblings) = children.get_mut(&parent) {
-                siblings.remove(&id);
-            }
+            && let Some(siblings) = children.get_mut(&parent)
+        {
+            siblings.remove(&id);
+        }
     }
     if let Some(target) = target {
         occ.insert(target, id);

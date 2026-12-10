@@ -88,7 +88,7 @@ function sampleOf(f, name) {
   if (f.modifier === "arr") {
     return [sampleOf(f.inner, name + "_a"), sampleOf(f.inner, name + "_b")];
   }
-  if (f.modifier === "opt") {
+  if (f.modifier === "opt" || f.modifier === "default") {
     // Opt-in presence is decided by the fixture author via optionalsPresent.
     return sampleOf(f.inner, name);
   }
@@ -119,7 +119,7 @@ function sampleObject(objectName) {
   const out = {};
   for (const spec of model.OBJECTS[objectName]) {
     const f = parseField(spec);
-    if (f.modifier === "opt" && OPTION_ABSENCE.has(`${objectName}.${f.name}`)) continue;
+    if ((f.modifier === "opt" || f.modifier === "default") && OPTION_ABSENCE.has(`${objectName}.${f.name}`)) continue;
     out[f.name] = sampleOf(f, f.name);
   }
   if (objectName === "account_profile") {
@@ -253,7 +253,7 @@ function requestBody(method, overrides = {}) {
   const out = {};
   for (const spec of model.REQUESTS[method]) {
     const f = parseField(spec);
-    if (f.modifier === "opt" && (f.name in overrides) === false) continue;
+    if ((f.modifier === "opt" || f.modifier === "default") && (f.name in overrides) === false) continue;
     out[f.name] = f.name in overrides ? overrides[f.name] : sampleOf(f, f.name);
   }
   for (const key of Object.keys(overrides)) {
@@ -266,7 +266,7 @@ function resultBody(method, overrides = {}) {
   const out = {};
   for (const spec of model.RESULTS[method]) {
     const f = parseField(spec);
-    if (f.modifier === "opt" && (f.name in overrides) === false) continue;
+    if ((f.modifier === "opt" || f.modifier === "default") && (f.name in overrides) === false) continue;
     out[f.name] = f.name in overrides ? overrides[f.name] : sampleOf(f, f.name);
   }
   return out;
@@ -466,6 +466,7 @@ gold("connect_request_public_history_consent",
     operation_id: uuidFor("operation_id"),
     preview_id: uuidFor("preview_id"),
     accept_public_history: true,
+    accept_review: false,
   }));
 
 gold("connect_request_no_public_history_consent",
@@ -474,6 +475,7 @@ gold("connect_request_no_public_history_consent",
     operation_id: uuidFor("operation_id"),
     preview_id: uuidFor("preview_id"),
     accept_public_history: false,
+    accept_review: false,
   }));
 
 gold("connect_response_result_capability_evidence",
@@ -986,6 +988,10 @@ const u32LimitSchema = { type: "integer", minimum: 1, maximum: 200, description:
 
 function schemaForField(f) {
   if (f.modifier === "arr") return { type: "array", items: schemaForField(f.inner) };
+  if (f.modifier === "default") return {
+    ...schemaForField(f.inner),
+    description: "optional; absent means false",
+  };
   if (f.modifier === "opt") return {
     anyOf: [schemaForField(f.inner), { type: "null" }],
     description: "nullable; optional object properties are omitted from canonical output",
@@ -1027,7 +1033,7 @@ function objectSchema(objectName) {
   for (const spec of model.OBJECTS[objectName]) {
     const f = parseField(spec);
     props[f.name] = propSchema(objectName, f);
-    if (f.modifier !== "opt") required.push(f.name);
+    if (f.modifier !== "opt" && f.modifier !== "default") required.push(f.name);
   }
   return {
     type: "object",
@@ -1047,7 +1053,7 @@ for (const method of Object.keys(model.REQUESTS)) {
   for (const spec of model.REQUESTS[method]) {
     const f = parseField(spec);
     props[f.name] = propSchema(`${method}_request`, f);
-    if (f.modifier !== "opt") required.push(f.name);
+    if (f.modifier !== "opt" && f.modifier !== "default") required.push(f.name);
   }
   defs[`${method}_request`] = {
     type: "object", additionalProperties: false, properties: props, required,
@@ -1057,7 +1063,7 @@ for (const method of Object.keys(model.REQUESTS)) {
   for (const spec of model.RESULTS[method]) {
     const f = parseField(spec);
     rprops[f.name] = propSchema(`${method}_result`, f);
-    if (f.modifier !== "opt") rrequired.push(f.name);
+    if (f.modifier !== "opt" && f.modifier !== "default") rrequired.push(f.name);
   }
   defs[`${method}_result`] = {
     type: "object", additionalProperties: false, properties: rprops, required: rrequired,
@@ -1069,7 +1075,7 @@ for (const [eventName, fields] of Object.entries(model.EVENTS)) {
   for (const spec of fields) {
     const f = parseField(spec);
     props[f.name] = propSchema(`${eventName}_event`, f);
-    if (f.modifier !== "opt") required.push(f.name);
+    if (f.modifier !== "opt" && f.modifier !== "default") required.push(f.name);
   }
   defs[`${eventName}_event`] = {
     type: "object", additionalProperties: false, properties: props, required,

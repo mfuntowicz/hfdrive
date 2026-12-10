@@ -223,10 +223,9 @@ impl Drop for Worker {
             .as_ref()
             .is_some_and(|queue| queue.tx.strong_count() == 1);
         self.queue.take();
-        if join
-            && let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
+        if join && let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 

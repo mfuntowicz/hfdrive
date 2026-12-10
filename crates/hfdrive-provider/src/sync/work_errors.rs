@@ -19,7 +19,7 @@
 //!   describes the most recent actual failure.
 
 use hfdrive_core::ids::{ActionId, ConnectionId, OperationId, TransferId};
-use hfdrive_state::{AccountStore, StateError, WorkErrorKind};
+use hfdrive_state::{AccountStore, RetryClass, StateError, WorkErrorKind};
 
 use crate::scheduler::ScheduleError;
 use crate::sync::capture::CaptureFailure;
@@ -133,6 +133,44 @@ pub fn capture_code(error: &CaptureFailure) -> &'static str {
     }
 }
 
+/// The durable retry classification one classified capture, upload, remote
+/// or admission failure implies, or `None` when the entry's retry columns
+/// must stay exactly as they are. Transient conditions back off and try
+/// again; conditions only a user action can change park without a deadline;
+/// expired credentials park on the sign-in the user must perform. A vanished
+/// source or ordinary cancellation is re-observed by the normal discovery
+/// path and must not inherit a stale schedule.
+pub fn retry_class_for_code(code: &str) -> Option<RetryClass> {
+    match code {
+        codes::SOURCE_CHANGED
+        | codes::SHARING_VIOLATION
+        | codes::DISK_FULL
+        | codes::NOT_MATERIALIZED
+        | codes::CAPTURE_OS_ERROR
+        | codes::CAPTURE_FAILED
+        | codes::SNAPSHOT_UNAVAILABLE
+        | "transport_failed"
+        | "rate_limited"
+        | "remote_content_unavailable"
+        | "search_incomplete" => Some(RetryClass::Backoff),
+        codes::ENCRYPTED_FILE
+        | codes::HARD_LINKED
+        | codes::REPARSE_POINT
+        | codes::CAPTURE_BLOCKED
+        | codes::SOURCE_UNAVAILABLE
+        | "permission_denied"
+        | "storage_setup_required"
+        | "read_only"
+        | "remote_rejected"
+        | "invalid_response"
+        | codes::UNSUPPORTED_FORMAT => Some(RetryClass::NeedsUser),
+        "needs_sign_in" => Some(RetryClass::NeedsAuth),
+        // Scheduler admission and capture-admission conditions are retried by
+        // the normal scheduling path; parking them would strand local work.
+        _ => None,
+    }
+}
+
 fn fs_code(error: &hfdrive_windows::filesystem::FsError) -> &'static str {
     use hfdrive_windows::filesystem::FsError;
     match error {
@@ -162,9 +200,8 @@ fn fs_code(error: &hfdrive_windows::filesystem::FsError) -> &'static str {
 /// local paths). Classified codes are preserved exactly.
 pub fn publish_error_parts(error: &PublishError) -> (&'static str, String) {
     let code = match error {
-        PublishError::Plan(crate::sync::plan::PlanError::Remote(RemoteError::Cancelled)) => {
-            "cancelled"
-        }
+        PublishError::Plan(crate::sync::plan::PlanError::Remote(error)) => remote_code(error),
+        PublishError::Plan(crate::sync::plan::PlanError::State(error)) => state_code(error),
         PublishError::Plan(_) => codes::PLAN_FAILED,
         PublishError::Remote(error) => remote_code(error),
         PublishError::State(error) => state_code(error),
@@ -178,7 +215,10 @@ pub fn publish_error_parts(error: &PublishError) -> (&'static str, String) {
         PublishError::Remote(RemoteError::Rejected { .. })
         | PublishError::Ordinary(crate::sync::ordinary_agreement::OrdinaryError::Remote(
             RemoteError::Rejected { .. },
-        )) => "the remote request was rejected".to_owned(),
+        ))
+        | PublishError::Plan(crate::sync::plan::PlanError::Remote(RemoteError::Rejected {
+            ..
+        })) => "the remote request was rejected".to_owned(),
         _ => error.to_string(),
     };
     (code, detail)
@@ -358,6 +398,91 @@ mod tests {
         );
     }
 
+    #[test]
+    fn retry_classes_follow_the_capture_code_contract() {
+        for code in [
+            codes::SOURCE_CHANGED,
+            codes::SHARING_VIOLATION,
+            codes::DISK_FULL,
+            codes::NOT_MATERIALIZED,
+            codes::CAPTURE_OS_ERROR,
+            codes::CAPTURE_FAILED,
+            codes::SNAPSHOT_UNAVAILABLE,
+        ] {
+            assert_eq!(
+                retry_class_for_code(code),
+                Some(RetryClass::Backoff),
+                "{code}"
+            );
+        }
+        for code in [
+            codes::ENCRYPTED_FILE,
+            codes::HARD_LINKED,
+            codes::REPARSE_POINT,
+            codes::CAPTURE_BLOCKED,
+            codes::SOURCE_UNAVAILABLE,
+        ] {
+            assert_eq!(
+                retry_class_for_code(code),
+                Some(RetryClass::NeedsUser),
+                "{code}"
+            );
+        }
+        for code in [
+            codes::SOURCE_MISSING,
+            codes::CAPTURE_EVIDENCE_MISSING,
+            "cancelled",
+            "state_rejected",
+        ] {
+            assert_eq!(retry_class_for_code(code), None, "{code}");
+        }
+    }
+
+    #[test]
+    fn retry_classes_follow_the_remote_and_schedule_code_contract() {
+        for code in [
+            "transport_failed",
+            "rate_limited",
+            "remote_content_unavailable",
+            "search_incomplete",
+        ] {
+            assert_eq!(
+                retry_class_for_code(code),
+                Some(RetryClass::Backoff),
+                "{code}"
+            );
+        }
+        for code in [
+            "permission_denied",
+            "storage_setup_required",
+            "read_only",
+            "remote_rejected",
+            "invalid_response",
+        ] {
+            assert_eq!(
+                retry_class_for_code(code),
+                Some(RetryClass::NeedsUser),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            retry_class_for_code("needs_sign_in"),
+            Some(RetryClass::NeedsAuth),
+            "expired credentials park on the sign-in the user must perform"
+        );
+        for code in [
+            "paused",
+            "cancelled",
+            "state_storage_failed",
+            "scheduler_busy",
+            "offline",
+            "metered",
+            "reservation_too_large",
+        ] {
+            assert_eq!(retry_class_for_code(code), None, "{code}");
+        }
+    }
+
     #[tokio::test]
     async fn nested_ordinary_cancellation_records_no_work_error() {
         let fixture = crate::sync::test_support::connection_fixture().await;
@@ -482,6 +607,16 @@ mod tests {
             assert_eq!(
                 detail, "the remote request was rejected",
                 "rejected text {sentinel:?} must never propagate"
+            );
+            let (code, detail) = publish_error_parts(&PublishError::Plan(
+                crate::sync::plan::PlanError::Remote(RemoteError::Rejected {
+                    detail: sentinel.to_owned(),
+                }),
+            ));
+            assert_eq!(code, "remote_rejected", "plan-wrapped codes are preserved");
+            assert_eq!(
+                detail, "the remote request was rejected",
+                "plan-wrapped rejected text {sentinel:?} must never propagate"
             );
         }
         // The fixed message is itself useful and safe, whatever the input.

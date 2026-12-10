@@ -1519,10 +1519,7 @@ pub(crate) async fn tree_page<T: TokenSource>(
             let refs: Vec<&str> = tail.iter().map(String::as_str).collect();
             let mut url = http::bucket_api_url(api.endpoint(), ns, name, &refs)?;
             url.query_pairs_mut()
-                .append_pair(
-                    "recursive",
-                    if query.recursive { "true" } else { "false" },
-                )
+                .append_pair("recursive", if query.recursive { "true" } else { "false" })
                 .append_pair("limit", &query.limit.to_string());
             url
         }

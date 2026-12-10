@@ -284,9 +284,10 @@ pub fn capture_snapshot_with(
 
     // Bind to the caller's observed generation.
     if let Some(expect) = expect
-        && !same_observation(&pre, expect) {
-            return Err(FsError::IdentityChanged);
-        }
+        && !same_observation(&pre, expect)
+    {
+        return Err(FsError::IdentityChanged);
+    }
 
     let warnings = collect_warnings(source, pre.usn);
 
@@ -516,9 +517,10 @@ fn open_coherent_verified(
         return Err(FsError::SourceChanged);
     }
     if let Some(expect) = binding.expect
-        && !same_observation(&state, expect) {
-            return Err(FsError::IdentityChanged);
-        }
+        && !same_observation(&state, expect)
+    {
+        return Err(FsError::IdentityChanged);
+    }
     // The policy verdict must hold for the handle-derived kind too, so a
     // bound recapture is bound to the identity decoded from this handle.
     policy_allows(source, &kind, binding.policy)?;

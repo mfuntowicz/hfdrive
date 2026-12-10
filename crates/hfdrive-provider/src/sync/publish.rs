@@ -520,6 +520,13 @@ pub struct RoundOutcome {
     /// Ordinary changes neither absorbed nor settled: they stay pending and
     /// are never claimed current.
     pub ordinary_drift: u32,
+    /// The exact manual Hub actions (delete/rename cleanup) still outstanding
+    /// this round: the larger of the durable per-path obligations the
+    /// collection counted and the fresh exact requests the publication made.
+    /// It is pending user action, not a provider failure, and stays visible
+    /// across rounds and read-only passes until a direct observation settles
+    /// it.
+    pub ordinary_manual: u32,
     /// Exact-path ordinary issues (representability/namespace conflicts and
     /// guarded writes that could not land). They stay visible until resolved
     /// and never project up to date.
@@ -624,22 +631,6 @@ pub async fn run_round<R: RemoteOps>(
         && !crate::sync::work_errors::publish_is_cancellation(error)
     {
         for operation in driven {
-            // An owned site already recorded the newer failure for this
-            // work (after its own retry/state transitions).
-            if ctx
-                .state
-                .work_error(
-                    ctx.connection,
-                    hfdrive_state::WorkErrorKind::Outbox,
-                    *operation.as_uuid(),
-                )
-                .await
-                .ok()
-                .flatten()
-                .is_some()
-            {
-                continue;
-            }
             let Some(entry) = ctx
                 .state
                 .outbox_entry(ctx.connection, operation)
@@ -663,9 +654,28 @@ pub async fn run_round<R: RemoteOps>(
                     crate::sync::observe::excluded_here(ctx.state, ctx.connection, intent.item_id())
                         .await
                 }
-                Err(_) => true,
+                // A malformed intent cannot prove exclusion; the round error
+                // is the evidence that must park it.
+                Err(_) => false,
             };
             if excluded {
+                continue;
+            }
+            schedule_retry_for_operation(ctx, operation, error).await;
+            // An owned site already recorded the newer failure for this
+            // work (after its own retry/state transitions).
+            if ctx
+                .state
+                .work_error(
+                    ctx.connection,
+                    hfdrive_state::WorkErrorKind::Outbox,
+                    *operation.as_uuid(),
+                )
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
                 continue;
             }
             ctx.record_outbox_failure(operation, error).await;
@@ -685,7 +695,8 @@ pub(crate) async fn recover_ready_captures<R: RemoteOps>(
     entries: &mut [OutboxEntry],
 ) -> Result<(), PublishError> {
     let needs_capture = entries.iter().any(|entry| {
-        entry.state == OutboxState::Observed
+        !is_user_parked(entry)
+            && entry.state == OutboxState::Observed
             && entry.snapshot_id.is_none()
             && entry.object_ref.is_none()
             && parse_intent(entry).is_ok_and(|intent| intent.has_content())
@@ -696,7 +707,8 @@ pub(crate) async fn recover_ready_captures<R: RemoteOps>(
         Vec::new()
     };
     for entry in entries {
-        if entry.state != OutboxState::Observed
+        if is_user_parked(entry)
+            || entry.state != OutboxState::Observed
             || entry.snapshot_id.is_some()
             || entry.object_ref.is_some()
             || !parse_intent(entry).is_ok_and(|intent| intent.has_content())
@@ -819,6 +831,16 @@ async fn recover_ready_capture<R: RemoteOps>(
     ))
 }
 
+/// User/auth-parked rows must not be transitioned or re-planned by a
+/// recovery that reloads a mixed candidate group. Only the user action or
+/// `retry_now` clears the classification.
+fn is_user_parked(entry: &OutboxEntry) -> bool {
+    matches!(
+        entry.retry_class,
+        hfdrive_state::RetryClass::NeedsUser | hfdrive_state::RetryClass::NeedsAuth
+    )
+}
+
 async fn run_round_inner<R: RemoteOps>(
     ctx: &RoundContext<'_, R>,
     writable: bool,
@@ -871,7 +893,13 @@ async fn run_round_inner<R: RemoteOps>(
         let Some(entry) = ctx.state.outbox_entry(ctx.connection, operation).await? else {
             continue;
         };
-        let intent = parse_intent(&entry).map_err(|_| PublishError::UnsupportedFormat)?;
+        let intent = match parse_intent(&entry) {
+            Ok(intent) => intent,
+            Err(_) => {
+                driven.push(entry.operation_id);
+                return Err(PublishError::UnsupportedFormat);
+            }
+        };
         if entry.object_ref.is_none()
             && intent.has_content()
             && !superseded_before_capture.contains(&entry.operation_id)
@@ -899,8 +927,21 @@ async fn run_round_inner<R: RemoteOps>(
     let mut resumed = Vec::new();
     let mut parked = Vec::new();
     for entry in all {
+        // User/auth-parked rows are not eligible for planning or reconciliation;
+        // retry_now or the user action that resolves them clears the class.
+        if is_user_parked(&entry) {
+            continue;
+        }
         if entry.object_ref.is_none() && !superseded_before_capture.contains(&entry.operation_id) {
-            let intent = parse_intent(&entry).map_err(|_| PublishError::UnsupportedFormat)?;
+            let intent = match parse_intent(&entry) {
+                Ok(intent) => intent,
+                Err(_) => {
+                    // This entry is the malformed work the round must park;
+                    // include it in the driven set before returning.
+                    driven.push(entry.operation_id);
+                    return Err(PublishError::UnsupportedFormat);
+                }
+            };
             if intent.has_content() {
                 unresolved_replacements.insert(intent.item_id());
                 if entry.snapshot_id.is_none()
@@ -1101,6 +1142,7 @@ async fn run_round_inner<R: RemoteOps>(
     }
     outcome.ordinary_inventory_observed = true;
     outcome.ordinary_drift = u32::try_from(ordinary.drift).unwrap_or(u32::MAX);
+    outcome.ordinary_manual = u32::try_from(ordinary.manual).unwrap_or(u32::MAX);
     outcome.ordinary_incomplete = !ordinary.complete_inventory;
     outcome.ordinary_issues.extend(
         ordinary
@@ -1662,6 +1704,14 @@ async fn run_round_inner<R: RemoteOps>(
     outcome.ordinary_drift = outcome
         .ordinary_drift
         .saturating_add(u32::try_from(ordinary_publication.drift).unwrap_or(u32::MAX));
+    // Manual actions are durable per-path obligations, not per-round events.
+    // Recount them after publication so a fresh action at one path and an
+    // existing action at another are both represented; `max` would collapse
+    // disjoint paths and let their drift look like a provider failure.
+    outcome.ordinary_manual =
+        u32::try_from(ordinary_work::manual_action_rows(ctx.state, ctx.connection).await?)
+            .unwrap_or(u32::MAX)
+            .max(u32::try_from(ordinary_publication.manual).unwrap_or(u32::MAX));
     outcome.ordinary_issues.extend(
         ordinary_publication
             .conflicts
@@ -3020,12 +3070,14 @@ async fn resume_group<R: RemoteOps>(
                             ctx.connection,
                             entry.operation_id,
                             OutboxTransition::PublishUnknown {
-                                retry_class: RetryClass::None,
-                                next_attempt_at_ms: None,
+                                retry_class: entry.retry_class,
+                                next_attempt_at_ms: entry.next_attempt_at_ms,
                             },
                         )
                         .await?;
-                    planning.push(parked);
+                    if next_step(&parked, now_ms()) != PhaseStep::Wait {
+                        planning.push(parked);
+                    }
                 } else if matches!(
                     entry.state,
                     OutboxState::Published | OutboxState::LocalApplyPending
@@ -3151,7 +3203,10 @@ async fn whole_candidate_group<R: RemoteOps>(
             members.insert(operation, entry);
         }
     }
-    let mut members: Vec<OutboxEntry> = members.into_values().collect();
+    let mut members: Vec<OutboxEntry> = members
+        .into_values()
+        .filter(|entry| !is_user_parked(entry))
+        .collect();
     members.sort_by_key(|entry| (entry.observed_generation, entry.operation_id));
     Ok(members)
 }
@@ -3728,6 +3783,12 @@ async fn settle_committed_group<R: RemoteOps>(
                 OutboxState::MetadataReady | OutboxState::PublishUnknown
             ) && let Some(snapshot_id) = entry.snapshot_id
             {
+                // Recovery may re-plan only once its durable retry gate opens;
+                // the Rebased transition clears retry state, so check first.
+                // User/auth-parked entries have no timer and must stay parked.
+                if is_user_parked(entry) || next_step(entry, now_ms()) == PhaseStep::Wait {
+                    continue;
+                }
                 let row = if entry.state == OutboxState::PublishUnknown {
                     ctx.state
                         .transition_outbox(
@@ -3911,8 +3972,8 @@ fn candidate_catalog_error(
     error: hfdrive_core::catalog::CatalogError<RemoteError>,
 ) -> PublishError {
     match error {
-        hfdrive_core::catalog::CatalogError::Storage(RemoteError::Cancelled) => {
-            PublishError::Plan(PlanError::Remote(RemoteError::Cancelled))
+        hfdrive_core::catalog::CatalogError::Storage(error) => {
+            PublishError::Plan(PlanError::Remote(error))
         }
         other => PublishError::Plan(PlanError::Rejected(other.to_string())),
     }
@@ -5345,6 +5406,7 @@ async fn retire_older_captures<R: RemoteOps>(
         if entry.item_id != Some(item)
             || entry.observed_generation >= generation
             || deferred.contains(&entry.operation_id)
+            || is_user_parked(&entry)
         {
             continue;
         }
@@ -7163,6 +7225,72 @@ fn land_final_sample(persisted: &mut Option<u64>, sample: u64, reported: bool) -
     false
 }
 
+/// The durable retry delay for a transient capture/upload failure. Long
+/// enough that a pass cannot spin on the same failing source, short enough
+/// that a released writer or a rematerialized file is picked up promptly.
+const CAPTURE_RETRY_BACKOFF_MS: u64 = 5_000;
+
+/// Persists the retry classification one failed upload attempt implies.
+/// Transient capture conditions back off; conditions only a user action can
+/// change park without a deadline; a vanished source or ordinary cancellation
+/// leaves the retry columns untouched so normal re-observation owns the next
+/// attempt. A scheduling failure is a warning only: the attempt's own
+/// recorded error and durable work row stay authoritative.
+fn rate_limit_retry_after_ms(error: &PublishError) -> Option<u64> {
+    let seconds = match error {
+        PublishError::Remote(RemoteError::RateLimited {
+            retry_after_seconds,
+        })
+        | PublishError::Plan(crate::sync::plan::PlanError::Remote(RemoteError::RateLimited {
+            retry_after_seconds,
+        }))
+        | PublishError::Ordinary(crate::sync::ordinary_agreement::OrdinaryError::Remote(
+            RemoteError::RateLimited {
+                retry_after_seconds,
+            },
+        )) => *retry_after_seconds,
+        _ => None,
+    }?;
+    Some(seconds.saturating_mul(1000))
+}
+
+async fn schedule_retry_for_operation<R: RemoteOps>(
+    ctx: &RoundContext<'_, R>,
+    operation: OperationId,
+    error: &PublishError,
+) {
+    let (code, _) = crate::sync::work_errors::publish_error_parts(error);
+    let Some(retry_class) = crate::sync::work_errors::retry_class_for_code(code) else {
+        return;
+    };
+    let next_attempt_at_ms =
+        match retry_class {
+            RetryClass::Backoff => Some(now_ms().saturating_add(
+                rate_limit_retry_after_ms(error).unwrap_or(CAPTURE_RETRY_BACKOFF_MS),
+            )),
+            RetryClass::None | RetryClass::NeedsUser | RetryClass::NeedsAuth => None,
+        };
+    if let Err(error) = ctx
+        .state
+        .schedule_outbox_retry(ctx.connection, operation, retry_class, next_attempt_at_ms)
+        .await
+    {
+        tracing::warn!(
+            code,
+            "outbox retry scheduling failed: {}",
+            crate::sync::work_errors::state_code(&error)
+        );
+    }
+}
+
+async fn schedule_upload_retry<R: RemoteOps>(
+    ctx: &RoundContext<'_, R>,
+    entry: &OutboxEntry,
+    error: &PublishError,
+) {
+    schedule_retry_for_operation(ctx, entry.operation_id, error).await;
+}
+
 /// Drives one content entry through capture and the three native Xet
 /// checkpoints, persisting each durable boundary before the next external
 /// effect.
@@ -7186,6 +7314,7 @@ pub async fn upload_entry<R: RemoteOps>(
         let transfer = transfer_id_for(entry.operation_id);
         ctx.record_transfer_failure(transfer, error).await;
         ctx.record_outbox_failure(entry.operation_id, error).await;
+        schedule_upload_retry(ctx, entry, error).await;
     }
     result
 }
@@ -10129,6 +10258,126 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    /// A transient capture failure keeps the entry at its current state and
+    /// schedules a bounded backoff instead of being recaptured every pass.
+    #[tokio::test]
+    async fn a_transient_capture_failure_schedules_backoff_without_advancing_state() {
+        let fixture = connection_fixture().await;
+        let recorded = record_content_entry(&fixture, "busy.bin", b"busy bytes").await;
+        let holder = std::fs::OpenOptions::new()
+            .write(true)
+            .open(fixture.root.join("busy.bin"))
+            .unwrap();
+        let remote = ScriptedUploadRemote::new(Vec::new());
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let ctx = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+
+        let before = now_ms();
+        let error = upload_entry(&ctx, &recorded).await.unwrap_err();
+        let after = now_ms();
+        assert!(
+            matches!(
+                error,
+                PublishError::Capture {
+                    code: crate::sync::work_errors::codes::SHARING_VIOLATION,
+                    ..
+                }
+            ),
+            "the held writer must fail the capture: {error:?}"
+        );
+
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, recorded.operation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.state, OutboxState::Observed);
+        assert_eq!(entry.retry_class, RetryClass::Backoff);
+        let deadline = entry
+            .next_attempt_at_ms
+            .expect("a backoff has a retry deadline");
+        assert!(
+            deadline >= before.saturating_add(5_000) && deadline <= after.saturating_add(5_000),
+            "deadline {deadline} must be five seconds after the failed attempt"
+        );
+        drop(holder);
+        fixture.state.close().await.unwrap();
+    }
+
+    /// A user-actionable capture failure parks the entry with no deadline:
+    /// only the user's action, not another capture attempt, can change it.
+    #[tokio::test]
+    async fn a_blocked_capture_failure_parks_needs_user_without_a_retry_deadline() {
+        let fixture = connection_fixture().await;
+        let recorded = record_content_entry(&fixture, "blocked.bin", b"blocked bytes").await;
+        let remote = ScriptedUploadRemote::new(Vec::new());
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let ctx = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+
+        schedule_upload_retry(
+            &ctx,
+            &recorded,
+            &PublishError::Capture {
+                code: crate::sync::work_errors::codes::CAPTURE_BLOCKED,
+                detail: "the source is a foreign reparse point".to_owned(),
+            },
+        )
+        .await;
+
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, recorded.operation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.state, OutboxState::Observed);
+        assert_eq!(entry.retry_class, RetryClass::NeedsUser);
+        assert_eq!(entry.next_attempt_at_ms, None);
+        fixture.state.close().await.unwrap();
+    }
+
+    /// A vanished source is re-observed by normal discovery, so the failed
+    /// capture must not leave a retry schedule behind.
+    #[tokio::test]
+    async fn a_missing_capture_source_leaves_retry_unchanged() {
+        let fixture = connection_fixture().await;
+        let recorded = record_content_entry(&fixture, "gone.bin", b"gone bytes").await;
+        std::fs::remove_file(fixture.root.join("gone.bin")).unwrap();
+        let remote = ScriptedUploadRemote::new(Vec::new());
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let ctx = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+
+        let error = upload_entry(&ctx, &recorded).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                PublishError::Capture {
+                    code: crate::sync::work_errors::codes::SOURCE_MISSING,
+                    ..
+                }
+            ),
+            "the missing source must fail the capture: {error:?}"
+        );
+
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, recorded.operation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.state, OutboxState::Observed);
+        assert_eq!(entry.retry_class, RetryClass::None);
+        assert_eq!(entry.next_attempt_at_ms, None);
+        fixture.state.close().await.unwrap();
     }
 
     /// A payload remote whose processing observations are scripted, for the
@@ -13327,6 +13576,13 @@ mod tests {
         assert_eq!(parked.state, OutboxState::PublishUnknown);
         assert!(remote.published_candidates().is_empty());
         assert!(remote.bytes_of("retry.txt").is_none());
+        // The transport failure is durably backed off; clear the timer to
+        // model the retry becoming eligible again.
+        fixture
+            .account
+            .schedule_outbox_retry(fixture.connection, operation, RetryClass::None, None)
+            .await
+            .unwrap();
 
         MARK_TARGET.with(|expected| {
             assert!(

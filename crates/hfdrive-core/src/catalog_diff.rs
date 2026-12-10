@@ -97,10 +97,11 @@ pub async fn diff_items<S: PageSource>(
     }];
     while let Some(task) = stack.pop() {
         if let (Seg::Page(a), Seg::Page(b)) = (&task.a, &task.b)
-            && a == b {
-                diff.subtrees_skipped += 1;
-                continue;
-            }
+            && a == b
+        {
+            diff.subtrees_skipped += 1;
+            continue;
+        }
         let resolved_a = resolve(source, task.a, &mut cache, &mut diff).await?;
         let resolved_b = resolve(source, task.b, &mut cache, &mut diff).await?;
         let has_branch =
@@ -344,27 +345,30 @@ fn merge_entries(
             let (key, value) = &entries_a[i];
             i += 1;
             if in_range(key.as_bytes(), lo, hi)
-                && let Some(item) = item_of(key, value) {
-                    let item_id = item.item_id;
-                    deltas.entry(item_id).or_default().0 = Some(item);
-                }
+                && let Some(item) = item_of(key, value)
+            {
+                let item_id = item.item_id;
+                deltas.entry(item_id).or_default().0 = Some(item);
+            }
         } else {
             let equal = key_a == key_b;
             let (key_b, value_b) = &entries_b[j];
             j += 1;
             if in_range(key_b.as_bytes(), lo, hi)
-                && let Some(item) = item_of(key_b, value_b) {
-                    let item_id = item.item_id;
-                    deltas.entry(item_id).or_default().1 = Some(item);
-                }
+                && let Some(item) = item_of(key_b, value_b)
+            {
+                let item_id = item.item_id;
+                deltas.entry(item_id).or_default().1 = Some(item);
+            }
             if equal {
                 let (key_a, value_a) = &entries_a[i];
                 i += 1;
                 if in_range(key_a.as_bytes(), lo, hi)
-                    && let Some(item) = item_of(key_a, value_a) {
-                        let item_id = item.item_id;
-                        deltas.entry(item_id).or_default().0 = Some(item);
-                    }
+                    && let Some(item) = item_of(key_a, value_a)
+                {
+                    let item_id = item.item_id;
+                    deltas.entry(item_id).or_default().0 = Some(item);
+                }
             }
         }
     }

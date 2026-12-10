@@ -13,8 +13,9 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FileDispositionInfo,
-    FileIdInfo, GetFileInformationByHandleEx, OPEN_EXISTING, SetFileInformationByHandle,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo,
+    FileDispositionInfo, FileIdInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
+    SetFileInformationByHandle,
 };
 use windows::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 
@@ -183,13 +184,14 @@ fn cfapi_register_create_guard_shutdown_and_unregister() {
     drop(streams.take());
     let mut teardown_failures = Vec::new();
     if let Some(callbacks) = connected.take()
-        && let Err(failure) = callbacks.shutdown() {
-            teardown_failures.push(format!(
+        && let Err(failure) = callbacks.shutdown()
+    {
+        teardown_failures.push(format!(
                 "disconnecting the CFAPI callbacks failed: {failure}; the child root at {} (connection {}) may be retained",
                 root.display(),
                 connection
             ));
-        }
+    }
     drop(fixture_binding.take());
     match unregister_sync_root(&user_sid, connection, &root) {
         Ok(true) => {
@@ -278,7 +280,8 @@ impl CreatedDirectoryGuard {
 
     fn bind_path(&self, for_cleanup: bool) -> Result<fs::File, String> {
         let wide = wide_path(&self.path);
-        let access = GENERIC_READ.0 | FILE_READ_ATTRIBUTES.0 | if for_cleanup { DELETE.0 } else { 0 };
+        let access =
+            GENERIC_READ.0 | FILE_READ_ATTRIBUTES.0 | if for_cleanup { DELETE.0 } else { 0 };
         let share = if for_cleanup {
             FILE_SHARE_READ
         } else {
@@ -299,7 +302,12 @@ impl CreatedDirectoryGuard {
                 None,
             )
         }
-        .map_err(|failure| format!("opening {} for cleanup failed: {failure}", self.path.display()))?;
+        .map_err(|failure| {
+            format!(
+                "opening {} for cleanup failed: {failure}",
+                self.path.display()
+            )
+        })?;
         // SAFETY: CreateFileW returned a new, valid handle with no other owner.
         let bound = unsafe { fs::File::from_raw_handle(raw.0 as _) };
         if directory_identity(&self.identity_handle)? != self.identity {
@@ -786,7 +794,9 @@ fn created_directory_guard_rejects_reparse_root_without_touching_target() {
         .expect("write outside target data");
     let guard = CreatedDirectoryGuard::create(&root).expect("create original root");
     if let Err(failure) = make_junction(&root, &target) {
-        eprintln!("skipping junction regression: this OS cannot create the fixture junction: {failure}");
+        eprintln!(
+            "skipping junction regression: this OS cannot create the fixture junction: {failure}"
+        );
         return;
     }
     assert_eq!(
@@ -817,7 +827,9 @@ fn created_directory_guard_deletes_child_junction_without_touching_target() {
     let link = root.join("child-junction");
     fs::create_dir(&link).expect("create child junction directory");
     if let Err(failure) = make_junction(&link, &target) {
-        eprintln!("skipping child junction regression: this OS cannot create the fixture junction: {failure}");
+        eprintln!(
+            "skipping child junction regression: this OS cannot create the fixture junction: {failure}"
+        );
         return;
     }
 
@@ -871,9 +883,11 @@ fn identity_handle_accepts_production_registration_binding() {
     assert!(
         matches!(
             outcome,
-            Err(hfdrive_windows::cfapi::registration::RegisterFailure::Guard(
-                "stop before registration mutation"
-            ))
+            Err(
+                hfdrive_windows::cfapi::registration::RegisterFailure::Guard(
+                    "stop before registration mutation"
+                )
+            )
         ),
         "production registration binding failed: {outcome:?}"
     );

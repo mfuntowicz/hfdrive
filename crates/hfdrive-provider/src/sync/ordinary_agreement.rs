@@ -1244,15 +1244,7 @@ pub(crate) async fn record_pending<R: RemoteOps>(
         _ => decided,
     };
     let agreement = AgreementContext::new(state, remote, connection, cancel);
-    match commit(
-        &agreement,
-        path,
-        commit_base,
-        &record,
-        staging.as_ref(),
-    )
-    .await
-    {
+    match commit(&agreement, path, commit_base, &record, staging.as_ref()).await {
         Ok(work) => Ok(work),
         // The CAS lost its race. Re-read and revalidate once against the
         // revision the decision used: a record that merely failed to mirror
@@ -1275,14 +1267,7 @@ pub(crate) async fn record_pending<R: RemoteOps>(
             if !decision_still_applies(decided, fresh.as_ref()) {
                 return Err(OrdinaryError::Stale);
             }
-            let result = commit(
-                &agreement,
-                path,
-                fresh.as_ref(),
-                &record,
-                staging.as_ref(),
-            )
-            .await;
+            let result = commit(&agreement, path, fresh.as_ref(), &record, staging.as_ref()).await;
             if matches!(&result, Err(OrdinaryError::Stale)) {
                 // A local mirror collision can report Stale after the remote
                 // write actually landed. Re-read before releasing the source:

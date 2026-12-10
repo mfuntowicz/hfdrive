@@ -813,29 +813,28 @@ impl<'s, S: PageSource> CatalogWriter<'s, S> {
         });
         if let Some((name_key, _)) = &name_slot
             && let Some(IndexValue::Ref { item_id: occupant }) = self.get_encoded(name_key).await?
-                && occupant != item.item_id {
-                    return Err(CatalogError::DuplicateName);
-                }
+            && occupant != item.item_id
+        {
+            return Err(CatalogError::DuplicateName);
+        }
 
         // A tombstone has no live indexes; a live record drops its old indexes
         // when the location or name changed.
         if let Some(old) = &old
             && !old.deleted
-                && let Some(parent_id) = old.parent_id {
-                    let location_changed = old.parent_id != item.parent_id || old.name != item.name;
-                    if location_changed {
-                        self.apply_entry(
-                            format::child_key(parent_id, &old.name, old.item_id),
-                            None,
-                        )
-                        .await?;
-                        self.apply_entry(
-                            format::name_key(parent_id, &names::collision_key(&old.name)),
-                            None,
-                        )
-                        .await?;
-                    }
-                }
+            && let Some(parent_id) = old.parent_id
+        {
+            let location_changed = old.parent_id != item.parent_id || old.name != item.name;
+            if location_changed {
+                self.apply_entry(format::child_key(parent_id, &old.name, old.item_id), None)
+                    .await?;
+                self.apply_entry(
+                    format::name_key(parent_id, &names::collision_key(&old.name)),
+                    None,
+                )
+                .await?;
+            }
+        }
 
         if let Some((name_key, child_key)) = name_slot {
             self.apply_entry(
@@ -910,15 +909,16 @@ impl<'s, S: PageSource> CatalogWriter<'s, S> {
             }
         }
         if let Some(old) = &old
-            && let Some(parent_id) = old.parent_id {
-                self.apply_entry(format::child_key(parent_id, &old.name, old.item_id), None)
-                    .await?;
-                self.apply_entry(
-                    format::name_key(parent_id, &names::collision_key(&old.name)),
-                    None,
-                )
+            && let Some(parent_id) = old.parent_id
+        {
+            self.apply_entry(format::child_key(parent_id, &old.name, old.item_id), None)
                 .await?;
-            }
+            self.apply_entry(
+                format::name_key(parent_id, &names::collision_key(&old.name)),
+                None,
+            )
+            .await?;
+        }
         self.apply_entry(
             format::item_key(deletion.item_id),
             Some(IndexValue::Item(deletion.clone())),

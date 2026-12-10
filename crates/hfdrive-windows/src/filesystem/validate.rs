@@ -205,9 +205,10 @@ fn check_overlaps(
 ) -> FsResult<bool> {
     // State/cache/staging must not live inside (or contain) a sync root.
     if let Ok(Some(state)) = canonicalize_existing(&context.state_dir)
-        && overlaps(final_path, &state) {
-            return Err(FsError::OverlapsConfiguredRoot { other: state });
-        }
+        && overlaps(final_path, &state)
+    {
+        return Err(FsError::OverlapsConfiguredRoot { other: state });
+    }
 
     for configured in &context.configured_roots {
         // A configured root that cannot be opened — an inaccessible or
@@ -225,9 +226,7 @@ fn check_overlaps(
                 if overlaps(final_path, &other) {
                     return Err(FsError::OverlapsConfiguredRoot { other });
                 }
-                if !unresolved.is_empty()
-                    && alias_tail_overlaps(final_path, &other, &unresolved)
-                {
+                if !unresolved.is_empty() && alias_tail_overlaps(final_path, &other, &unresolved) {
                     // The alias tail cannot be ruled out: a short name in it
                     // may name the candidate's own spelling, and the overlap
                     // is rejected.
@@ -439,7 +438,9 @@ fn final_path_of(path: &Path) -> Option<std::path::PathBuf> {
     }
     .ok()?;
     let mut buffer = vec![0u16; 32_768];
-    let len = unsafe { GetFinalPathNameByHandleW(handle, &mut buffer, GETFINALPATHNAMEBYHANDLE_FLAGS(0)) };
+    let len = unsafe {
+        GetFinalPathNameByHandleW(handle, &mut buffer, GETFINALPATHNAMEBYHANDLE_FLAGS(0))
+    };
     unsafe {
         let _ = CloseHandle(handle);
     }
@@ -462,7 +463,9 @@ fn final_path_of(path: &Path) -> Option<std::path::PathBuf> {
 fn looks_like_short_name(component: &str) -> bool {
     let (stem, extension) = component
         .split_once('.')
-        .map_or((component, None), |(stem, extension)| (stem, Some(extension)));
+        .map_or((component, None), |(stem, extension)| {
+            (stem, Some(extension))
+        });
     !stem.is_empty()
         && stem.chars().count() <= 8
         && stem.chars().all(is_legal_short_name_character)
@@ -510,9 +513,11 @@ fn canonicalize_ancestry(path: &Path) -> (std::path::PathBuf, Vec<std::ffi::OsSt
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut current = path.to_path_buf();
     loop {
-        if let Some(canonical) = final_path_of(&current)
-            .or_else(|| std::fs::canonicalize(&current).ok().map(|path| path.to_path_buf()))
-        {
+        if let Some(canonical) = final_path_of(&current).or_else(|| {
+            std::fs::canonicalize(&current)
+                .ok()
+                .map(|path| path.to_path_buf())
+        }) {
             let mut result = canonical;
             for segment in tail.iter().rev() {
                 result.push(segment);
@@ -660,9 +665,12 @@ mod tests {
             std::ffi::OsString::from("LONGNA~1"),
             std::ffi::OsString::from("Long Child Name"),
         ];
-        assert!(!alias_tail_overlaps_with(candidate, other, &unresolved, |_| {
-            Some("LONGNA~1".to_owned())
-        }));
+        assert!(!alias_tail_overlaps_with(
+            candidate,
+            other,
+            &unresolved,
+            |_| { Some("LONGNA~1".to_owned()) }
+        ));
     }
 
     /// An unresolvable 8.3 tail never proves non-overlap: the candidate's own
@@ -677,13 +685,24 @@ mod tests {
             std::ffi::OsString::from("LONGNA~1"),
             std::ffi::OsString::from("Drive"),
         ];
-        assert!(alias_tail_overlaps_with(candidate, other, &unresolved, |_| {
-            Some("LONGNA~1".to_owned())
-        }));
-        assert!(!alias_tail_overlaps_with(candidate, other, &unresolved, |_| {
-            Some("OTHER~1".to_owned())
-        }));
-        assert!(alias_tail_overlaps_with(candidate, other, &unresolved, |_| None));
+        assert!(alias_tail_overlaps_with(
+            candidate,
+            other,
+            &unresolved,
+            |_| { Some("LONGNA~1".to_owned()) }
+        ));
+        assert!(!alias_tail_overlaps_with(
+            candidate,
+            other,
+            &unresolved,
+            |_| { Some("OTHER~1".to_owned()) }
+        ));
+        assert!(alias_tail_overlaps_with(
+            candidate,
+            other,
+            &unresolved,
+            |_| None
+        ));
     }
 
     #[test]
@@ -694,7 +713,12 @@ mod tests {
             std::ffi::OsString::from("LONGNA~1"),
             std::ffi::OsString::from("Long Child Name"),
         ];
-        assert!(!alias_tail_overlaps_with(candidate, other, &unresolved, |_| None));
+        assert!(!alias_tail_overlaps_with(
+            candidate,
+            other,
+            &unresolved,
+            |_| None
+        ));
     }
 
     #[test]
@@ -736,7 +760,12 @@ mod tests {
                 Some("LONGFILE.TXT".to_owned())
             }
         ));
-        assert!(alias_tail_overlaps_with(candidate, other, &unresolved, |_| None));
+        assert!(alias_tail_overlaps_with(
+            candidate,
+            other,
+            &unresolved,
+            |_| None
+        ));
     }
 
     #[test]

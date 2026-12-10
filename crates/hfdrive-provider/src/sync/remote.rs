@@ -652,7 +652,10 @@ where
         pending: &mut std::collections::HashMap<String, ParkedIngest<T>>,
         target: &str,
         session: hfdrive_hf::StagedIngested<T>,
-    ) -> (std::sync::Arc<DrainCompletion>, hfdrive_hf::StagedIngested<T>) {
+    ) -> (
+        std::sync::Arc<DrainCompletion>,
+        hfdrive_hf::StagedIngested<T>,
+    ) {
         let completion = std::sync::Arc::new(DrainCompletion::default());
         pending
             .entry(target.to_owned())
@@ -821,7 +824,10 @@ where
             const MAX_PENDING_INGESTED: usize = 8;
             let mut drains = Vec::new();
             let mut pending = self.pending_ingested.lock().await;
-            while pending.values().filter(|entry| entry.live.is_some()).count()
+            while pending
+                .values()
+                .filter(|entry| entry.live.is_some())
+                .count()
                 >= MAX_PENDING_INGESTED
             {
                 let Some(idle) = pending
@@ -839,9 +845,10 @@ where
                 drains.push((idle, completion, session));
             }
             let entry = pending.entry(checkpoint.target_key.clone()).or_default();
-            let previous = entry
-                .live
-                .replace((ingested, observed.load(std::sync::atomic::Ordering::Relaxed)));
+            let previous = entry.live.replace((
+                ingested,
+                observed.load(std::sync::atomic::Ordering::Relaxed),
+            ));
             if let Some((session, _)) = previous {
                 let completion = std::sync::Arc::new(DrainCompletion::default());
                 entry.draining.push(completion.clone());
@@ -2134,7 +2141,8 @@ mod tests {
             while std::time::Instant::now() < deadline {
                 {
                     let pending = live.pending_ingested.lock().await;
-                    if let Some((stage, _)) = pending.values().find_map(|entry| entry.live.as_ref()) {
+                    if let Some((stage, _)) = pending.values().find_map(|entry| entry.live.as_ref())
+                    {
                         let commit = stage.upload_commit();
                         if commit.block_uploads_inflight() {
                             *probe_slot.lock().unwrap() = Some(commit);

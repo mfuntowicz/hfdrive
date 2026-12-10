@@ -143,11 +143,7 @@ fn project_conflict(
         competing_operation_ids,
         revisions,
         original_names: record.original_names.clone(),
-        detected_at: conflict_timestamp(
-            record
-                .detected_at_ms
-                .ok_or_else(unsupported_conflict)?,
-        )?,
+        detected_at: conflict_timestamp(record.detected_at_ms.ok_or_else(unsupported_conflict)?)?,
         resolution_state,
     })
 }

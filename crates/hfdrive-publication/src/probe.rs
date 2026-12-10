@@ -1836,12 +1836,13 @@ async fn write_probe_capture(
             .map_err(|_| ProbeError::Staging)?;
     }
     if let Ok(metadata) = tokio::fs::metadata(path).await
-        && metadata.len() == probe_payload_len() {
-            let digest = hash_file(path, cancel).await?;
-            if digest == probe_payload_sha256() {
-                return Ok((probe_payload_len(), digest));
-            }
+        && metadata.len() == probe_payload_len()
+    {
+        let digest = hash_file(path, cancel).await?;
+        if digest == probe_payload_sha256() {
+            return Ok((probe_payload_len(), digest));
         }
+    }
     let mut file = tokio::fs::File::create(path)
         .await
         .map_err(|_| ProbeError::Staging)?;

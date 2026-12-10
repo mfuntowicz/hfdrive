@@ -136,15 +136,16 @@ fn is_reserved_device_name(name: &str) -> bool {
     const SUPERSCRIPT: &[char] = &['¹', '²', '³'];
     for prefix in NUMERIC {
         if let Some(rest) = upper.strip_prefix(prefix)
-            && rest.len() == 1 {
-                let c = rest.chars().next().unwrap();
-                if c.is_ascii_digit() && c != '0' {
-                    return true;
-                }
-                if SUPERSCRIPT.contains(&c) {
-                    return true;
-                }
+            && rest.len() == 1
+        {
+            let c = rest.chars().next().unwrap();
+            if c.is_ascii_digit() && c != '0' {
+                return true;
             }
+            if SUPERSCRIPT.contains(&c) {
+                return true;
+            }
+        }
     }
     false
 }

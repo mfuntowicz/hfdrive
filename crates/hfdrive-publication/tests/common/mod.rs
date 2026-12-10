@@ -643,11 +643,11 @@ impl ProbeTransport for FixtureProbeTransport {
     ) -> Result<PublishOutcome, PublicationError> {
         let expected = expected.as_str().to_owned();
         self.owned(key)?;
-        Ok(self.remote.lock().unwrap().replace(
-            key.as_str(),
-            &expected,
-            body.as_bytes().to_vec(),
-        ))
+        Ok(self
+            .remote
+            .lock()
+            .unwrap()
+            .replace(key.as_str(), &expected, body.as_bytes().to_vec()))
     }
 
     async fn delete_owned(

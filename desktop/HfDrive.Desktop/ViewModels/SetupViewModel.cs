@@ -1695,6 +1695,7 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
         var scope = BeginScope();
         Guid previewId = _previewId;
         bool acceptPublicHistory = PublicHistoryConsent;
+        bool acceptReview = ReviewConsent;
         IsBusy = true;
         BusyText = _preview is { Enable: true } ? "Enabling HF Drive…" : "Connecting the local folder…";
         ErrorText = null;
@@ -1706,6 +1707,7 @@ public sealed partial class SetupViewModel : ObservableObject, IDisposable
                     OperationId = Guid.NewGuid(),
                     PreviewId = previewId,
                     AcceptPublicHistory = acceptPublicHistory,
+                    AcceptReview = acceptReview,
                 }, request.Token)
                 .ConfigureAwait(true);
             if (IsScopeStale(scope)) return;

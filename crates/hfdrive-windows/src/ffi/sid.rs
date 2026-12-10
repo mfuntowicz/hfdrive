@@ -128,10 +128,12 @@ pub(crate) fn is_valid_sid(psid: PSID) -> bool {
 pub(crate) fn find_logon_sid(groups: &[SID_AND_ATTRIBUTES]) -> Option<OwnedSid> {
     let logon_flag = SE_GROUP_LOGON_ID as u32;
     for group in groups {
-        if group.Attributes & logon_flag == logon_flag && is_valid_sid(group.Sid)
-            && let Ok(owned) = OwnedSid::copy_from(group.Sid) {
-                return Some(owned);
-            }
+        if group.Attributes & logon_flag == logon_flag
+            && is_valid_sid(group.Sid)
+            && let Ok(owned) = OwnedSid::copy_from(group.Sid)
+        {
+            return Some(owned);
+        }
     }
     None
 }

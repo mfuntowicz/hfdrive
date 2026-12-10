@@ -632,11 +632,12 @@ pub async fn classify_observation(
     // 2. Resolve echoes by the journaled paths even while the registry still
     //    names the rename source, or already hides a deleted item.
     if let Some(applied_item) = echo.matching_item(relative_path, &facts)
-        && item_id.is_none_or(|item| item == applied_item) {
-            return Classification::Echo {
-                item_id: applied_item,
-            };
-        }
+        && item_id.is_none_or(|item| item == applied_item)
+    {
+        return Classification::Echo {
+            item_id: applied_item,
+        };
+    }
     if let Ok(actions) = state
         .list_local_actions(connection, Some(LocalActionState::InProgress))
         .await
@@ -720,9 +721,10 @@ pub async fn classify_observation(
 
     // 3. Exclusion gating: excluded subtrees never produce work.
     if let Some(item_id) = item_id
-        && excluded_here(state, connection, item_id).await {
-            return Classification::Excluded;
-        }
+        && excluded_here(state, connection, item_id).await
+    {
+        return Classification::Excluded;
+    }
 
     // A plain occupant of a pending or requeued `CreatePlaceholder` target is
     // never that item's content: the interrupted creation refused to
@@ -733,82 +735,80 @@ pub async fn classify_observation(
     if !matches!(
         action,
         WatchAction::Removed | WatchAction::RenamedFrom | WatchAction::RenamedTo
-    )
-        && let Some(live) = live
-            && is_supported_new_entry(live, &components)
-        {
-            let is_directory = live.identity.attributes & 0x10 != 0; // FILE_ATTRIBUTE_DIRECTORY
-            match create_target_occupant(state, connection, root_item_id, relative_path, live).await
-            {
-                Some(CreateTargetOccupant::FreshCreation { action_id }) => {
+    ) && let Some(live) = live
+        && is_supported_new_entry(live, &components)
+    {
+        let is_directory = live.identity.attributes & 0x10 != 0; // FILE_ATTRIBUTE_DIRECTORY
+        match create_target_occupant(state, connection, root_item_id, relative_path, live).await {
+            Some(CreateTargetOccupant::FreshCreation { action_id }) => {
+                return Classification::Created {
+                    item_id: ItemId::new(),
+                    is_directory,
+                    state: live.clone(),
+                    replaces: Some(action_id),
+                };
+            }
+            Some(CreateTargetOccupant::ReplacementContent {
+                item_id,
+                completed,
+                same_object,
+            }) => {
+                if completed && !same_object {
                     return Classification::Created {
                         item_id: ItemId::new(),
                         is_directory,
                         state: live.clone(),
-                        replaces: Some(action_id),
+                        replaces: None,
                     };
                 }
-                Some(CreateTargetOccupant::ReplacementContent {
+                let observation = match state.observation(connection, item_id).await {
+                    Ok(observation) => observation,
+                    Err(_) => return Classification::RescanRequired,
+                };
+                if let Some(classification) = clean_presence_classification(
                     item_id,
-                    completed,
-                    same_object,
-                }) => {
-                    if completed && !same_object {
-                        return Classification::Created {
-                            item_id: ItemId::new(),
-                            is_directory,
-                            state: live.clone(),
-                            replaces: None,
-                        };
-                    }
-                    let observation = match state.observation(connection, item_id).await {
-                        Ok(observation) => observation,
-                        Err(_) => return Classification::RescanRequired,
-                    };
-                    if let Some(classification) = clean_presence_classification(
-                        item_id,
-                        observation.as_ref(),
-                        live.usn.and_then(|usn| u64::try_from(usn).ok()),
-                        hfdrive_windows::filesystem::volume::placeholder_state(
-                            live.identity.attributes,
-                            live.identity.reparse_tag,
-                        )
-                        .is_in_sync(),
-                    ) {
-                        return classification;
-                    }
-                    return Classification::ContentChanged {
-                        item_id,
-                        state: live.clone(),
-                    };
+                    observation.as_ref(),
+                    live.usn.and_then(|usn| u64::try_from(usn).ok()),
+                    hfdrive_windows::filesystem::volume::placeholder_state(
+                        live.identity.attributes,
+                        live.identity.reparse_tag,
+                    )
+                    .is_in_sync(),
+                ) {
+                    return classification;
                 }
-                Some(CreateTargetOccupant::Recorded) => return Classification::Ignored,
-                None => {}
+                return Classification::ContentChanged {
+                    item_id,
+                    state: live.clone(),
+                };
             }
+            Some(CreateTargetOccupant::Recorded) => return Classification::Ignored,
+            None => {}
         }
+    }
 
     if !matches!(
         action,
         WatchAction::Removed | WatchAction::RenamedFrom | WatchAction::RenamedTo
-    )
-        && let (Some(item_id), Some(live)) = (item_id, live.as_ref()) {
-            let observation = match state.observation(connection, item_id).await {
-                Ok(observation) => observation,
-                Err(_) => return Classification::RescanRequired,
-            };
-            if let Some(classification) = clean_presence_classification(
-                item_id,
-                observation.as_ref(),
-                live.usn.and_then(|usn| u64::try_from(usn).ok()),
-                hfdrive_windows::filesystem::volume::placeholder_state(
-                    live.identity.attributes,
-                    live.identity.reparse_tag,
-                )
-                .is_in_sync(),
-            ) {
-                return classification;
-            }
+    ) && let (Some(item_id), Some(live)) = (item_id, live.as_ref())
+    {
+        let observation = match state.observation(connection, item_id).await {
+            Ok(observation) => observation,
+            Err(_) => return Classification::RescanRequired,
+        };
+        if let Some(classification) = clean_presence_classification(
+            item_id,
+            observation.as_ref(),
+            live.usn.and_then(|usn| u64::try_from(usn).ok()),
+            hfdrive_windows::filesystem::volume::placeholder_state(
+                live.identity.attributes,
+                live.identity.reparse_tag,
+            )
+            .is_in_sync(),
+        ) {
+            return classification;
         }
+    }
     // 4. Disappearances require scan evidence.
     if matches!(action, WatchAction::Removed) || live.is_none() {
         return match item_id {
@@ -960,10 +960,7 @@ pub async fn create_target_occupant(
             )
             .await
         }?;
-        if let Ok(children) = state
-            .list_children(connection, Some(parent), false)
-            .await
-        {
+        if let Ok(children) = state.list_children(connection, Some(parent), false).await {
             for child in children {
                 if child.item_id != item.item_id
                     && names_equivalent(&child.name, target_name)

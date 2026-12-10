@@ -80,12 +80,13 @@ impl Provider {
                     .get_account(selected)
                     .await
                     .map_err(state_error)?
-                    && record.status != AccountStatus::NeedsSignIn {
-                        self.state
-                            .set_account_status(selected, AccountStatus::NeedsSignIn)
-                            .await
-                            .map_err(state_error)?;
-                    }
+                    && record.status != AccountStatus::NeedsSignIn
+                {
+                    self.state
+                        .set_account_status(selected, AccountStatus::NeedsSignIn)
+                        .await
+                        .map_err(state_error)?;
+                }
                 if snapshot
                     .active_login
                     .as_ref()
@@ -216,11 +217,10 @@ impl Provider {
         // error propagation.
         let mut avatar_backfill_attempted = false;
         loop {
-            if !avatar_backfill_attempted
-                && let Some(profile) = self.auth.active_profile() {
-                    avatar_backfill_attempted = true;
-                    self.auth.backfill_avatar(profile.account_key).await;
-                }
+            if !avatar_backfill_attempted && let Some(profile) = self.auth.active_profile() {
+                avatar_backfill_attempted = true;
+                self.auth.backfill_avatar(profile.account_key).await;
+            }
             let account_generation = self.account_generation();
             if let Err(error) = self.synchronize_account().await {
                 // Synchronizing the account failed and its token epoch was
@@ -332,9 +332,10 @@ impl Provider {
         *engine_account = None;
         // Revoke memory first, even if SQLite or credential removal is unavailable.
         if let Some(error) = self.auth.sign_out().await.err().map(account::failure)
-            && failure.is_none() {
-                failure = Some(error);
-            }
+            && failure.is_none()
+        {
+            failure = Some(error);
+        }
         let accounts = match self.state.list_accounts().await {
             Ok(accounts) => accounts,
             Err(error) => {

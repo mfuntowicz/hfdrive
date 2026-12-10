@@ -1670,7 +1670,8 @@ mod tests {
             Err(PublicationError::KeyOutOfScope)
         ));
         assert!(matches!(
-            mine.delete_owned(&lease, std::slice::from_ref(&foreign), &cancel).await,
+            mine.delete_owned(&lease, std::slice::from_ref(&foreign), &cancel)
+                .await,
             Err(PublicationError::KeyOutOfScope)
         ));
     }

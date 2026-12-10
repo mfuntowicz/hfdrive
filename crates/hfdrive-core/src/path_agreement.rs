@@ -308,9 +308,10 @@ impl PathAgreement {
             }
             if let (DesiredState::Content { size, sha256 }, Some(candidate)) =
                 (&pending.desired, &pending.evidence.candidate)
-                && (candidate.size != *size || candidate.sha256 != *sha256) {
-                    return Err(shape());
-                }
+                && (candidate.size != *size || candidate.sha256 != *sha256)
+            {
+                return Err(shape());
+            }
             if pending.intent.is_some()
                 && !matches!(
                     pending.kind,

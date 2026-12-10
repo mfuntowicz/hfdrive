@@ -36,12 +36,13 @@ use crate::{
 /// evidence — a resumed bootstrap must not be forced through another review
 /// because its own probe recorded results. The first credential reference is
 /// fenced into the existing review; replacing one invalidates that document.
-const REVIEWED_INPUTS: [&str; 18] = [
+const REVIEWED_INPUTS: [&str; 19] = [
     "binding",
     "mode",
     "visibility",
     "enable",
     "established",
+    "requires_review",
     "binding_observed",
     "root_item_id",
     "bootstrap",
@@ -304,7 +305,13 @@ impl Provider {
         // Public visibility is verified, before inventory/control reads or any
         // later planning failure can abandon that observation.
         let live = self
-            .read_live_namespace(profile, &setup, registered, accepted_visibility_revision, activation_pin)
+            .read_live_namespace(
+                profile,
+                &setup,
+                registered,
+                accepted_visibility_revision,
+                activation_pin,
+            )
             .await?;
         if let Some(installed) = live.installed_visibility_revision {
             accepted_visibility_revision = installed;
@@ -329,6 +336,7 @@ impl Provider {
                 &live,
                 initialization_complete,
                 request.accept_public_history,
+                request.accept_review,
             )
         } else {
             plan_dispatch(
@@ -336,6 +344,7 @@ impl Provider {
                 &accepted,
                 &live,
                 request.accept_public_history,
+                request.accept_review,
             )
         };
         // The Public observation (including its in-memory quiesce) was
@@ -651,6 +660,7 @@ impl Provider {
                 request.accept_public_history,
             )),
             &release_guard,
+            plan.initialize_head,
         )
         .await
     }
@@ -987,6 +997,7 @@ impl Provider {
             capability_evidence,
             replay_visibility,
             original,
+            false,
         )
         .await
     }
@@ -995,6 +1006,7 @@ impl Provider {
     /// only if no newer preview has advanced the revision captured before its
     /// remote observation. The accepted revision is checked again inside the
     /// engine's final runtime-map release, after the durable pause lookup.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn release_installed_connection_with_visibility_cas(
         &self,
         account_key: hfdrive_core::ids::AccountKey,
@@ -1003,6 +1015,7 @@ impl Provider {
         capability_evidence: Option<wire::ProbeStorageResult>,
         replay_visibility: Option<(bool, u64, bool)>,
         original: &crate::sync::registry::AdmissionGuard,
+        reconcile_after_resume: bool,
     ) -> Result<wire::ConnectResult, wire::ProtocolError> {
         let engine = self
             .engine
@@ -1093,6 +1106,16 @@ impl Provider {
                 original,
             )
             .await?;
+        }
+        // A writable Enable's first round runs as soon as the release has
+        // resumed the runtime, before the result status is measured. A durable
+        // pause that won the release leaves the runtime paused, so this is a
+        // no-op round; drive() itself records any health failure.
+        if reconcile_after_resume {
+            engine
+                .reconcile_now(connection)
+                .await
+                .map_err(engine_failure)?;
         }
         drop(engine_account);
         Ok(wire::ConnectResult {
@@ -1311,6 +1334,22 @@ fn require_public_consent(
     Ok(())
 }
 
+/// A preview that requires collision review authorizes dispatch only with the
+/// caller's explicit acceptance of that exact reviewed plan. Checked while
+/// planning, before any binding, probe, HEAD or registration effect.
+fn require_review_consent(
+    reviewed: &ReviewedSetup,
+    accept_review: bool,
+) -> Result<(), wire::ProtocolError> {
+    if reviewed.requires_review && !accept_review {
+        return Err(error(
+            wire::ProtocolErrorCode::InvalidRequest,
+            "The preview requires review of its collisions; accept the reviewed plan before connecting",
+        ));
+    }
+    Ok(())
+}
+
 /// One live read-only namespace observation.
 pub(crate) struct LiveNamespace {
     /// Visibility freshly observed for this dispatch.
@@ -1330,6 +1369,10 @@ struct ReviewedSetup {
     mode: StoredMode,
     visibility: wire::Visibility,
     enable: bool,
+    /// Whether the accepted preview requires explicit review of its
+    /// collision plan. A preview without the field is an incomplete review
+    /// and is rejected like any other missing reviewed input.
+    requires_review: bool,
     /// Durable review identity, independent of the latest replaceable
     /// namespace-derived `enable` bit.
     established: bool,
@@ -1386,6 +1429,10 @@ impl ReviewedSetup {
         };
         let enable = accepted
             .get("enable")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(missing)?;
+        let requires_review = accepted
+            .get("requires_review")
             .and_then(serde_json::Value::as_bool)
             .ok_or_else(missing)?;
         // Older previews derive the same identity from their original enable
@@ -1445,6 +1492,7 @@ impl ReviewedSetup {
             mode,
             visibility,
             enable,
+            requires_review,
             established,
             binding_observed,
             binding_confirmed,
@@ -1517,8 +1565,10 @@ fn plan_dispatch(
     accepted: &serde_json::Value,
     live: &LiveNamespace,
     accept_public_history: bool,
+    accept_review: bool,
 ) -> Result<DispatchPlan, wire::ProtocolError> {
     let reviewed = ReviewedSetup::from_preview(accepted)?;
+    require_review_consent(&reviewed, accept_review)?;
     require_public_consent(reviewed.visibility, accept_public_history)?;
     require_established_namespace(&reviewed, live)?;
     require_established_for_read_only(&reviewed, live)?;
@@ -1565,8 +1615,10 @@ fn plan_resumption(
     live: &LiveNamespace,
     initialization_complete: bool,
     accept_public_history: bool,
+    accept_review: bool,
 ) -> Result<DispatchPlan, wire::ProtocolError> {
     let reviewed = ReviewedSetup::from_preview(accepted)?;
+    require_review_consent(&reviewed, accept_review)?;
     require_public_consent(live.visibility, accept_public_history)?;
     require_established_namespace(&reviewed, live)?;
     let reviewed_record = reviewed.binding_record(binding)?;
@@ -1952,6 +2004,7 @@ mod tests {
             },
             "enable": enable,
             "established": !enable,
+            "requires_review": false,
             "binding_observed": false,
             "root_item_id": root_item().to_string(),
             "bootstrap": serde_json::to_value(ids).unwrap(),
@@ -1993,14 +2046,14 @@ mod tests {
             FINGERPRINT,
         );
         let live = observed(wire::Visibility::Public, WorkspaceState::Enable);
-        let refused = plan_dispatch(&binding, &accepted, &live, false).unwrap_err();
+        let refused = plan_dispatch(&binding, &accepted, &live, false, false).unwrap_err();
         assert!(matches!(
             refused.code,
             wire::ProtocolErrorCode::InvalidRequest
         ));
         // The consent is exactly what unlocks the mutations: without it no
         // dispatch exists, so nothing can be created, probed or written.
-        let plan = plan_dispatch(&binding, &accepted, &live, true).unwrap();
+        let plan = plan_dispatch(&binding, &accepted, &live, true, false).unwrap();
         assert_eq!(
             plan.mutations(),
             vec!["create_binding", "capability_probe", "initialize_head"]
@@ -2016,7 +2069,7 @@ mod tests {
         );
         let live = observed(wire::Visibility::Private, WorkspaceState::Enable);
         assert_eq!(
-            plan_dispatch(&binding, &accepted, &live, false)
+            plan_dispatch(&binding, &accepted, &live, false, false)
                 .unwrap()
                 .mutations(),
             vec!["create_binding", "capability_probe", "initialize_head"]
@@ -2027,18 +2080,72 @@ mod tests {
         // before any probe or other mutation.
         let now_public = observed(wire::Visibility::Public, WorkspaceState::Enable);
         assert!(matches!(
-            plan_resumption(&binding, &accepted, &now_public, false, false)
+            plan_resumption(&binding, &accepted, &now_public, false, false, false)
                 .unwrap_err()
                 .code,
             wire::ProtocolErrorCode::InvalidRequest
         ));
         assert_eq!(
-            plan_resumption(&binding, &accepted, &now_public, false, true)
+            plan_resumption(&binding, &accepted, &now_public, false, true, false)
                 .unwrap_err()
                 .code,
             wire::ProtocolErrorCode::PreviewChanged,
             "even with public consent, a finalized replay never recreates a missing binding"
         );
+    }
+
+    // ---- reviewed collision consent before any mutation ----
+
+    #[test]
+    fn reviewed_collisions_require_explicit_acceptance() {
+        let binding = drive_binding();
+        let mut accepted = preview_json(
+            &bootstrap(),
+            "writable",
+            wire::Visibility::Private,
+            true,
+            None,
+            FINGERPRINT,
+        );
+        accepted["requires_review"] = serde_json::Value::Bool(true);
+        let live = observed(wire::Visibility::Private, WorkspaceState::Enable);
+
+        let refused = plan_dispatch(&binding, &accepted, &live, false, false).unwrap_err();
+        assert_eq!(refused.code, wire::ProtocolErrorCode::InvalidRequest);
+        assert!(
+            refused.message.contains("requires review"),
+            "the refusal names the missing review consent: {refused:?}"
+        );
+
+        let plan = plan_dispatch(&binding, &accepted, &live, false, true).unwrap();
+        assert_eq!(
+            plan.mutations(),
+            vec!["create_binding", "capability_probe", "initialize_head"]
+        );
+
+        // A connected replay enforces the same consent before any mutation.
+        let mut established = preview_json(
+            &bootstrap(),
+            "writable",
+            wire::Visibility::Private,
+            false,
+            established_head_ids(),
+            FINGERPRINT,
+        );
+        established["requires_review"] = serde_json::Value::Bool(true);
+        let record = WorkspaceBindingRecord::new(&binding, root_item(), &bootstrap());
+        let live = observed(
+            wire::Visibility::Private,
+            WorkspaceState::Established {
+                head: established_head(),
+                binding: Some(record),
+            },
+        );
+        let refused =
+            plan_resumption(&binding, &established, &live, true, false, false).unwrap_err();
+        assert_eq!(refused.code, wire::ProtocolErrorCode::InvalidRequest);
+        let plan = plan_resumption(&binding, &established, &live, true, false, true).unwrap();
+        assert_eq!(plan.mutations(), vec!["capability_probe"]);
     }
 
     // ---- read-only zero writes ----
@@ -2061,7 +2168,7 @@ mod tests {
                 binding: None,
             },
         );
-        let plan = plan_dispatch(&binding, &accepted, &live, false).unwrap();
+        let plan = plan_dispatch(&binding, &accepted, &live, false, false).unwrap();
         assert!(
             plan.mutations().is_empty(),
             "read-only sends no binding, probe or write"
@@ -2073,7 +2180,7 @@ mod tests {
         legacy_registration_markers["binding_confirmed"] = serde_json::Value::Bool(true);
         legacy_registration_markers["binding_dispatched"] = serde_json::Value::Bool(true);
         assert!(
-            plan_dispatch(&binding, &legacy_registration_markers, &live, false)
+            plan_dispatch(&binding, &legacy_registration_markers, &live, false, false)
                 .expect("read-only registration is not remote binding ownership")
                 .mutations()
                 .is_empty()
@@ -2088,9 +2195,9 @@ mod tests {
             FINGERPRINT,
         );
         let fresh = observed(wire::Visibility::Private, WorkspaceState::Enable);
-        let refusal = plan_dispatch(&binding, &enable, &fresh, false).unwrap_err();
+        let refusal = plan_dispatch(&binding, &enable, &fresh, false, false).unwrap_err();
         assert!(matches!(refusal.code, wire::ProtocolErrorCode::Conflict));
-        let refusal = plan_resumption(&binding, &enable, &fresh, false, false).unwrap_err();
+        let refusal = plan_resumption(&binding, &enable, &fresh, false, false, false).unwrap_err();
         assert!(matches!(refusal.code, wire::ProtocolErrorCode::Conflict));
 
         let accepted = preview_json(
@@ -2109,7 +2216,7 @@ mod tests {
             },
         );
         assert!(
-            plan_resumption(&binding, &accepted, &live, false, false)
+            plan_resumption(&binding, &accepted, &live, false, false, false)
                 .unwrap()
                 .mutations()
                 .is_empty()
@@ -2124,7 +2231,7 @@ mod tests {
             },
         );
         assert!(matches!(
-            plan_resumption(&binding, &accepted, &drifted, false, false)
+            plan_resumption(&binding, &accepted, &drifted, false, false, false)
                 .unwrap_err()
                 .code,
             wire::ProtocolErrorCode::Conflict
@@ -2153,7 +2260,7 @@ mod tests {
             },
         );
         assert!(
-            plan_dispatch(&binding, &attached, &live, false)
+            plan_dispatch(&binding, &attached, &live, false, false)
                 .unwrap()
                 .mutations()
                 .is_empty(),
@@ -2161,7 +2268,7 @@ mod tests {
         );
         attached["mode"] = serde_json::json!("writable");
         assert_eq!(
-            plan_dispatch(&binding, &attached, &live, false)
+            plan_dispatch(&binding, &attached, &live, false, false)
                 .unwrap()
                 .mutations(),
             vec!["capability_probe"],
@@ -2181,7 +2288,7 @@ mod tests {
             wire::Visibility::Private,
             WorkspaceState::ResumableBootstrap(record),
         );
-        let plan = plan_dispatch(&binding, &enable, &interrupted, false).unwrap();
+        let plan = plan_dispatch(&binding, &enable, &interrupted, false, false).unwrap();
         assert!(!plan.create_binding);
         assert!(plan.initialize_head);
     }
@@ -2208,7 +2315,7 @@ mod tests {
                 binding: None,
             },
         );
-        let refusal = plan_dispatch(&binding, &accepted, &initialized, true).unwrap_err();
+        let refusal = plan_dispatch(&binding, &accepted, &initialized, true, false).unwrap_err();
         assert!(matches!(
             refusal.code,
             wire::ProtocolErrorCode::PreviewChanged
@@ -2220,12 +2327,13 @@ mod tests {
             wire::Visibility::Private,
             WorkspaceState::ResumableBootstrap(winner),
         );
-        let refusal = plan_dispatch(&binding, &accepted, &racing, true).unwrap_err();
+        let refusal = plan_dispatch(&binding, &accepted, &racing, true, false).unwrap_err();
         assert!(matches!(
             refusal.code,
             wire::ProtocolErrorCode::PreviewChanged
         ));
-        let refusal = plan_resumption(&binding, &accepted, &racing, false, true).unwrap_err();
+        let refusal =
+            plan_resumption(&binding, &accepted, &racing, false, true, false).unwrap_err();
         assert!(matches!(
             refusal.code,
             wire::ProtocolErrorCode::PreviewChanged
@@ -2245,7 +2353,7 @@ mod tests {
             wire::Visibility::Private,
             WorkspaceState::ResumableBootstrap(foreign),
         );
-        let refusal = plan_dispatch(&binding, &accepted, &foreign, true).unwrap_err();
+        let refusal = plan_dispatch(&binding, &accepted, &foreign, true, false).unwrap_err();
         assert!(matches!(refusal.code, wire::ProtocolErrorCode::Conflict));
     }
 
@@ -2271,7 +2379,7 @@ mod tests {
             wire::Visibility::Private,
             WorkspaceState::ResumableBootstrap(record.clone()),
         );
-        let plan = plan_resumption(&binding, &accepted, &resumable, false, true).unwrap();
+        let plan = plan_resumption(&binding, &accepted, &resumable, false, true, false).unwrap();
         assert!(plan.initialize_head);
         assert!(
             !plan.create_binding,
@@ -2285,7 +2393,7 @@ mod tests {
         );
         // The normal dispatch path recognizes the very same interrupted
         // bootstrap and reuses the same identities.
-        let retry = plan_dispatch(&binding, &accepted, &resumable, true).unwrap();
+        let retry = plan_dispatch(&binding, &accepted, &resumable, true, false).unwrap();
         assert!(retry.initialize_head);
         assert_eq!(retry.reviewed.bootstrap, ids);
         assert!(!retry.create_binding);
@@ -2298,7 +2406,7 @@ mod tests {
                 binding: Some(record),
             },
         );
-        let plan = plan_resumption(&binding, &accepted, &committed, true, true).unwrap();
+        let plan = plan_resumption(&binding, &accepted, &committed, true, true, false).unwrap();
         assert!(!plan.initialize_head);
         assert_eq!(plan.mutations(), vec!["capability_probe"]);
 
@@ -2317,6 +2425,7 @@ mod tests {
             &observed(wire::Visibility::Private, WorkspaceState::Enable),
             false,
             true,
+            false,
         )
         .unwrap_err();
         assert!(matches!(refusal.code, wire::ProtocolErrorCode::Conflict));
@@ -2337,7 +2446,7 @@ mod tests {
         );
         let fresh = observed(wire::Visibility::Private, WorkspaceState::Enable);
         assert_eq!(
-            plan_dispatch(&binding, &accepted, &fresh, false)
+            plan_dispatch(&binding, &accepted, &fresh, false, false)
                 .unwrap_err()
                 .code,
             wire::ProtocolErrorCode::UnsupportedFormat
@@ -2348,8 +2457,8 @@ mod tests {
             WorkspaceState::ResumableBootstrap(record),
         );
         for failure in [
-            plan_dispatch(&binding, &accepted, &interrupted, false).unwrap_err(),
-            plan_resumption(&binding, &accepted, &interrupted, false, false).unwrap_err(),
+            plan_dispatch(&binding, &accepted, &interrupted, false, false).unwrap_err(),
+            plan_resumption(&binding, &accepted, &interrupted, false, false, false).unwrap_err(),
         ] {
             assert_eq!(failure.code, wire::ProtocolErrorCode::UnsupportedFormat);
         }
@@ -2370,7 +2479,7 @@ mod tests {
             WorkspaceState::ResumableBootstrap(record),
         );
         assert_eq!(
-            plan_resumption(&binding, &authored, &interrupted, false, false)
+            plan_resumption(&binding, &authored, &interrupted, false, false, false)
                 .unwrap()
                 .mutations(),
             vec!["capability_probe", "initialize_head"]
@@ -2397,7 +2506,7 @@ mod tests {
             },
         );
         assert!(
-            plan_resumption(&binding, &accepted, &exact, false, true)
+            plan_resumption(&binding, &accepted, &exact, false, true, false)
                 .unwrap()
                 .initialize_head
         );
@@ -2413,12 +2522,12 @@ mod tests {
             },
         );
         assert!(matches!(
-            plan_resumption(&binding, &accepted, &advanced, false, true)
+            plan_resumption(&binding, &accepted, &advanced, false, true, false)
                 .unwrap_err()
                 .code,
             wire::ProtocolErrorCode::PreviewChanged
         ));
-        let completed = plan_resumption(&binding, &accepted, &advanced, true, true).unwrap();
+        let completed = plan_resumption(&binding, &accepted, &advanced, true, true, false).unwrap();
         assert!(!completed.initialize_head);
     }
 
@@ -2450,10 +2559,10 @@ mod tests {
         // Without the independent identity this exact shape authorizes a
         // binding create, probe and initial HEAD. It must instead produce no
         // dispatch at all: zero remote writes, even with no first Applied row.
-        let refusal = plan_resumption(&binding, &accepted, &missing, false, true)
+        let refusal = plan_resumption(&binding, &accepted, &missing, false, true, false)
             .expect_err("an established attachment is never reinitialized");
         assert_eq!(refusal.code, wire::ProtocolErrorCode::Conflict);
-        let refusal = plan_dispatch(&binding, &accepted, &missing, true)
+        let refusal = plan_dispatch(&binding, &accepted, &missing, true, false)
             .expect_err("fresh dispatch cannot bypass established identity either");
         assert_eq!(refusal.code, wire::ProtocolErrorCode::Conflict);
     }
@@ -2480,8 +2589,8 @@ mod tests {
             },
         );
         for error in [
-            plan_dispatch(&binding, &accepted, &missing, false).unwrap_err(),
-            plan_resumption(&binding, &accepted, &missing, true, false).unwrap_err(),
+            plan_dispatch(&binding, &accepted, &missing, false, false).unwrap_err(),
+            plan_resumption(&binding, &accepted, &missing, true, false, false).unwrap_err(),
         ] {
             assert_eq!(error.code, wire::ProtocolErrorCode::PreviewChanged);
         }
@@ -2502,7 +2611,7 @@ mod tests {
         );
         let mut drifted = observed(wire::Visibility::Private, WorkspaceState::Enable);
         drifted.fingerprint = "different".to_owned();
-        let refusal = plan_dispatch(&binding, &accepted, &drifted, true).unwrap_err();
+        let refusal = plan_dispatch(&binding, &accepted, &drifted, true, false).unwrap_err();
         assert!(matches!(
             refusal.code,
             wire::ProtocolErrorCode::PreviewChanged
@@ -2562,7 +2671,7 @@ mod tests {
                 },
             ),
         ] {
-            let refusal = plan_resumption(&binding, &accepted, &missing, false, false)
+            let refusal = plan_resumption(&binding, &accepted, &missing, false, false, false)
                 .expect_err("missing confirmed binding stops replay before any mutation");
             assert_eq!(refusal.code, wire::ProtocolErrorCode::PreviewChanged);
         }
@@ -2582,10 +2691,10 @@ mod tests {
         accepted["binding_observed"] = serde_json::Value::Bool(false);
         accepted["binding_confirmed"] = serde_json::Value::Bool(true);
         let missing = observed(wire::Visibility::Private, WorkspaceState::Enable);
-        let refusal = plan_dispatch(&binding, &accepted, &missing, false)
+        let refusal = plan_dispatch(&binding, &accepted, &missing, false, false)
             .expect_err("confirmed ownership is independent of the old consent bit");
         assert_eq!(refusal.code, wire::ProtocolErrorCode::PreviewChanged);
-        let refusal = plan_resumption(&binding, &accepted, &missing, false, false)
+        let refusal = plan_resumption(&binding, &accepted, &missing, false, false, false)
             .expect_err("a retry after registry confirmation performs no writes");
         assert_eq!(refusal.code, wire::ProtocolErrorCode::PreviewChanged);
     }
@@ -2634,7 +2743,7 @@ mod tests {
             wire::Visibility::Private,
             WorkspaceState::ResumableBootstrap(record),
         );
-        let plan = plan_dispatch(&binding, &accepted, &live, false).unwrap();
+        let plan = plan_dispatch(&binding, &accepted, &live, false, false).unwrap();
         assert!(!plan.create_binding);
         assert!(plan.initialize_head);
     }
@@ -2652,7 +2761,7 @@ mod tests {
         );
         dispatched["binding_dispatched"] = serde_json::Value::Bool(true);
         let missing = observed(wire::Visibility::Private, WorkspaceState::Enable);
-        let refusal = plan_dispatch(&binding, &dispatched, &missing, false)
+        let refusal = plan_dispatch(&binding, &dispatched, &missing, false, false)
             .expect_err("a dispatched identity is never replaced by a second create");
         assert_eq!(refusal.code, wire::ProtocolErrorCode::PreviewChanged);
 
@@ -2669,7 +2778,7 @@ mod tests {
             wire::Visibility::Private,
             WorkspaceState::ResumableBootstrap(record),
         );
-        let refusal = plan_dispatch(&binding, &established, &head_lost, false)
+        let refusal = plan_dispatch(&binding, &established, &head_lost, false, false)
             .expect_err("retained HEAD evidence makes later HEAD loss non-initializable");
         assert_eq!(refusal.code, wire::ProtocolErrorCode::Conflict);
     }
@@ -2689,7 +2798,7 @@ mod tests {
         rejected["binding_create_rejected"] = serde_json::Value::Bool(true);
         rejected["binding_create_unanswered"] = serde_json::Value::Bool(false);
         let missing = observed(wire::Visibility::Private, WorkspaceState::Enable);
-        let plan = plan_dispatch(&binding, &rejected, &missing, false)
+        let plan = plan_dispatch(&binding, &rejected, &missing, false, false)
             .expect("proven non-creation permits a fresh guarded create");
         assert!(plan.create_binding);
         assert!(plan.initialize_head);
@@ -2719,8 +2828,8 @@ mod tests {
         let mut second = first.clone();
         second["probe_run_id"] = serde_json::json!(second_id.to_string());
 
-        let first_plan = plan_dispatch(&binding, &first, &live, false).unwrap();
-        let second_plan = plan_dispatch(&binding, &second, &live, false).unwrap();
+        let first_plan = plan_dispatch(&binding, &first, &live, false, false).unwrap();
+        let second_plan = plan_dispatch(&binding, &second, &live, false, false).unwrap();
         assert_eq!(
             first_plan.reviewed.bootstrap,
             second_plan.reviewed.bootstrap

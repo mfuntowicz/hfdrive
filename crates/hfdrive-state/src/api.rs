@@ -990,6 +990,47 @@ impl AccountStore {
             .await
     }
 
+    /// Records one entry's retry classification and deadline without
+    /// advancing its durable state. Capture/upload failures happen before a
+    /// legal state transition exists, so the retry is scheduled separately:
+    /// the entry's state, snapshot, payload and candidate evidence stay
+    /// exactly as they were.
+    pub async fn schedule_outbox_retry(
+        &self,
+        connection_id: ConnectionId,
+        operation_id: OperationId,
+        retry_class: RetryClass,
+        next_attempt_at_ms: Option<u64>,
+    ) -> Result<OutboxEntry, StateError> {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| {
+                db.schedule_outbox_retry(
+                    account,
+                    connection_id,
+                    operation_id,
+                    retry_class,
+                    next_attempt_at_ms,
+                )
+            })
+            .await
+    }
+
+    /// Drops one entry's parked retry classification and deadline in **any**
+    /// durable outbox state, without advancing its state or touching any
+    /// other evidence. A user-requested immediate retry drops timers no legal
+    /// state transition may carry.
+    pub async fn clear_outbox_retry(
+        &self,
+        connection_id: ConnectionId,
+        operation_id: OperationId,
+    ) -> Result<OutboxEntry, StateError> {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| db.clear_outbox_retry(account, connection_id, operation_id))
+            .await
+    }
+
     /// Completes one operation's local side. The outbox completion, the
     /// generation-guarded dirty clear (only when the observed generation still
     /// matches; a newer generation stays dirty and yields

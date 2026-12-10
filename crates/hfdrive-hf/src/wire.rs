@@ -498,19 +498,20 @@ pub(crate) fn parse_whoami_owners(bytes: &[u8]) -> Result<Vec<WhoamiOwner>, Nati
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     seen.insert(out[0].owner_id.as_str().to_owned());
     if let Some(orgs) = object.get("orgs")
-        && !orgs.is_null() {
-            let orgs = orgs.as_array().ok_or(NativeError::InvalidResponse)?;
-            if orgs.len() > 256 {
+        && !orgs.is_null()
+    {
+        let orgs = orgs.as_array().ok_or(NativeError::InvalidResponse)?;
+        if orgs.len() > 256 {
+            return Err(NativeError::InvalidResponse);
+        }
+        for org in orgs {
+            let entry = whoami_entry(org, OwnerKind::Organization, "org")?;
+            if !seen.insert(entry.owner_id.as_str().to_owned()) {
                 return Err(NativeError::InvalidResponse);
             }
-            for org in orgs {
-                let entry = whoami_entry(org, OwnerKind::Organization, "org")?;
-                if !seen.insert(entry.owner_id.as_str().to_owned()) {
-                    return Err(NativeError::InvalidResponse);
-                }
-                out.push(entry);
-            }
+            out.push(entry);
         }
+    }
     Ok(out)
 }
 

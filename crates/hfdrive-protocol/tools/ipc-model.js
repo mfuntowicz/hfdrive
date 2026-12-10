@@ -100,7 +100,7 @@ const REQUESTS = {
   probe_storage: ["operation_id:uuid", "connection_id:uuid", "run_id:uuid"],
   repair_storage: ["operation_id:uuid", "connection_id:uuid", "credentials_from_connection_id:uuid", "staging_operation_id:opt:uuid"],
   preview_connect: ["operation_id:uuid", "connection_id:uuid", "root_path:string", "mode:enum:connection_mode"],
-  connect: ["operation_id:uuid", "preview_id:uuid", "accept_public_history:bool"],
+  connect: ["operation_id:uuid", "preview_id:uuid", "accept_public_history:bool", "accept_review:default:bool"],
   pause: ["operation_id:uuid", "connection_id:opt:uuid"],
   resume: ["operation_id:uuid", "connection_id:opt:uuid"],
   set_pin: ["operation_id:uuid", "connection_id:uuid", "item_id:opt:uuid", "mode:enum:pin_mode"],
@@ -175,7 +175,7 @@ function parseField(spec) {
   const name = parts.shift();
   function parseType() {
     const kind = parts.shift();
-    if (kind === "opt" || kind === "arr") {
+    if (kind === "opt" || kind === "arr" || kind === "default") {
       return { modifier: kind, inner: parseType() };
     }
     return { modifier: null, kind, ref: parts.length ? parts.join(":") : null };

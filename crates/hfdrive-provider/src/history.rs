@@ -167,10 +167,7 @@ struct RemoteCommits<'a, R: RemoteOps> {
 impl<R: RemoteOps> CommitSource for RemoteCommits<'_, R> {
     type Error = RemoteError;
 
-    async fn load_commit(
-        &mut self,
-        commit_id: CommitId,
-    ) -> Result<Option<CommitV1>, Self::Error> {
+    async fn load_commit(&mut self, commit_id: CommitId) -> Result<Option<CommitV1>, Self::Error> {
         read_remote_commit(self.remote, self.workspace, commit_id, self.cancel).await
     }
 }

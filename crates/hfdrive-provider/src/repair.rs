@@ -559,7 +559,9 @@ where
             "The active account changed while the request was running; retry from the active account",
         ));
     }
-    runtime.quiesce(profile.account_key, target_id, &repair_guard).await?;
+    runtime
+        .quiesce(profile.account_key, target_id, &repair_guard)
+        .await?;
     if let Err(failure) = runtime
         .record_visibility(
             &inputs.guard,
@@ -572,7 +574,9 @@ where
         .await
     {
         if repair_guard.is_admitted() {
-            runtime.restore_pause(profile.account_key, target_id, &repair_guard).await?;
+            runtime
+                .restore_pause(profile.account_key, target_id, &repair_guard)
+                .await?;
         }
         return Err(failure);
     }
@@ -598,7 +602,9 @@ where
         }
         Ok(None) => {
             if repair_guard.is_admitted() {
-                runtime.restore_pause(profile.account_key, target_id, &repair_guard).await?;
+                runtime
+                    .restore_pause(profile.account_key, target_id, &repair_guard)
+                    .await?;
             }
             return Err(error(
                 wire::ProtocolErrorCode::Conflict,
@@ -617,7 +623,9 @@ where
                 Ok(None) | Err(_) => true,
             };
             if repair_guard.is_admitted() {
-                runtime.restore_pause(profile.account_key, target_id, &repair_guard).await?;
+                runtime
+                    .restore_pause(profile.account_key, target_id, &repair_guard)
+                    .await?;
             }
             return Err(crate::operations::state_error(state));
         }
@@ -633,7 +641,9 @@ where
             // must never stay paused in memory behind this result while the
             // durable setting is unpaused.
             if repair_guard.is_admitted() {
-                runtime.restore_pause(profile.account_key, target_id, &repair_guard).await?;
+                runtime
+                    .restore_pause(profile.account_key, target_id, &repair_guard)
+                    .await?;
             }
             false
         }
@@ -662,7 +672,9 @@ where
                 "storage repair committed but the runtime refresh failed; the connection stays recoverable"
             );
             if repair_guard.is_admitted() {
-                runtime.restore_pause(profile.account_key, target_id, &repair_guard).await?;
+                runtime
+                    .restore_pause(profile.account_key, target_id, &repair_guard)
+                    .await?;
             }
             return Ok(RepairOutcome {
                 connection_id: target_id,
@@ -1229,7 +1241,8 @@ impl RepairRuntime for Provider {
         connection: ConnectionId,
         guard: &crate::sync::registry::AdmissionGuard,
     ) -> Result<bool, wire::ProtocolError> {
-        self.refresh_connection_runtime(profile, connection, guard).await
+        self.refresh_connection_runtime(profile, connection, guard)
+            .await
     }
 
     async fn restore_pause(
@@ -1253,7 +1266,8 @@ impl RepairRuntime for Provider {
                 "The active account changed while the request was running; retry from the active account",
             ));
         }
-        self.restore_pause_intent(account_key, connection, guard).await
+        self.restore_pause_intent(account_key, connection, guard)
+            .await
     }
 }
 
@@ -1405,11 +1419,7 @@ mod tests {
     /// Verifies what the executor actually staged: the candidate record must
     /// carry the target's connection identity (rebound, not source), and the
     /// configured report outcome decides the run.
-    type ReportFor = dyn Fn(
-            &SupplementalCredentialRecord,
-            ProbeRequest,
-            ConnectionId,
-        ) -> ProbeReport
+    type ReportFor = dyn Fn(&SupplementalCredentialRecord, ProbeRequest, ConnectionId) -> ProbeReport
         + Send
         + Sync;
 
@@ -1496,10 +1506,7 @@ mod tests {
             verification: RepairVerification<'_>,
         ) -> impl Future<Output = Result<ProbeRunOutcome, wire::ProtocolError>> + Send {
             assert_eq!(candidate, &self.expected, "A verifies its own pair");
-            let report = passing_report(
-                *verification.probe.run_id.as_uuid(),
-                target.connection_id,
-            );
+            let report = passing_report(*verification.probe.run_id.as_uuid(), target.connection_id);
             async move {
                 self.state
                     .stage_storage_repair_credentials(
@@ -2971,13 +2978,14 @@ mod tests {
             // keeps its tree instead of deleting under a root whose native
             // retirement is unproven.
             if self.unsettled
-                && let Some(directory) = self.directory.take() {
-                    tracing::error!(
-                        path = %directory.path().display(),
-                        "the sync root teardown never settled; its root tree is kept"
-                    );
-                    let _ = directory.keep();
-                }
+                && let Some(directory) = self.directory.take()
+            {
+                tracing::error!(
+                    path = %directory.path().display(),
+                    "the sync root teardown never settled; its root tree is kept"
+                );
+                let _ = directory.keep();
+            }
         }
     }
 
@@ -3465,7 +3473,11 @@ mod tests {
         provider.switch_session_for_test(Some(profile.clone()));
         assert!(
             provider
-                .refresh_connection_runtime(&profile, target, &crate::sync::registry::AdmissionGuard::always())
+                .refresh_connection_runtime(
+                    &profile,
+                    target,
+                    &crate::sync::registry::AdmissionGuard::always()
+                )
                 .await
                 .unwrap(),
             "the existing repair target starts with an active runtime"
@@ -3483,7 +3495,13 @@ mod tests {
         let repair_provider = provider.clone();
         let account_key = profile.account_key;
         let restore = tokio::spawn(async move {
-            RepairRuntime::restore_pause(&*repair_provider, account_key, target, &crate::sync::registry::AdmissionGuard::always()).await
+            RepairRuntime::restore_pause(
+                &*repair_provider,
+                account_key,
+                target,
+                &crate::sync::registry::AdmissionGuard::always(),
+            )
+            .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(2), reached_rx)
             .await
@@ -3762,7 +3780,11 @@ mod tests {
         let refresh_a_profile = profile.clone();
         let refresh_a = tokio::spawn(async move {
             refresh_a_provider
-                .refresh_connection_runtime(&refresh_a_profile, target, &crate::sync::registry::AdmissionGuard::always())
+                .refresh_connection_runtime(
+                    &refresh_a_profile,
+                    target,
+                    &crate::sync::registry::AdmissionGuard::always(),
+                )
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(10), reached_rx)
@@ -3779,7 +3801,11 @@ mod tests {
         .expect("repair B commits after A");
         assert!(
             provider
-                .refresh_connection_runtime(&profile, target, &crate::sync::registry::AdmissionGuard::always())
+                .refresh_connection_runtime(
+                    &profile,
+                    target,
+                    &crate::sync::registry::AdmissionGuard::always()
+                )
                 .await
                 .unwrap(),
             "repair B's refresh completes before A's"

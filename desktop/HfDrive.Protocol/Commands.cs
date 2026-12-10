@@ -449,6 +449,14 @@ public sealed record ConnectRequest
     /// the preview reports a public bucket.
     /// </summary>
     public required bool AcceptPublicHistory { get; init; }
+
+    /// <summary>
+    /// Explicit consent to the reviewed plan; required when the preview reports
+    /// that collision review is required. Optional on the wire: absent means
+    /// false, which leaves a requires-review preview unaccepted and the
+    /// provider rejects the connect.
+    /// </summary>
+    public bool AcceptReview { get; init; } = false;
 }
 
 /// <summary>connect result.</summary>

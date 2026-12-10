@@ -2,8 +2,8 @@
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::{
-    GetTokenInformation, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-    TOKEN_USER, TokenGroups, TokenIntegrityLevel, TokenSessionId, TokenUser,
+    GetTokenInformation, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenGroups,
+    TokenIntegrityLevel, TokenSessionId, TokenUser,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 

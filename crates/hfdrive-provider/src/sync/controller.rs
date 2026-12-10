@@ -39,8 +39,8 @@ use crate::sync::observe::{
     classify_observation, resolve_item,
 };
 use crate::sync::outbox::{
-    IntentKind, PendingContent, PhaseStep, SyncIntent, display_timestamp, intent_entry, next_step,
-    parse_intent,
+    IntentKind, PendingContent, PhaseStep, SyncIntent, allows_remote_dispatch, display_timestamp,
+    intent_entry, next_step, parse_intent,
 };
 use crate::sync::plan::PlanCache;
 use crate::sync::publish::{PublishError, RoundContext, RoundOutcome, run_round, upload_entry};
@@ -179,9 +179,10 @@ pub struct ConnectionHealth {
     /// [`HealthError::InventoryUnstarted`] instead, never this flag.
     pub ordinary_incomplete: bool,
     /// Current ordinary evidence: true only after a publication round
-    /// observed a complete ordinary inventory with zero known drift and zero
-    /// exact-path issues. Round and listing failures, and every drift, issue
-    /// or incomplete-inventory outcome, leave it false. It is the evidence
+    /// observed a complete ordinary inventory with zero known drift, zero
+    /// outstanding exact manual Hub actions and zero exact-path issues. Round
+    /// and listing failures, and every drift, manual-action, issue or
+    /// incomplete-inventory outcome, leave it false. It is the evidence
     /// under which a completed local discovery may replace its own
     /// [`HealthError::LocalDiscovery`] error with nothing; without it the
     /// discovery instead projects [`HealthError::InventoryUnstarted`]. Since
@@ -410,6 +411,22 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
     pub fn remote(&self) -> &R {
         &self.remote
     }
+}
+
+/// True when one active outbox entry may be captured/uploaded by this pass.
+/// Retry-parked entries (`NeedsUser`/`NeedsAuth`) and backoff entries whose
+/// deadline has not arrived are excluded: recapturing them every pass would
+/// spin on the same failure and could never make progress.
+fn upload_pass_eligible(entry: &OutboxEntry, now: u64) -> bool {
+    allows_remote_dispatch(entry, true, now)
+        && matches!(
+            entry.state,
+            OutboxState::Observed | OutboxState::SnapshotReady
+        )
+        && matches!(
+            next_step(entry, now),
+            PhaseStep::Capture | PhaseStep::Upload
+        )
 }
 
 /// A durable clean flag alone is not deletion-safety evidence. The current
@@ -2638,16 +2655,20 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
         // partial pages is never a synced tree.
         health.ordinary_incomplete = outcome.ordinary_incomplete;
         // The invariant: ordinary evidence is current only after an observed
-        // complete ordinary inventory with zero known drift and zero
-        // exact-path issues. Every weaker outcome — unobserved, incomplete,
-        // drifting or issue-bearing — leaves it false, and the round failure
-        // arms clear it, so `scan_local` can never clear the work error back
-        // to `UpToDate` on stale or partial evidence.
+        // complete ordinary inventory with zero known drift, zero outstanding
+        // exact manual Hub actions and zero exact-path issues. Every weaker
+        // outcome — unobserved, incomplete, drifting, manual-action or
+        // issue-bearing — leaves it false, and the round failure arms clear
+        // it, so `scan_local` can never clear the work error back to
+        // `UpToDate` on stale or partial evidence.
         health.ordinary_current = outcome.ordinary_inventory_observed
             && !outcome.ordinary_incomplete
             && outcome.ordinary_drift == 0
+            && outcome.ordinary_manual == 0
             && outcome.ordinary_issues.is_empty();
-        if outcome.ordinary_drift > 0 || !outcome.ordinary_issues.is_empty() {
+        let manual = outcome.ordinary_manual;
+        let other_drift = outcome.ordinary_drift.saturating_sub(manual);
+        if other_drift > 0 || !outcome.ordinary_issues.is_empty() {
             // Ordinary drift and exact-path issues are real work failures.
             // An incomplete walk may accompany them, but the failure stays
             // visible rather than being softened into pending evidence.
@@ -2658,7 +2679,7 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             }
             message.push_str(&format!(
                 "ordinary synchronization has {} unresolved change(s) and {} exact-path issue(s) pending",
-                outcome.ordinary_drift,
+                other_drift,
                 outcome.ordinary_issues.len()
             ));
             for issue in outcome.ordinary_issues.iter().take(3) {
@@ -2666,6 +2687,14 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                 message.push_str(issue);
             }
             health.last_error = Some(HealthError::Work(message));
+            self.reconcile_requested.store(true, Ordering::Release);
+        } else if manual > 0 {
+            // A guarded remote deletion is impossible, so the exact Hub
+            // removal is a user action, not a provider failure. Keep the tree
+            // non-current and surface the instruction without an error state.
+            health.last_error = Some(HealthError::InventoryIncomplete(format!(
+                "{manual} action(s) required in the Hub; follow the exact removal instructions"
+            )));
             self.reconcile_requested.store(true, Ordering::Release);
         } else if health.ordinary_incomplete {
             // A partial walk with no known drift is pending evidence, not a
@@ -2716,18 +2745,11 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             return;
         }
         let superseded = crate::sync::plan::superseded_uncaptured(&entries);
+        let now = now_ms();
         let eligible = entries
             .into_iter()
             .filter(|entry| {
-                !superseded.contains(&entry.operation_id)
-                    && matches!(
-                        entry.state,
-                        OutboxState::Observed | OutboxState::SnapshotReady
-                    )
-                    && matches!(
-                        next_step(entry, now_ms()),
-                        PhaseStep::Capture | PhaseStep::Upload
-                    )
+                !superseded.contains(&entry.operation_id) && upload_pass_eligible(entry, now)
             })
             .collect::<Vec<_>>();
         let mut in_flight = FuturesUnordered::new();
@@ -3049,24 +3071,40 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
     }
 
     /// Clears every parked retry timer so the next drive re-attempts at once.
+    /// Whichever durable state an entry holds, its retry classification and
+    /// deadline are gone after this call: a parked publication is re-parked
+    /// as unresolved (its state step also clears the stale attempt errors),
+    /// and any other state — which no `PublishUnknown` edge can carry — has
+    /// its retry columns dropped directly.
     pub async fn retry_now(&self) -> Result<(), PublishError> {
         let entries = self
             .state
             .list_outbox(self.config.connection_id, None, u32::MAX)
             .await?;
         for entry in entries {
-            if entry.retry_class != hfdrive_state::RetryClass::None {
-                let _ = self
-                    .state
-                    .transition_outbox(
-                        self.config.connection_id,
-                        entry.operation_id,
-                        hfdrive_state::OutboxTransition::PublishUnknown {
-                            retry_class: hfdrive_state::RetryClass::None,
-                            next_attempt_at_ms: None,
-                        },
-                    )
-                    .await;
+            if entry.retry_class == hfdrive_state::RetryClass::None
+                && entry.next_attempt_at_ms.is_none()
+            {
+                continue;
+            }
+            let re_parked = self
+                .state
+                .transition_outbox(
+                    self.config.connection_id,
+                    entry.operation_id,
+                    hfdrive_state::OutboxTransition::PublishUnknown {
+                        retry_class: hfdrive_state::RetryClass::None,
+                        next_attempt_at_ms: None,
+                    },
+                )
+                .await;
+            if re_parked.is_err() {
+                // The state machine has no `PublishUnknown` edge out of this
+                // state; drop the timer directly instead of leaving the
+                // parked schedule in force.
+                self.state
+                    .clear_outbox_retry(self.config.connection_id, entry.operation_id)
+                    .await?;
             }
         }
         Ok(())
@@ -7662,6 +7700,69 @@ mod tests {
         fixture.state.close().await.unwrap();
     }
 
+    /// A manual-only round — a complete inventory whose only outstanding work
+    /// is an exact manual Hub action — is a pending user action, never a
+    /// provider failure and never current evidence; the projection persists
+    /// across rounds until the action is done. Manual actions never mask
+    /// other drift: the failure message counts exactly the drift that is not
+    /// a manual action.
+    #[tokio::test]
+    async fn manual_only_rounds_project_pending_action_and_never_claim_current() {
+        use crate::sync::test_support::connection_fixture;
+        let fixture = connection_fixture().await;
+        let (runtime, _cancel) = unlink_runtime(&fixture);
+        let manual_only = RoundOutcome {
+            ordinary_inventory_observed: true,
+            ordinary_manual: 1,
+            ..RoundOutcome::default()
+        };
+        for _ in 0..2 {
+            // The same durable manual action re-observed by a later round:
+            // still visible, still not a failure, still not current.
+            runtime.publish_health(&manual_only);
+            let health = runtime.health().await;
+            assert!(
+                !health.ordinary_current,
+                "an outstanding manual action is never current evidence"
+            );
+            let error = health
+                .last_error
+                .as_ref()
+                .expect("the action stays visible");
+            assert!(
+                !error.is_failure(),
+                "an exact manual Hub action is not a provider failure: {error:?}"
+            );
+            assert!(
+                error.message().contains("1 action(s) required in the Hub"),
+                "{}",
+                error.message()
+            );
+        }
+        // Manual actions never mask the other drift count.
+        runtime.publish_health(&RoundOutcome {
+            ordinary_inventory_observed: true,
+            ordinary_drift: 3,
+            ordinary_manual: 2,
+            ..RoundOutcome::default()
+        });
+        let health = runtime.health().await;
+        assert!(!health.ordinary_current);
+        let message = health.last_error.as_ref().unwrap().message();
+        assert!(
+            message.contains("1 unresolved change(s)"),
+            "manual actions are subtracted from the drift count: {message}"
+        );
+        // The user acts: the next zero-manual round is current again.
+        runtime.publish_health(&RoundOutcome {
+            ordinary_inventory_observed: true,
+            ..RoundOutcome::default()
+        });
+        assert!(runtime.health().await.ordinary_current);
+        runtime.disconnect().await.unwrap();
+        fixture.state.close().await.unwrap();
+    }
+
     /// A counts refresh holds no cloned snapshot across its await window:
     /// local evidence recorded while the counts reply is held survives the
     /// refresh (the update is atomic against the current health value). The
@@ -10746,5 +10847,344 @@ mod tests {
         }
         first.state.close().await.unwrap();
         second.state.close().await.unwrap();
+    }
+    #[test]
+    fn upload_pass_eligibility_excludes_retry_parked_entries() {
+        let item = ItemId::new();
+        let mut entry = intent_entry(
+            ConnectionId::new(),
+            OperationId::new(),
+            Some(item),
+            None,
+            None,
+            0,
+            &SyncIntent::Create {
+                item_id: *item.as_uuid(),
+                parent_id: *ItemId::new().as_uuid(),
+                name: "capture.bin".to_owned(),
+                kind: IntentKind::File,
+                content: Some(PendingContent {
+                    upload_id: *UploadId::new().as_uuid(),
+                    version_id: *VersionId::new().as_uuid(),
+                    modified_at: "2026-12-10T00:00:00Z".to_owned(),
+                }),
+            },
+        )
+        .unwrap();
+        let now = now_ms();
+        assert!(upload_pass_eligible(&entry, now));
+
+        entry.retry_class = hfdrive_state::RetryClass::Backoff;
+        entry.next_attempt_at_ms = Some(now + 60_000);
+        assert!(
+            !upload_pass_eligible(&entry, now),
+            "a backoff wait is not recaptured"
+        );
+        assert!(
+            upload_pass_eligible(&entry, now + 60_000),
+            "the same entry becomes eligible at its deadline"
+        );
+
+        entry.retry_class = hfdrive_state::RetryClass::NeedsUser;
+        entry.next_attempt_at_ms = None;
+        assert!(
+            !upload_pass_eligible(&entry, now),
+            "a user-actionable failure is not recaptured"
+        );
+        entry.retry_class = hfdrive_state::RetryClass::NeedsAuth;
+        assert!(
+            !upload_pass_eligible(&entry, now),
+            "an auth-parked entry is not recaptured"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_pass_does_not_recapture_retry_parked_entries() {
+        use crate::sync::test_support::connection_fixture;
+        let fixture = connection_fixture().await;
+        let remote = RecordingRemote {
+            head: None,
+            head_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            ingestions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            cas_commits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            bindings: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            publishes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            upload_window: None,
+        };
+        let cancel = CancellationToken::new();
+        let (_notifications, receiver) = mpsc::channel(1);
+        let runtime = ConnectionRuntime::start(
+            ConnectionConfig {
+                connection_id: fixture.connection,
+                workspace: fixture.workspace,
+                root_item_id: fixture.root_item,
+                device_id: DeviceId::new(),
+                root: fixture.root.clone(),
+                staging_dir: fixture.directory.path().join("snapshots"),
+                recovery_dir: fixture.directory.path().join("recovery"),
+                mode: hfdrive_state::ConnectionMode::Writable,
+                start_paused: true,
+            },
+            fixture.account.clone(),
+            remote,
+            Arc::new(Scheduler::new(Default::default())),
+            Arc::new(crate::sync::activity::ActivityRegistry::new()),
+            cancel.clone(),
+            receiver,
+        );
+        // Clear the in-memory pause without requesting a driver round: this
+        // test drives the upload pass directly.
+        runtime.paused.send_replace(false);
+
+        let mut operations = Vec::new();
+        for name in ["eligible.txt", "backoff.txt", "needs-user.txt"] {
+            std::fs::write(fixture.root.join(name), b"local bytes").unwrap();
+            let item_id = local_item(&fixture, name).await;
+            let entry = intent_entry(
+                fixture.connection,
+                OperationId::new(),
+                Some(item_id),
+                None,
+                None,
+                0,
+                &SyncIntent::Create {
+                    item_id: *item_id.as_uuid(),
+                    parent_id: *fixture.root_item.as_uuid(),
+                    name: name.to_owned(),
+                    kind: IntentKind::File,
+                    content: Some(PendingContent {
+                        upload_id: *UploadId::new().as_uuid(),
+                        version_id: *VersionId::new().as_uuid(),
+                        modified_at: "2026-12-10T00:00:00Z".to_owned(),
+                    }),
+                },
+            )
+            .unwrap();
+            operations.push(entry.operation_id);
+            fixture
+                .account
+                .record_observed_work(None, entry, None)
+                .await
+                .unwrap();
+        }
+        let retry_at = now_ms() + 60_000;
+        fixture
+            .account
+            .schedule_outbox_retry(
+                fixture.connection,
+                operations[1],
+                hfdrive_state::RetryClass::Backoff,
+                Some(retry_at),
+            )
+            .await
+            .unwrap();
+        fixture
+            .account
+            .schedule_outbox_retry(
+                fixture.connection,
+                operations[2],
+                hfdrive_state::RetryClass::NeedsUser,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let ctx_cancel = CancellationToken::new();
+        let ctx = runtime.round_context(&ctx_cancel);
+        runtime.upload_pass(&ctx).await;
+
+        let eligible = fixture
+            .account
+            .outbox_entry(fixture.connection, operations[0])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(eligible.state, OutboxState::PayloadReady);
+        for index in [1, 2] {
+            let entry = fixture
+                .account
+                .outbox_entry(fixture.connection, operations[index])
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                entry.state,
+                OutboxState::Observed,
+                "a retry-parked entry is not recaptured"
+            );
+            assert!(entry.snapshot_id.is_none());
+        }
+        let backoff = fixture
+            .account
+            .outbox_entry(fixture.connection, operations[1])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(backoff.retry_class, hfdrive_state::RetryClass::Backoff);
+        assert_eq!(backoff.next_attempt_at_ms, Some(retry_at));
+        let needs_user = fixture
+            .account
+            .outbox_entry(fixture.connection, operations[2])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(needs_user.retry_class, hfdrive_state::RetryClass::NeedsUser);
+        assert_eq!(needs_user.next_attempt_at_ms, None);
+
+        cancel.cancel();
+        runtime.disconnect().await.unwrap();
+        fixture.state.close().await.unwrap();
+    }
+
+    /// `retry_now` drops every parked retry timer whatever durable state its
+    /// entry holds: the `PublishUnknown` transition carries the clearing out
+    /// of `MetadataReady`, and every other state — which no such edge can
+    /// carry — falls back to the state-independent clear. Nothing is left
+    /// parked and no fallback ever advances a state.
+    #[tokio::test]
+    async fn retry_now_clears_parked_timers_in_every_outbox_state() {
+        use crate::sync::test_support::{TestConnection, connection_fixture};
+
+        /// Records one fresh observed intent for a new local item.
+        async fn record_created(fixture: &TestConnection, operation: OperationId, name: &str) {
+            let item = ItemId::new();
+            let entry = intent_entry(
+                fixture.connection,
+                operation,
+                Some(item),
+                None,
+                None,
+                0,
+                &SyncIntent::Create {
+                    item_id: *item.as_uuid(),
+                    parent_id: *fixture.root_item.as_uuid(),
+                    name: name.to_owned(),
+                    kind: IntentKind::File,
+                    content: None,
+                },
+            )
+            .unwrap();
+            fixture.account.record_outbox(entry).await.unwrap();
+        }
+
+        let fixture = connection_fixture().await;
+        let (runtime, _cancel) = unlink_runtime(&fixture);
+        let parked_at = now_ms() + 60_000;
+
+        // A capture/upload failure parked before any legal state transition
+        // exists: `Observed` has no `PublishUnknown` edge, so only the
+        // state-independent clear can drop its timer.
+        let observed_op = OperationId::new();
+        record_created(&fixture, observed_op, "observed.bin").await;
+        fixture
+            .account
+            .schedule_outbox_retry(
+                fixture.connection,
+                observed_op,
+                hfdrive_state::RetryClass::Backoff,
+                Some(parked_at),
+            )
+            .await
+            .unwrap();
+
+        // A parked publication in `MetadataReady`: the `PublishUnknown`
+        // transition carries its clearing and re-parks it unresolved.
+        let ready_op = OperationId::new();
+        record_created(&fixture, ready_op, "ready.bin").await;
+        fixture
+            .account
+            .transition_outbox(
+                fixture.connection,
+                ready_op,
+                hfdrive_state::OutboxTransition::MetadataReady {
+                    candidate_commit: hfdrive_core::ids::CommitId::new(),
+                    candidate_head_json: serde_json::json!({"generation": "g1"}),
+                    expected_etag: "\"fixture\"".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        fixture
+            .account
+            .schedule_outbox_retry(
+                fixture.connection,
+                ready_op,
+                hfdrive_state::RetryClass::Backoff,
+                Some(parked_at),
+            )
+            .await
+            .unwrap();
+
+        // An already-parked uncertain publication: no further
+        // `PublishUnknown` edge exists, so only the fallback clear drops its
+        // timer.
+        let unknown_op = OperationId::new();
+        record_created(&fixture, unknown_op, "unknown.bin").await;
+        for transition in [
+            hfdrive_state::OutboxTransition::MetadataReady {
+                candidate_commit: hfdrive_core::ids::CommitId::new(),
+                candidate_head_json: serde_json::json!({"generation": "g2"}),
+                expected_etag: "\"fixture\"".to_owned(),
+            },
+            hfdrive_state::OutboxTransition::PublishUnknown {
+                retry_class: hfdrive_state::RetryClass::Backoff,
+                next_attempt_at_ms: Some(parked_at),
+            },
+        ] {
+            fixture
+                .account
+                .transition_outbox(fixture.connection, unknown_op, transition)
+                .await
+                .unwrap();
+        }
+
+        runtime.retry_now().await.unwrap();
+
+        for operation in [observed_op, ready_op, unknown_op] {
+            let entry = fixture
+                .account
+                .outbox_entry(fixture.connection, operation)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(entry.retry_class, hfdrive_state::RetryClass::None);
+            assert_eq!(entry.next_attempt_at_ms, None);
+        }
+        let observed = fixture
+            .account
+            .outbox_entry(fixture.connection, observed_op)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            observed.state,
+            OutboxState::Observed,
+            "the fallback clear never advances a state"
+        );
+        let ready = fixture
+            .account
+            .outbox_entry(fixture.connection, ready_op)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ready.state,
+            OutboxState::PublishUnknown,
+            "the transition re-parks the publication unresolved"
+        );
+        let unknown = fixture
+            .account
+            .outbox_entry(fixture.connection, unknown_op)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            unknown.state,
+            OutboxState::PublishUnknown,
+            "the fallback clear never advances a state"
+        );
+
+        runtime.disconnect().await.unwrap();
+        fixture.state.close().await.unwrap();
     }
 }

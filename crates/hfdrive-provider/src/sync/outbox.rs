@@ -477,9 +477,11 @@ pub enum PhaseStep {
 /// * metadata-only intents skip content states entirely.
 pub fn next_step(entry: &OutboxEntry, now_ms: u64) -> PhaseStep {
     if let Some(at) = entry.next_attempt_at_ms
-        && entry.retry_class != RetryClass::None && at > now_ms {
-            return PhaseStep::Wait;
-        }
+        && entry.retry_class != RetryClass::None
+        && at > now_ms
+    {
+        return PhaseStep::Wait;
+    }
     match entry.state {
         OutboxState::Observed => {
             let intent = parse_intent(entry).ok();

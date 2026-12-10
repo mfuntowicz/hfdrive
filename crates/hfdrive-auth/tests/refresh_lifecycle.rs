@@ -63,17 +63,18 @@ async fn await_authorization(manager: &AuthManager, session_id: Uuid) -> (String
         {
             let snapshot = receiver.borrow().clone();
             if let Some(session) = &snapshot.active_login
-                && session.session_id == session_id {
-                    if let Some(url) = &session.authorization_url {
-                        let pairs = query_pairs(url);
-                        return (
-                            pairs["redirect_uri"].clone(),
-                            pairs["state"].clone(),
-                            pairs["nonce"].clone(),
-                        );
-                    }
-                    assert!(!session.state.is_terminal());
+                && session.session_id == session_id
+            {
+                if let Some(url) = &session.authorization_url {
+                    let pairs = query_pairs(url);
+                    return (
+                        pairs["redirect_uri"].clone(),
+                        pairs["state"].clone(),
+                        pairs["nonce"].clone(),
+                    );
                 }
+                assert!(!session.state.is_terminal());
+            }
         }
         receiver.changed().await.expect("watch alive");
     }

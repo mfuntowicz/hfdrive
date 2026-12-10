@@ -311,14 +311,12 @@ impl CatalogPage {
 
 /// Non-destructive retention diagnostics. The type has no deletion method;
 /// remote garbage collection is not part of v1.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub struct RetentionSnapshot {
     pub epoch: u64,
     pub retained_commits: u64,
     pub pending_upload_reservations: u64,
 }
-
 
 /// Checks the record carries the `hfdrive` format identifier and a readable
 /// schema version.
@@ -964,13 +962,7 @@ fn commit_members(commit: &CommitV1) -> Vec<(String, Value)> {
         ("format".to_owned(), Value::Str(commit.format.clone())),
         (
             "operation_ids".to_owned(),
-            Value::Array(
-                commit
-                    .operation_ids
-                    .iter()
-                    .map(id_into_value)
-                    .collect(),
-            ),
+            Value::Array(commit.operation_ids.iter().map(id_into_value).collect()),
         ),
         (
             "parent_commit_id".to_owned(),

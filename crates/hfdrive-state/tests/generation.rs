@@ -7,15 +7,15 @@ mod common;
 
 use common::*;
 use hfdrive_core::ids::{
-    ActionId, CommitId, ConflictId, ItemId, OperationId, SnapshotId, TransferId, UploadId,
-    VersionId,
+    ActionId, CommitId, ConflictId, ConnectionId, ItemId, OperationId, SnapshotId, TransferId,
+    UploadId, VersionId,
 };
 use hfdrive_core::storage::{ObjectRef, PayloadKey, XetFileId};
 use hfdrive_state::{
-    BaselineKind, ConflictRecord, ConflictResolution, ConnectionMode, ItemKind, ItemRecord,
-    LocalAction, LocalActionKind, LocalActionState, OutboxEntry, OutboxState, OutboxTransition,
-    RetryClass, SetupDraft, StateError, StatePaths, StateStore, TransferDirection, TransferRecord,
-    TransferState,
+    AccountStore, BaselineKind, ConflictRecord, ConflictResolution, ConnectionMode, ItemKind,
+    ItemRecord, LocalAction, LocalActionKind, LocalActionState, OutboxEntry, OutboxState,
+    OutboxTransition, RetryClass, SetupDraft, StateError, StatePaths, StateStore,
+    TransferDirection, TransferRecord, TransferState,
 };
 
 async fn connected(
@@ -203,6 +203,139 @@ async fn outbox_only_moves_along_legal_edges_with_evidence() {
         .await
         .unwrap_err();
     assert!(matches!(error, StateError::IllegalOutboxTransition { .. }));
+    store.close().await.unwrap();
+}
+
+/// The user-requested immediate retry's clear is state-independent: at every
+/// one of the eight durable states it drops the parked retry classification
+/// and deadline and touches nothing else.
+#[tokio::test]
+async fn clear_outbox_retry_drops_parked_timers_in_every_state() {
+    /// Parks one entry's retry columns and proves the clear drops them at
+    /// exactly this state.
+    async fn parked_retry_clears(
+        account: &AccountStore,
+        connection_id: ConnectionId,
+        operation: OperationId,
+        state: OutboxState,
+    ) {
+        let entry = account
+            .schedule_outbox_retry(connection_id, operation, RetryClass::Backoff, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(entry.state, state);
+        assert_eq!(entry.retry_class, RetryClass::Backoff);
+        assert_eq!(entry.next_attempt_at_ms, Some(5_000));
+        let entry = account
+            .clear_outbox_retry(connection_id, operation)
+            .await
+            .unwrap();
+        assert_eq!(entry.state, state, "the clear never advances the state");
+        assert_eq!(entry.retry_class, RetryClass::None);
+        assert_eq!(entry.next_attempt_at_ms, None);
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = StateStore::open(StatePaths::new(tmp.path().to_path_buf()))
+        .await
+        .unwrap();
+    let key = account_key();
+    store.record_account(account_record(key)).await.unwrap();
+    let connection_id = connected(&store, key).await;
+    let account = store.open_account(key).await.unwrap();
+
+    let op = OperationId::new();
+    account
+        .record_outbox(OutboxEntry::observed(
+            connection_id,
+            op,
+            None,
+            0,
+            serde_json::json!({"kind": "content"}),
+        ))
+        .await
+        .unwrap();
+    parked_retry_clears(&account, connection_id, op, OutboxState::Observed).await;
+
+    let snapshot_id = SnapshotId::new();
+    account
+        .begin_snapshot(
+            connection_id,
+            snapshot_id,
+            tmp.path().join("staging").join("s1"),
+        )
+        .await
+        .unwrap();
+    account
+        .complete_snapshot(connection_id, snapshot_id, 7, digest(b"payload"))
+        .await
+        .unwrap();
+    account
+        .transition_outbox(
+            connection_id,
+            op,
+            OutboxTransition::SnapshotReady { snapshot_id },
+        )
+        .await
+        .unwrap();
+    parked_retry_clears(&account, connection_id, op, OutboxState::SnapshotReady).await;
+
+    account
+        .transition_outbox(
+            connection_id,
+            op,
+            OutboxTransition::PayloadReady {
+                object_ref: object_ref(),
+            },
+        )
+        .await
+        .unwrap();
+    parked_retry_clears(&account, connection_id, op, OutboxState::PayloadReady).await;
+
+    account
+        .transition_outbox(
+            connection_id,
+            op,
+            OutboxTransition::MetadataReady {
+                candidate_commit: CommitId::new(),
+                candidate_head_json: serde_json::json!({"generation": "g1"}),
+                expected_etag: "etag-1".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    parked_retry_clears(&account, connection_id, op, OutboxState::MetadataReady).await;
+
+    // A parked uncertain publication: no `PublishUnknown` edge leads out of
+    // `PublishUnknown`, so only the state-independent clear drops its timer.
+    account
+        .transition_outbox(
+            connection_id,
+            op,
+            OutboxTransition::PublishUnknown {
+                retry_class: RetryClass::Backoff,
+                next_attempt_at_ms: Some(5_000),
+            },
+        )
+        .await
+        .unwrap();
+    parked_retry_clears(&account, connection_id, op, OutboxState::PublishUnknown).await;
+
+    account
+        .transition_outbox(connection_id, op, OutboxTransition::Published)
+        .await
+        .unwrap();
+    parked_retry_clears(&account, connection_id, op, OutboxState::Published).await;
+
+    account
+        .transition_outbox(connection_id, op, OutboxTransition::LocalApplyPending)
+        .await
+        .unwrap();
+    parked_retry_clears(&account, connection_id, op, OutboxState::LocalApplyPending).await;
+
+    account.complete_outbox(connection_id, op).await.unwrap();
+    parked_retry_clears(&account, connection_id, op, OutboxState::Complete).await;
+
     store.close().await.unwrap();
 }
 
@@ -669,5 +802,80 @@ async fn work_counts_measure_distinct_dirty_files_without_materializing_registry
         4,
         "maintenance traversal includes nested items, not only root children"
     );
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn retry_scheduling_updates_retry_columns_without_advancing_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = StateStore::open(StatePaths::new(tmp.path().to_path_buf()))
+        .await
+        .unwrap();
+    let key = account_key();
+    store.record_account(account_record(key)).await.unwrap();
+    let connection_id = connected(&store, key).await;
+    let account = store.open_account(key).await.unwrap();
+
+    let op = OperationId::new();
+    account
+        .record_outbox(OutboxEntry::observed(
+            connection_id,
+            op,
+            None,
+            0,
+            serde_json::json!({"kind": "content"}),
+        ))
+        .await
+        .unwrap();
+
+    // Put the entry in SnapshotReady so the scheduling write is proven to
+    // leave both the state and its snapshot evidence untouched.
+    let snapshot_id = SnapshotId::new();
+    account
+        .begin_snapshot(
+            connection_id,
+            snapshot_id,
+            tmp.path().join("staging").join("retry"),
+        )
+        .await
+        .unwrap();
+    account
+        .complete_snapshot(connection_id, snapshot_id, 7, digest(b"payload"))
+        .await
+        .unwrap();
+    let entry = account
+        .transition_outbox(
+            connection_id,
+            op,
+            OutboxTransition::SnapshotReady { snapshot_id },
+        )
+        .await
+        .unwrap();
+    assert_eq!(entry.state, OutboxState::SnapshotReady);
+
+    let scheduled = account
+        .schedule_outbox_retry(connection_id, op, RetryClass::Backoff, Some(12_345))
+        .await
+        .unwrap();
+    assert_eq!(scheduled.state, OutboxState::SnapshotReady);
+    assert_eq!(scheduled.snapshot_id, Some(snapshot_id));
+    assert_eq!(scheduled.retry_class, RetryClass::Backoff);
+    assert_eq!(scheduled.next_attempt_at_ms, Some(12_345));
+
+    let reread = account
+        .outbox_entry(connection_id, op)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reread, scheduled, "the schedule is durable");
+
+    let parked = account
+        .schedule_outbox_retry(connection_id, op, RetryClass::NeedsUser, None)
+        .await
+        .unwrap();
+    assert_eq!(parked.state, OutboxState::SnapshotReady);
+    assert_eq!(parked.retry_class, RetryClass::NeedsUser);
+    assert_eq!(parked.next_attempt_at_ms, None);
+
     store.close().await.unwrap();
 }

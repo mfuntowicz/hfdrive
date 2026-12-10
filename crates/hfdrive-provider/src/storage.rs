@@ -689,9 +689,10 @@ impl Provider {
                 move || {
                     #[cfg(test)]
                     if let Some(gate) = test_gate
-                        && !gate.wait_and_is_current() {
-                            return false;
-                        }
+                        && !gate.wait_and_is_current()
+                    {
+                        return false;
+                    }
                     admission.is_current() && write_guard.is_admitted()
                 },
             )
@@ -902,10 +903,7 @@ impl Provider {
                     .open_account(profile.account_key)
                     .await
                     .map_err(crate::operations::state_error)?
-                    .settings(format!(
-                        "connection/{}/disconnected",
-                        record.connection_id
-                    ))
+                    .settings(format!("connection/{}/disconnected", record.connection_id))
                     .await
                     .map_err(crate::operations::state_error)?
                     .is_some_and(|row| row.value_json != serde_json::Value::Bool(false));
@@ -1365,12 +1363,8 @@ impl Provider {
                 }
                 Err(failure) => {
                     return Err(match failure {
-                        crate::sync::EngineError::ConnectionRemoved => {
-                            ConnectEntryFailure::Removed
-                        }
-                        crate::sync::EngineError::Disconnected => {
-                            ConnectEntryFailure::Disconnected
-                        }
+                        crate::sync::EngineError::ConnectionRemoved => ConnectEntryFailure::Removed,
+                        crate::sync::EngineError::Disconnected => ConnectEntryFailure::Disconnected,
                         failure => ConnectEntryFailure::Failed(engine_failure(failure)),
                     });
                 }
@@ -1428,10 +1422,14 @@ impl Provider {
         connection: Option<uuid::Uuid>,
         paused: bool,
     ) -> Result<Vec<uuid::Uuid>, wire::ProtocolError> {
-        let evidence = ReservationEvidence::capture(self, &wire::Request::Pause(wire::PauseRequest {
-            operation_id: uuid::Uuid::new_v4(),
-            connection_id: connection,
-        }), Some(profile))
+        let evidence = ReservationEvidence::capture(
+            self,
+            &wire::Request::Pause(wire::PauseRequest {
+                operation_id: uuid::Uuid::new_v4(),
+                connection_id: connection,
+            }),
+            Some(profile),
+        )
         .await?;
         self.set_connections_paused_for_reserved(profile, connection, paused, evidence)
             .await
@@ -1654,7 +1652,7 @@ impl Provider {
                         ConnectEntryFailure::Disconnected
                             if requested.is_none() && guard.is_admitted() =>
                         {
-                            continue
+                            continue;
                         }
                         ConnectEntryFailure::Disconnected => {
                             return Err(error(
@@ -1665,7 +1663,7 @@ impl Provider {
                         ConnectEntryFailure::Removed
                             if requested.is_none() && guard.is_admitted() =>
                         {
-                            continue
+                            continue;
                         }
                         ConnectEntryFailure::Removed => {
                             return Err(error(
@@ -1746,9 +1744,10 @@ impl Provider {
                             .commit_resume_intent_if_member(record.connection_id, move || {
                                 #[cfg(test)]
                                 if let Some(gate) = test_gate
-                                    && !gate.wait_and_is_current() {
-                                        return false;
-                                    }
+                                    && !gate.wait_and_is_current()
+                                {
+                                    return false;
+                                }
                                 admission.is_current() && write_guard.is_admitted()
                             })
                             .await
@@ -1763,10 +1762,7 @@ impl Provider {
                     .await
                 }
             };
-            let removed_skip = matches!(
-                &committed,
-                Ok(hfdrive_state::PauseCommit::MemberRemoved)
-            );
+            let removed_skip = matches!(&committed, Ok(hfdrive_state::PauseCommit::MemberRemoved));
             let committed = match committed {
                 // The transaction is the Resume commit point: this member is
                 // resumed and reported.
@@ -2613,13 +2609,14 @@ mod tests {
                 self.unsettled |= result.is_err();
             }
             if self.unsettled
-                && let Some(directory) = self.directory.take() {
-                    tracing::error!(
-                        path = %directory.path().display(),
-                        "the sync root teardown never settled; its root tree is kept"
-                    );
-                    let _ = directory.keep();
-                }
+                && let Some(directory) = self.directory.take()
+            {
+                tracing::error!(
+                    path = %directory.path().display(),
+                    "the sync root teardown never settled; its root tree is kept"
+                );
+                let _ = directory.keep();
+            }
         }
     }
 
@@ -4602,8 +4599,11 @@ mod tests {
         let native = crate::sync::registry::registration_present(&user_sid, connection);
         let path_native =
             hfdrive_windows::cfapi::sync_root_registered_at_path(&validated.final_path);
-        let retirement =
-            hfdrive_windows::cfapi::unregister_sync_root(&user_sid, connection, &validated.final_path);
+        let retirement = hfdrive_windows::cfapi::unregister_sync_root(
+            &user_sid,
+            connection,
+            &validated.final_path,
+        );
         match retirement {
             Ok(true) => {
                 // The retirement is proven — the tree may go.
@@ -4659,12 +4659,8 @@ mod tests {
         // Install cleanup before any registration or assertion: if this test
         // unwinds, the real root is unregistered before `fixture` drops its
         // temporary directory (the same ordering as repair's SyncRootGuard).
-        let mut sync_root = SyncRootGuard::new(
-            &user_sid,
-            connection,
-            fixture.roots[0].clone(),
-            None,
-        );
+        let mut sync_root =
+            SyncRootGuard::new(&user_sid, connection, fixture.roots[0].clone(), None);
         let account_key = fixture.account.account_key();
         let record = fixture
             .provider
@@ -4769,12 +4765,8 @@ mod tests {
         fixture.attach(0, true).await;
         let connection = fixture.connections[0];
         let user_sid = fixture.provider.user_sid.clone();
-        let mut sync_root = SyncRootGuard::new(
-            &user_sid,
-            connection,
-            fixture.roots[0].clone(),
-            None,
-        );
+        let mut sync_root =
+            SyncRootGuard::new(&user_sid, connection, fixture.roots[0].clone(), None);
         let record = fixture
             .provider
             .state
@@ -4884,7 +4876,12 @@ mod tests {
         let profile = fixture.provider.current_account().unwrap();
         fixture
             .provider
-            .resume_reserved_connection(&engine, profile.account_key, connection, &crate::sync::registry::AdmissionGuard::always())
+            .resume_reserved_connection(
+                &engine,
+                profile.account_key,
+                connection,
+                &crate::sync::registry::AdmissionGuard::always(),
+            )
             .await
             .expect_err("Resume cannot cross the standalone Public observation");
         drop(engine);
@@ -4937,7 +4934,13 @@ mod tests {
 
         let _failure = fixture
             .provider
-            .read_live_namespace(&profile, &setup, true, revision, fixture.provider.activation_revision())
+            .read_live_namespace(
+                &profile,
+                &setup,
+                true,
+                revision,
+                fixture.provider.activation_revision(),
+            )
             .await
             .err()
             .expect("the injected inventory failure follows the Public observation");
@@ -5144,6 +5147,7 @@ mod tests {
                         "visibility_revision": 0,
                         "enable": enable,
                         "established": !enable,
+                        "requires_review": false,
                         "binding_observed": true,
                         "binding_confirmed": true,
                         "root_item_id": fixture.root_items[0].to_string(),
@@ -5164,6 +5168,7 @@ mod tests {
                 operation_id: *OperationId::new().as_uuid(),
                 preview_id: *preview_id.as_uuid(),
                 accept_public_history: false,
+                accept_review: false,
             };
             let evidence = crate::storage::ReservationEvidence::capture(
                 &fixture.provider,
@@ -5280,6 +5285,7 @@ mod tests {
             operation_id: *OperationId::new().as_uuid(),
             preview_id: reviewed.preview_id,
             accept_public_history: false,
+            accept_review: false,
         };
         let evidence = crate::storage::ReservationEvidence::capture(
             &fixture.provider,
@@ -5345,12 +5351,7 @@ mod tests {
         let profile_a = fixture.provider.current_account().unwrap();
         let engine = fixture.provider.engine.clone().unwrap();
         let user_sid = fixture.provider.user_sid.clone();
-        let mut sync_root = SyncRootGuard::new(
-            &user_sid,
-            target,
-            fixture.roots[0].clone(),
-            None,
-        );
+        let mut sync_root = SyncRootGuard::new(&user_sid, target, fixture.roots[0].clone(), None);
         let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         *fixture
@@ -5704,6 +5705,7 @@ mod tests {
             operation_id: *OperationId::new().as_uuid(),
             preview_id: uuid::Uuid::new_v4(),
             accept_public_history: false,
+            accept_review: false,
         });
         let evidence = crate::storage::ReservationEvidence::capture(
             &fixture.provider,
@@ -5964,6 +5966,7 @@ mod tests {
                 None,
                 Some((false, 0, false)),
                 &crate::sync::registry::AdmissionGuard::always(),
+                false,
             )
             .await
             .expect_err("the newer Public review rejects the old Private replay");
@@ -5985,7 +5988,12 @@ mod tests {
         let profile = fixture.provider.current_account().unwrap();
         let resume = fixture
             .provider
-            .resume_reserved_connection(&engine, profile.account_key, target, &crate::sync::registry::AdmissionGuard::always())
+            .resume_reserved_connection(
+                &engine,
+                profile.account_key,
+                target,
+                &crate::sync::registry::AdmissionGuard::always(),
+            )
             .await
             .expect_err("the durable Public-consent block also rejects a later resume");
         assert_eq!(resume.code, wire::ProtocolErrorCode::Conflict);
@@ -6019,7 +6027,8 @@ mod tests {
                     target,
                     None,
                     Some((false, 0, false)),
-                &crate::sync::registry::AdmissionGuard::always(),
+                    &crate::sync::registry::AdmissionGuard::always(),
+                    false,
                 )
                 .await
         });
@@ -6217,7 +6226,12 @@ mod tests {
         let profile = fixture.provider.current_account().unwrap();
         fixture
             .provider
-            .persist_refused_public_observation(profile.account_key, target, revision, &crate::sync::registry::AdmissionGuard::always())
+            .persist_refused_public_observation(
+                profile.account_key,
+                target,
+                revision,
+                &crate::sync::registry::AdmissionGuard::always(),
+            )
             .await
             .unwrap();
         assert!(engine.health(target).await.unwrap().paused);
@@ -6242,7 +6256,12 @@ mod tests {
         assert!(public_consent_outstanding(&record));
         let failure = fixture
             .provider
-            .resume_reserved_connection(&engine, profile.account_key, target, &crate::sync::registry::AdmissionGuard::always())
+            .resume_reserved_connection(
+                &engine,
+                profile.account_key,
+                target,
+                &crate::sync::registry::AdmissionGuard::always(),
+            )
             .await
             .expect_err("ordinary Resume sees the refused Public observation");
         assert_eq!(failure.code, wire::ProtocolErrorCode::Conflict);
@@ -6293,7 +6312,12 @@ mod tests {
 
         let installed = fixture
             .provider
-            .persist_refused_public_observation(profile.account_key, target, stale_revision, &crate::sync::registry::AdmissionGuard::always())
+            .persist_refused_public_observation(
+                profile.account_key,
+                target,
+                stale_revision,
+                &crate::sync::registry::AdmissionGuard::always(),
+            )
             .await
             .expect("a stale refusal is harmless");
         assert_eq!(installed, None, "the old observation installs no revision");
@@ -6346,7 +6370,13 @@ mod tests {
         let lease = fixture.provider.engine_account.lock().await;
         fixture
             .provider
-            .release_installed_connection(profile.account_key, lease, fixture.connections[0], None, &crate::sync::registry::AdmissionGuard::always())
+            .release_installed_connection(
+                profile.account_key,
+                lease,
+                fixture.connections[0],
+                None,
+                &crate::sync::registry::AdmissionGuard::always(),
+            )
             .await
             .expect("the release completes");
         let health = engine.health(fixture.connections[0]).await.unwrap();
@@ -6377,7 +6407,13 @@ mod tests {
         let lease = fixture.provider.engine_account.lock().await;
         fixture
             .provider
-            .release_installed_connection(profile.account_key, lease, fixture.connections[1], None, &crate::sync::registry::AdmissionGuard::always())
+            .release_installed_connection(
+                profile.account_key,
+                lease,
+                fixture.connections[1],
+                None,
+                &crate::sync::registry::AdmissionGuard::always(),
+            )
             .await
             .expect("the release completes");
         let health = engine.health(fixture.connections[1]).await.unwrap();
@@ -6414,7 +6450,13 @@ mod tests {
         let release = tokio::spawn(async move {
             let lease = provider.engine_account.lock().await;
             provider
-                .release_installed_connection(profile_a.account_key, lease, target, None, &crate::sync::registry::AdmissionGuard::always())
+                .release_installed_connection(
+                    profile_a.account_key,
+                    lease,
+                    target,
+                    None,
+                    &crate::sync::registry::AdmissionGuard::always(),
+                )
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(2), reached_rx)

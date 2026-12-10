@@ -233,9 +233,10 @@ fn token_response(
         ));
     }
     if let Some(scope) = &c.granted_scope
-        && let Some(scope) = scope {
-            response["scope"] = json!(scope);
-        }
+        && let Some(scope) = scope
+    {
+        response["scope"] = json!(scope);
+    }
     if let Some(id_token) = build_id_token(c, client_id, issuer) {
         response["id_token"] = json!(id_token);
     }

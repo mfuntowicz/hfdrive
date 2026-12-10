@@ -583,9 +583,10 @@ impl<'a> Evidence<'a> {
             }
             SyncIntent::Content { .. } | SyncIntent::Delete { .. } | SyncIntent::Restore { .. } => {
                 if let Some(item_id) = item_id
-                    && let Some(path) = self.display_path(item_id).await? {
-                        return Ok((Some(item_id), path));
-                    }
+                    && let Some(path) = self.display_path(item_id).await?
+                {
+                    return Ok((Some(item_id), path));
+                }
                 if let Some(base) = base_item_name(entry) {
                     return Ok((item_id, base));
                 }
@@ -605,9 +606,10 @@ impl<'a> Evidence<'a> {
             }
         }
         if let Some(item_id) = action.item_id
-            && let Some(path) = self.display_path(item_id).await? {
-                return Ok(path);
-            }
+            && let Some(path) = self.display_path(item_id).await?
+        {
+            return Ok(path);
+        }
         Err(unavailable_evidence(
             "a journaled local action lacks item name evidence",
         ))
@@ -626,18 +628,20 @@ impl<'a> Evidence<'a> {
                 .outbox_entry(self.connection, operation)
                 .await
                 .map_err(state_error)?
-                && let Ok(intent) = parse_intent(&entry) {
-                    return self.outbox_name(&entry, &intent).await;
-                }
+            && let Ok(intent) = parse_intent(&entry)
+        {
+            return self.outbox_name(&entry, &intent).await;
+        }
         if let Some(version) = transfer.version_id
             && let Some(item) = self
                 .account
                 .item_for_version(self.connection, version)
                 .await
                 .map_err(state_error)?
-                && let Some(path) = self.display_path(item.item_id).await? {
-                    return Ok((Some(item.item_id), path));
-                }
+            && let Some(path) = self.display_path(item.item_id).await?
+        {
+            return Ok((Some(item.item_id), path));
+        }
         Err(unavailable_evidence(
             "a transfer journal row lacks item name evidence",
         ))
@@ -647,13 +651,15 @@ impl<'a> Evidence<'a> {
     /// item registry path. Missing evidence is an error.
     async fn live_name(&mut self, view: &LiveWorkView) -> Result<String, wire::ProtocolError> {
         if let Some(hint) = view.path_hint.as_deref()
-            && !hint.is_empty() {
-                return Ok(hint.replace('\\', "/"));
-            }
+            && !hint.is_empty()
+        {
+            return Ok(hint.replace('\\', "/"));
+        }
         if let Some(item_id) = view.item_id
-            && let Some(path) = self.display_path(item_id).await? {
-                return Ok(path);
-            }
+            && let Some(path) = self.display_path(item_id).await?
+        {
+            return Ok(path);
+        }
         Err(unavailable_evidence(
             "a live request lacks item name evidence",
         ))

@@ -690,14 +690,13 @@ fn moved_object_outcome(
     // For a case-only rename the destination aliases the (absent) source, so
     // the object can only be waiting at the journaled intermediate.
     let intermediate_abs = root.join(intermediate);
-    if case_only
-        && let Probe::Present(object) = probe(&intermediate_abs) {
-            return if relocated_object(&object, expected, generation) {
-                rename_same_handle(&intermediate_abs, &to_abs, expected, generation, to, false)
-            } else {
-                Err(RENAME_OCCUPIED)
-            };
-        }
+    if case_only && let Probe::Present(object) = probe(&intermediate_abs) {
+        return if relocated_object(&object, expected, generation) {
+            rename_same_handle(&intermediate_abs, &to_abs, expected, generation, to, false)
+        } else {
+            Err(RENAME_OCCUPIED)
+        };
+    }
     Err(RENAME_UNPROVEN)
 }
 
@@ -1046,9 +1045,10 @@ pub fn target_proof_with_previous(
     }
     // A journaled source object must be exactly at the target (a landed move).
     if let Some(expected) = expected
-        && !relocated_object(&live, expected, generation) {
-            return TargetProof::ForeignObject;
-        }
+        && !relocated_object(&live, expected, generation)
+    {
+        return TargetProof::ForeignObject;
+    }
     // A placeholder at the target must carry one of the exact HFDR identities
     // this journaled phase can actually have installed.
     if placeholder {

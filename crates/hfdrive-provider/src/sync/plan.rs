@@ -820,9 +820,7 @@ pub async fn build_remote_view<R: RemoteOps>(
             .scan_prefix("i/", &mut collect)
             .await
             .map_err(|error| match error {
-                hfdrive_core::catalog::CatalogError::Storage(RemoteError::Cancelled) => {
-                    PlanError::Remote(RemoteError::Cancelled)
-                }
+                hfdrive_core::catalog::CatalogError::Storage(error) => PlanError::Remote(error),
                 _ => PlanError::UnsupportedFormat,
             })?;
     }

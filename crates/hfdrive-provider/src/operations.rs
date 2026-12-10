@@ -332,9 +332,10 @@ impl Provider {
             };
         }
         if effect_class == EffectClass::External
-            && let Err(error) = self.state.mark_dispatched(operation_id).await {
-                return Err(state_error(error)).into();
-            }
+            && let Err(error) = self.state.mark_dispatched(operation_id).await
+        {
+            return Err(state_error(error)).into();
+        }
         // The reserved account is final before any member effect: a test can
         // hold the mutation here to model a session switch in this window.
         #[cfg(test)]

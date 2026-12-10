@@ -1718,6 +1718,27 @@ impl<R: RemoteOps> SyncEngine<R> {
         Ok(initialize_workspace(&ctx, bootstrap).await?)
     }
 
+    /// Runs one immediate reconciliation round for a live connection.
+    /// The runtime is cloned under the registry lock and the lock is released
+    /// before the round, so a slow remote pass never blocks lifecycle work.
+    /// A missing runtime is an error; round failures are recorded in the
+    /// connection's own health by [`ConnectionRuntime::drive`].
+    pub(crate) async fn reconcile_now(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<(), EngineError> {
+        let runtime = {
+            let running = self.running.lock().await;
+            running
+                .get(&connection_id)
+                .ok_or(EngineError::UnknownConnection)?
+                .runtime
+                .clone()
+        };
+        runtime.drive().await;
+        Ok(())
+    }
+
     /// Per-connection health projection. The runtime liveness is folded in by
     /// the async [`ConnectionRuntime::health`] (never a stale snapshot), and
     /// the registry lock is released before it runs so foreground status never
@@ -6188,6 +6209,69 @@ mod tests {
             Err(EngineError::AccountChanged)
         ));
         assert!(!engine.health(fixture.connection).await.unwrap().paused);
+
+        cancel.cancel();
+        runtime.disconnect().await.unwrap();
+        drop(engine);
+        Arc::try_unwrap(state).ok().unwrap().close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconcile_now_drives_the_live_runtime_and_rejects_an_unknown_connection() {
+        use crate::sync::test_support::{HeadOnlyRemote, connection_fixture};
+        let fixture = connection_fixture().await;
+        let state = Arc::new(fixture.state);
+        let engine = Arc::new(SyncEngine::new(
+            EngineConfig {
+                state_dir: fixture.directory.path().join("state"),
+                user_sid: "S-1-5-21-reconcile-now-fixture".to_owned(),
+                device_id: DeviceId::new(),
+                version: "test".to_owned(),
+            },
+            state.clone(),
+            Arc::new(Scheduler::new(Default::default())),
+            CancellationToken::new(),
+        ));
+        let remote = HeadOnlyRemote::default();
+        let reads = remote.head_reads.clone();
+        let cancel = CancellationToken::new();
+        let (_notifications, receiver) = tokio::sync::mpsc::channel(1);
+        let runtime = ConnectionRuntime::start(
+            ConnectionConfig {
+                connection_id: fixture.connection,
+                workspace: fixture.workspace,
+                root_item_id: fixture.root_item,
+                device_id: DeviceId::new(),
+                root: fixture.root.clone(),
+                staging_dir: fixture.directory.path().join("snapshots"),
+                recovery_dir: fixture.directory.path().join("recovery"),
+                mode: ConnectionMode::Writable,
+                start_paused: true,
+            },
+            fixture.account.clone(),
+            remote,
+            Arc::new(Scheduler::new(Default::default())),
+            Arc::new(crate::sync::activity::ActivityRegistry::new()),
+            cancel.clone(),
+            receiver,
+        );
+        engine
+            .insert_runtime_for_test(runtime.clone(), cancel.clone())
+            .await;
+
+        // A paused runtime accepts the request but performs no remote work.
+        engine.reconcile_now(fixture.connection).await.unwrap();
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // Once released, the same call awaits one real round.
+        runtime.resume();
+        engine.reconcile_now(fixture.connection).await.unwrap();
+        assert!(reads.load(std::sync::atomic::Ordering::Relaxed) > 0);
+
+        assert!(matches!(
+            engine.reconcile_now(ConnectionId::new()).await,
+            Err(EngineError::UnknownConnection)
+        ));
 
         cancel.cancel();
         runtime.disconnect().await.unwrap();

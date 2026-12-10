@@ -245,7 +245,6 @@ pub struct PublicationBaseline {
     pub applied_commit: Option<CommitId>,
 }
 
-
 /// The baseline and scan epoch captured by one SQLite statement for status
 /// projection. Keeping these in one observation prevents a later scan epoch
 /// from being paired with an earlier publication baseline.

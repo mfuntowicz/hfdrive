@@ -1466,13 +1466,11 @@ impl Db {
                             .get("head_commit_id")
                             .and_then(serde_json::Value::as_str),
                     );
-                if !candidate_has_head
-                    && let Some((generation, commit)) = prior_head {
-                        preview["enable"] = serde_json::Value::Bool(false);
-                        preview["head_generation"] =
-                            serde_json::Value::String(generation.to_owned());
-                        preview["head_commit_id"] = serde_json::Value::String(commit.to_owned());
-                    }
+                if !candidate_has_head && let Some((generation, commit)) = prior_head {
+                    preview["enable"] = serde_json::Value::Bool(false);
+                    preview["head_generation"] = serde_json::Value::String(generation.to_owned());
+                    preview["head_commit_id"] = serde_json::Value::String(commit.to_owned());
+                }
             }
             // Release consent is durable independently of whichever preview
             // document is current. A delayed preview cannot erase an
@@ -1496,9 +1494,9 @@ impl Db {
                     .get("root_item_id")
                     .and_then(serde_json::Value::as_str)
                     != Some(durable_root)
-                {
-                    return Ok(None);
-                }
+            {
+                return Ok(None);
+            }
             for key in ["accepted_visibility_revision", "public_consent_required"] {
                 if let Some(value) = connection.config_json.get(key) {
                     preview[key] = value.clone();
@@ -1510,40 +1508,41 @@ impl Db {
                 .filter(|value| matches!(*value, "private" | "public"))
                 .map(str::to_owned);
             if current.status == SetupStatus::Connected
-                && let Some(visibility) = visibility {
-                    let preview_revision = current
-                        .preview_json
-                        .as_ref()
-                        .and_then(|preview| preview.get("visibility_revision"))
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    let connection_revision = connection
-                        .config_json
-                        .get("visibility_revision")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    let current_revision = preview_revision.max(connection_revision);
-                    let candidate_revision = preview
-                        .get("visibility_revision")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    if candidate_revision != current_revision {
-                        // A held preview observed an older visibility. Do not
-                        // let it replace the journal or make the next replay
-                        // disagree with the connection's newer revision.
-                        return Ok(None);
-                    }
-                    let next_revision = current_revision.checked_add(1).ok_or_else(|| {
-                        StateError::invalid_state(
-                            "setup",
-                            setup_id,
-                            "visibility revision exhausted its durable representation",
-                        )
-                    })?;
-                    preview["visibility_revision"] = serde_json::Value::from(next_revision);
-                    visibility_update =
-                        Some((connection.config_json.clone(), visibility, next_revision));
+                && let Some(visibility) = visibility
+            {
+                let preview_revision = current
+                    .preview_json
+                    .as_ref()
+                    .and_then(|preview| preview.get("visibility_revision"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let connection_revision = connection
+                    .config_json
+                    .get("visibility_revision")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let current_revision = preview_revision.max(connection_revision);
+                let candidate_revision = preview
+                    .get("visibility_revision")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                if candidate_revision != current_revision {
+                    // A held preview observed an older visibility. Do not
+                    // let it replace the journal or make the next replay
+                    // disagree with the connection's newer revision.
+                    return Ok(None);
                 }
+                let next_revision = current_revision.checked_add(1).ok_or_else(|| {
+                    StateError::invalid_state(
+                        "setup",
+                        setup_id,
+                        "visibility revision exhausted its durable representation",
+                    )
+                })?;
+                preview["visibility_revision"] = serde_json::Value::from(next_revision);
+                visibility_update =
+                    Some((connection.config_json.clone(), visibility, next_revision));
+            }
         }
         let connection_config = visibility_update.map(|(mut config, visibility, revision)| {
             config["visibility"] = serde_json::Value::String(visibility);
@@ -2369,9 +2368,10 @@ impl Db {
             if self
                 .outbox_entry(account, connection_id, operation)?
                 .is_none_or(|entry| entry.state != OutboxState::Complete)
-                && let Some(path) = action.target_path.as_ref().or(action.source_path.as_ref()) {
-                    deferred_paths.push(path.clone());
-                }
+                && let Some(path) = action.target_path.as_ref().or(action.source_path.as_ref())
+            {
+                deferred_paths.push(path.clone());
+            }
         }
         Ok(self
             .pending_local_actions(account, connection_id)?
@@ -2551,6 +2551,52 @@ impl Db {
             ],
             s::read_outbox,
         )
+    }
+
+    /// Records one entry's retry classification and deadline without
+    /// advancing its state or touching any other evidence. Capture/upload
+    /// failures happen before a legal state transition exists, so their
+    /// retry scheduling is a separate durable write; the entry's state,
+    /// snapshot, payload and candidate evidence are left exactly as they
+    /// were.
+    pub(crate) fn schedule_outbox_retry(
+        &mut self,
+        account: AccountKey,
+        connection_id: ConnectionId,
+        operation_id: OperationId,
+        retry_class: RetryClass,
+        next_attempt_at_ms: Option<u64>,
+    ) -> SResult<OutboxEntry> {
+        let now = schema::checked_i64(schema::now_ms())?;
+        let conn = self.account_conn(account)?;
+        conn.execute(
+            "UPDATE outbox SET retry_class = ?3, next_attempt_at_ms = ?4, updated_at_ms = ?5
+             WHERE connection_id = ?1 AND operation_id = ?2",
+            params![
+                connection_id.as_bytes().as_slice(),
+                operation_id.as_bytes().as_slice(),
+                s::retry_class_text(retry_class),
+                next_attempt_at_ms.map(schema::checked_i64).transpose()?,
+                now,
+            ],
+        )?;
+        self.outbox_entry(account, connection_id, operation_id)?
+            .ok_or_else(|| StateError::not_found("outbox", operation_id))
+    }
+
+    /// Drops one entry's parked retry classification and deadline in **any**
+    /// durable outbox state, without advancing its state or touching any
+    /// other evidence — the state-independent companion of
+    /// [`Self::schedule_outbox_retry`] for a user-requested immediate retry,
+    /// where no legal state transition (a `PublishUnknown` edge exists only
+    /// out of `MetadataReady`) may keep the timer alive.
+    pub(crate) fn clear_outbox_retry(
+        &mut self,
+        account: AccountKey,
+        connection_id: ConnectionId,
+        operation_id: OperationId,
+    ) -> SResult<OutboxEntry> {
+        self.schedule_outbox_retry(account, connection_id, operation_id, RetryClass::None, None)
     }
 
     pub(crate) fn list_outbox(
@@ -2974,6 +3020,7 @@ impl Db {
                     OR EXISTS (
                         SELECT 1 FROM outbox o WHERE o.connection_id = e.connection_id
                         AND o.state <> 'complete'
+                        AND o.retry_class NOT IN ('needs_user', 'needs_auth')
                         AND (o.retry_class = 'none' OR o.next_attempt_at_ms IS NULL OR o.next_attempt_at_ms <= ?2)
                     )
                     OR EXISTS (
@@ -5585,9 +5632,7 @@ impl Db {
                 let mut marked = conn.prepare(
                     "SELECT 1 FROM settings WHERE scope_id = ?1 AND value_json != 'false'",
                 )?;
-                if marked.exists(params![format!(
-                    "connection/{connection_id}/disconnected"
-                )])? {
+                if marked.exists(params![format!("connection/{connection_id}/disconnected")])? {
                     return Ok(crate::model::PauseCommit::MemberDisconnected);
                 }
             }
@@ -6042,7 +6087,12 @@ fn clear_attempt_errors_conn(
     connection_id: ConnectionId,
     operation_id: OperationId,
 ) -> SResult<()> {
-    clear_work_error_conn(conn, connection_id, WorkErrorKind::Outbox, *operation_id.as_uuid())?;
+    clear_work_error_conn(
+        conn,
+        connection_id,
+        WorkErrorKind::Outbox,
+        *operation_id.as_uuid(),
+    )?;
     let owned_transfers = query_many(
         conn,
         "SELECT transfer_id FROM transfers WHERE connection_id = ?1 AND operation_id = ?2",
@@ -6279,15 +6329,17 @@ fn validate_agreement_row(
         ));
     }
     if let Some(etag) = &row.remote_etag
-        && (etag.is_empty() || etag.len() > MAX_REMOTE_ETAG_BYTES) {
-            return Err(invalid(
-                "remote validator is empty or exceeds its bound".to_owned(),
-            ));
-        }
+        && (etag.is_empty() || etag.len() > MAX_REMOTE_ETAG_BYTES)
+    {
+        return Err(invalid(
+            "remote validator is empty or exceeds its bound".to_owned(),
+        ));
+    }
     if let Some(staging) = &row.staging_json
-        && staging.to_string().len() > MAX_STAGING_EVIDENCE_BYTES {
-            return Err(invalid("staging evidence exceeds its bound".to_owned()));
-        }
+        && staging.to_string().len() > MAX_STAGING_EVIDENCE_BYTES
+    {
+        return Err(invalid("staging evidence exceeds its bound".to_owned()));
+    }
     Ok(record)
 }
 
@@ -6619,10 +6671,7 @@ mod tests {
         let committed = db
             .commit_resume_intent_if_member(account, connection, || true)
             .unwrap();
-        assert!(matches!(
-            committed,
-            crate::model::PauseCommit::Written(_)
-        ));
+        assert!(matches!(committed, crate::model::PauseCommit::Written(_)));
 
         // The second store sets the disconnect marker: the commit refuses
         // with the Disconnect disposition and writes nothing.
@@ -6650,10 +6699,11 @@ mod tests {
             .commit_resume_intent_if_member(account, connection, || true)
             .unwrap();
         assert!(matches!(removed, crate::model::PauseCommit::MemberRemoved));
-        assert!(db
-            .settings(Some(account), &format!("connection/{connection}/paused"))
-            .unwrap()
-            .is_none());
+        assert!(
+            db.settings(Some(account), &format!("connection/{connection}/paused"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// Cross-connection settings isolation: removing one connection deletes
@@ -6703,14 +6753,19 @@ mod tests {
         db.remove_connection(account, connection).unwrap();
 
         // The target's rows are gone with its connection.
-        assert!(db
-            .settings(Some(account), &format!("connection/{connection}/disconnected"))
+        assert!(
+            db.settings(
+                Some(account),
+                &format!("connection/{connection}/disconnected")
+            )
             .unwrap()
-            .is_none());
-        assert!(db
-            .settings(Some(account), &format!("connection/{connection}/paused"))
-            .unwrap()
-            .is_none());
+            .is_none()
+        );
+        assert!(
+            db.settings(Some(account), &format!("connection/{connection}/paused"))
+                .unwrap()
+                .is_none()
+        );
         // The other connection's rows keep their exact values and revisions.
         let marker = db
             .settings(Some(account), &format!("connection/{other}/disconnected"))
@@ -6753,12 +6808,11 @@ mod tests {
             assert!(
                 matches!(
                     outcome,
-                    Ok(
-                        crate::model::PauseCommit::Written(_)
-                            | crate::model::PauseCommit::MemberDisconnected
-                            | crate::model::PauseCommit::MemberRemoved
-                            | crate::model::PauseCommit::NotAdmitted
-                    ) | Err(_)
+                    Ok(crate::model::PauseCommit::Written(_)
+                        | crate::model::PauseCommit::MemberDisconnected
+                        | crate::model::PauseCommit::MemberRemoved
+                        | crate::model::PauseCommit::NotAdmitted)
+                        | Err(_)
                 ),
                 "the commit lands a typed disposition or a clean begin failure: {outcome:?}"
             );

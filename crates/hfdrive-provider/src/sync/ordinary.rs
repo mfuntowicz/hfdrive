@@ -585,9 +585,11 @@ mod tests {
         assert_eq!(parents[0].deletion_operation, None);
         assert_eq!(parents[0].item_revision, revision);
         assert_eq!(file.parent_id, Some(parent));
-        let records = [record(root, None, "", None, old_revision),
+        let records = [
+            record(root, None, "", None, old_revision),
             parents[0].clone(),
-            file];
+            file,
+        ];
         CatalogView::new(
             records
                 .iter()

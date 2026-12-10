@@ -319,7 +319,8 @@ pub fn plan_restore(
                 && s.item_id != spec.item_id
                 && s.parent_id == Some(parent_id)
                 && names::collision_key(&s.name) == names::collision_key(&name)
-        }).cloned();
+        })
+        .cloned();
     if let Some(occupant) = &occupant {
         let ident = conflict_identity(
             workspace_id,

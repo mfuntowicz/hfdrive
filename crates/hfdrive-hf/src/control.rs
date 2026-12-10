@@ -553,7 +553,9 @@ impl<T: TokenSource> NativeControl<T> {
                 Some(&bucket.bucket_id),
                 cancel,
             )
-            .await?.is_none() {
+            .await?
+            .is_none()
+        {
             return Ok(PrefixInspection {
                 prefix: prefix.clone(),
                 state: PrefixState::Missing,

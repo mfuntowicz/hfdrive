@@ -232,6 +232,9 @@ async fn run(arguments: Cli) -> Result<(), CliError> {
             operation_id: Uuid::new_v4(),
             preview_id: *preview_id,
             accept_public_history: *accept_public_history,
+            // `--accept-preview` is the CLI's explicit acceptance of that
+            // exact reviewed plan, including any collisions it contains.
+            accept_review: true,
         }),
         Command::Probe { connection, run_id } => Request::ProbeStorage(ProbeStorageRequest {
             operation_id: Uuid::new_v4(),

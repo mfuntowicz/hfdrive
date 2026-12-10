@@ -2703,6 +2703,10 @@
         },
         "accept_public_history": {
           "type": "boolean"
+        },
+        "accept_review": {
+          "type": "boolean",
+          "description": "optional; absent means false"
         }
       },
       "required": [

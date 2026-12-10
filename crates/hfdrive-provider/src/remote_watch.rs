@@ -212,8 +212,7 @@ impl WatchControl {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(cursor);
         }
-        self
-            .shared
+        self.shared
             .acks
             .send_modify(|value| *value = value.wrapping_add(1));
     }

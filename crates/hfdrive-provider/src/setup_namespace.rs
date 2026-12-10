@@ -1397,23 +1397,15 @@ mod tests {
             directory(".hfdrive/catalog"),
             directory(".hfdrive/commits"),
         ];
-        let state = classify_namespace(
-            &entries,
-            &HeadState::Record(head()),
-            &BindingState::Absent,
-        )
-        .unwrap();
+        let state = classify_namespace(&entries, &HeadState::Record(head()), &BindingState::Absent)
+            .unwrap();
         assert!(matches!(state, WorkspaceState::Established { .. }));
     }
 
     #[test]
     fn valid_head_connects_and_the_binding_may_be_completed_after_review() {
-        let state = classify_namespace(
-            &[],
-            &HeadState::Record(head()),
-            &BindingState::Absent,
-        )
-        .unwrap();
+        let state =
+            classify_namespace(&[], &HeadState::Record(head()), &BindingState::Absent).unwrap();
         assert!(!state.enable());
         assert!(state.binding_record().is_none());
         assert_eq!(

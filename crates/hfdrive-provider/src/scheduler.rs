@@ -85,15 +85,15 @@ impl WorkClass {
 /// Network posture as observed/selected by the provider. `Metered` carries the
 /// explicit metered-use choice: `background_allowed` is `true` only after the
 /// user consented to metered background transfers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub enum NetworkState {
     #[default]
     Online,
-    Metered { background_allowed: bool },
+    Metered {
+        background_allowed: bool,
+    },
     Offline,
 }
-
 
 /// Explicit admission failures. None of these drop work: the caller retains
 /// its durable intent and retries after the named condition clears.

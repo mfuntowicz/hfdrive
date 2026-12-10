@@ -500,6 +500,20 @@
                             <TextBlock Text="{x:Bind ViewModel.PreviewSummaryText, Mode=OneWay}"
                                        Style="{StaticResource BodyStrongTextBlockStyle}"
                                        TextWrapping="Wrap" />
+                            <TextBlock Text="What inspection found"
+                                       Style="{StaticResource BodyStrongTextBlockStyle}"
+                                       Margin="0,4,0,0" />
+                            <TextBlock Text="{x:Bind ViewModel.InspectStatusText, Mode=OneWay}"
+                                       TextWrapping="Wrap"
+                                       Opacity="0.8" />
+                            <TextBlock Text="Enable or connect plan"
+                                       Style="{StaticResource BodyStrongTextBlockStyle}"
+                                       Margin="0,4,0,0" />
+                            <TextBlock Text="{x:Bind ViewModel.PreviewStatusText, Mode=OneWay}"
+                                       TextWrapping="Wrap"
+                                       Opacity="0.8"
+                                       IsTextSelectionEnabled="True"
+                                       FontSize="12" />
                             <TextBlock Text="{x:Bind ViewModel.AccountSummaryText, Mode=OneWay}"
                                        TextWrapping="Wrap"
                                        Opacity="0.8" />
@@ -564,8 +578,8 @@
                                 </ListView.ItemTemplate>
                             </ListView>
                             <Expander HorizontalAlignment="Stretch"
-                                      IsExpanded="False"
-                                      Header="Sample collisions and proposed actions">
+                                      IsExpanded="True"
+                                      Header="Planned actions and collisions (review before continuing)">
                                 <StackPanel Spacing="8">
                                     <ListView ItemsSource="{x:Bind ViewModel.Collisions, Mode=OneWay}"
                                               SelectionMode="None"
