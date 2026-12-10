@@ -110,8 +110,19 @@ fn admit_root_internal(
         configured_roots: configured.iter().map(|(path, _)| path.clone()).collect(),
         existing_sync_root_id,
     };
-    let validated = validate_sync_root(root, &context)
-        .map_err(|error| AdmissionError::LocalRoot(error.to_string()))?;
+    let validated = validate_sync_root(root, &context).map_err(|error| {
+        let detail = if matches!(error, hfdrive_windows::filesystem::FsError::ReparsePoint { .. })
+            && hfdrive_windows::cfapi::registration::registered_hfdrive_root_at_path(root)
+                .is_ok_and(|registration| registration.is_some())
+        {
+            format!(
+                "{error}. This folder is still registered with HF Drive; use Remove connection first, or Connections > Clean up removed drive folder if the connection is already gone"
+            )
+        } else {
+            error.to_string()
+        };
+        AdmissionError::LocalRoot(detail)
+    })?;
 
     // Remote prefix overlap for the same canonical bucket, by path-segment
     // containment.

@@ -24,6 +24,16 @@
                                TextWrapping="Wrap" />
                     <TextBlock Text="Folders synced with Hugging Face Storage, with live status from the HF Drive provider."
                                Style="{StaticResource HfSettingsDescriptionStyle}" />
+                    <StackPanel Orientation="Horizontal" Spacing="12" Margin="0,8,0,0">
+                        <Button Content="Clean up removed drive folder"
+                                Click="OnCleanupRootClick"
+                                AutomationProperties.Name="Clean up removed drive folder" />
+                        <TextBlock x:Name="CleanupRootResult"
+                                   Style="{StaticResource HfSettingsDescriptionStyle}"
+                                   TextWrapping="Wrap"
+                                   IsTextSelectionEnabled="True"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
                 </StackPanel>
 
                 <TextBlock x:Name="EmptyText"

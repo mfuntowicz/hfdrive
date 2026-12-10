@@ -119,6 +119,13 @@ pub enum Command {
         #[arg(long)]
         accept_online_only_data_loss: bool,
     },
+    /// Remove an HF Drive sync-root registration left behind by a removed
+    /// connection so its local folder can be deleted. Refuses a folder that
+    /// still belongs to an active connection.
+    CleanupRoot {
+        #[arg(long)]
+        path: PathBuf,
+    },
     Provider {
         #[command(subcommand)]
         command: ProviderCommand,

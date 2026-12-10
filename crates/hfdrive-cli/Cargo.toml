@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 base64.workspace = true
+hfdrive-core.workspace = true
 hfdrive-protocol.workspace = true
 hfdrive-windows.workspace = true
 tokio.workspace = true

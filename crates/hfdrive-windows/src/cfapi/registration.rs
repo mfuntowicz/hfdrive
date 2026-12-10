@@ -1211,6 +1211,25 @@ pub fn registered_sync_roots() -> CfResult<Vec<RegisteredRoot>> {
         .collect())
 }
 
+/// The HF Drive registration recorded at exactly `path`, if any. Only our own
+/// IDs are considered; foreign providers' roots are never inspected or
+/// resolved. The recorded path is returned without opening the folder object.
+pub fn registered_hfdrive_root_at_path(
+    path: &std::path::Path,
+) -> CfResult<Option<(String, std::path::PathBuf)>> {
+    for root in registered_sync_roots()? {
+        if !root.id.starts_with("HFDrive!") {
+            continue;
+        }
+        if let Some(recorded) = registered_root_path(&root.id)?
+            && same_path(&recorded, path)
+        {
+            return Ok(Some((root.id, recorded)));
+        }
+    }
+    Ok(None)
+}
+
 /// The root Windows recorded for this ID under the current user's SID.
 /// This never opens the registration's WinRT folder.
 fn registered_root_path(id: &str) -> CfResult<Option<PathBuf>> {

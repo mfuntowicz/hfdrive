@@ -1523,6 +1523,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "clap",
+ "hfdrive-core",
  "hfdrive-protocol",
  "hfdrive-windows",
  "serde",

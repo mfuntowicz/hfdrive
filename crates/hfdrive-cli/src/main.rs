@@ -6,6 +6,7 @@ mod import;
 use args::{Cli, Command, ProviderCommand};
 use base64::Engine;
 use clap::Parser;
+use hfdrive_core::ids::ConnectionId;
 use hfdrive_protocol::{
     ClientRole, ConnectRequest, ExitProviderRequest, ExportDiagnosticsRequest, GetStatusRequest,
     HelloRequest, ListBucketsRequest, ListConflictsRequest, ListHistoryRequest, ListOwnersRequest,
@@ -14,8 +15,11 @@ use hfdrive_protocol::{
     ResumeRequest, SetPublicationCredentialsRequest, SignOutRequest, StartLoginRequest,
     UnlinkRequest,
 };
+use hfdrive_windows::cfapi::registration::{
+    registered_hfdrive_root_at_path, sync_root_info_for_id, unregister_sync_root_if,
+};
 use hfdrive_windows::ipc::{IpcClient, IpcPolicy};
-use std::{io::Write, process::ExitCode, time::Duration};
+use std::{io::Write, path::Path, process::ExitCode, time::Duration};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -65,6 +69,14 @@ enum CliError {
     UnlinkConsentWithoutLossyMode,
     #[error(transparent)]
     Import(#[from] import::ImportRequestError),
+    #[error("the folder belongs to active connection {0}; use Remove connection first")]
+    CleanupActive(String),
+    #[error("no HF Drive sync-root registration was found at {0}")]
+    CleanupNotFound(String),
+    #[error("sync-root registration is malformed: {0}")]
+    CleanupMalformed(String),
+    #[error("sync-root registration could not be removed: {0}")]
+    CleanupFailed(String),
 }
 
 fn policy() -> Result<IpcPolicy, CliError> {
@@ -82,6 +94,70 @@ fn policy() -> Result<IpcPolicy, CliError> {
     }
     #[cfg(not(debug_assertions))]
     Ok(policy)
+}
+
+fn normalized_path_text(path: &Path) -> String {
+    path.to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase()
+}
+
+async fn cleanup_root<S>(
+    stream: &mut S,
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<(), CliError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let status = client::call(stream, Request::GetStatus(GetStatusRequest {}), cancel).await?;
+    let ResponseResult::GetStatus(status) = status else {
+        return Err(CliError::Response);
+    };
+    if let Some(active) = status.connections.iter().find(|connection| {
+        normalized_path_text(path) == normalized_path_text(Path::new(&connection.root_path))
+    }) {
+        return Err(CliError::CleanupActive(active.connection_id.to_string()));
+    }
+
+    let (id, recorded) = registered_hfdrive_root_at_path(path)
+        .map_err(|error| CliError::CleanupFailed(error.to_string()))?
+        .ok_or_else(|| CliError::CleanupNotFound(path.display().to_string()))?;
+    let mut parts = id.splitn(3, '!');
+    if parts.next() != Some("HFDrive") {
+        return Err(CliError::CleanupMalformed(id));
+    }
+    let sid = parts
+        .next()
+        .ok_or_else(|| CliError::CleanupMalformed(id.clone()))?;
+    let connection_text = parts
+        .next()
+        .ok_or_else(|| CliError::CleanupMalformed(id.clone()))?;
+    let connection_uuid = Uuid::parse_str(connection_text)
+        .map_err(|error| CliError::CleanupMalformed(format!("{id}: {error}")))?;
+    let connection = ConnectionId::from_uuid(connection_uuid)
+        .map_err(|error| CliError::CleanupMalformed(format!("{id}: {error:?}")))?;
+
+    let retired = unregister_sync_root_if(sid, connection, &recorded, |_| true)
+        .map_err(|error| CliError::CleanupFailed(error.to_string()))?;
+    if retired != Some(true) {
+        return Err(CliError::CleanupFailed(
+            "Windows still reports a live sync root at this folder".to_owned(),
+        ));
+    }
+    if sync_root_info_for_id(&id)
+        .map_err(|error| CliError::CleanupFailed(error.to_string()))?
+        .is_some()
+    {
+        return Err(CliError::CleanupFailed(
+            "Windows still reports the registration record".to_owned(),
+        ));
+    }
+    println!(
+        "Removed sync-root registration {id} at {}",
+        recorded.display()
+    );
+    Ok(())
 }
 
 #[tokio::main]
@@ -157,6 +233,10 @@ async fn run(arguments: Cli) -> Result<(), CliError> {
     };
     if hello.protocol_major != 1 || hello.protocol_minor != 0 {
         return Err(CliError::Response);
+    }
+    if let Command::CleanupRoot { path } = &arguments.command {
+        cleanup_root(&mut stream, path, &cancellation).await?;
+        return Ok(());
     }
     if let Command::RepairStorage {
         connection,
