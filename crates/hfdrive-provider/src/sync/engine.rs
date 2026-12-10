@@ -2510,11 +2510,22 @@ impl<R: RemoteOps> SyncEngine<R> {
                 {
                     Ok(Some(identity))
                         if identity.item == item.item_id
-                            && identity.is_directory() == directory
-                            && identity.version == item.content_version_id =>
+                            && identity.is_directory() == directory =>
                     {
-                        version_id = identity.version;
-                        owned = true;
+                        if identity.version == item.content_version_id {
+                            version_id = identity.version;
+                            owned = true;
+                        } else if mode == UnlinkMode::RemoveUnavailable {
+                            // The workspace and item prove ownership, but a
+                            // different content version cannot authorize
+                            // abandoning bytes that may be newer.
+                            plan.blockers.push(format!(
+                                "{} carries a placeholder identity that disagrees with the sync registry",
+                                path.to_string_lossy()
+                            ));
+                        }
+                        // SafeRemove hydrates and exports the actual bytes
+                        // below; it never relies on the stale version.
                     }
                     Ok(Some(_)) => {
                         plan.blockers.push(format!(

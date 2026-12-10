@@ -1680,19 +1680,17 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                 // no OS call (`Applied { usn: None }` fast path).
                 continue;
             }
-            // HFDR ownership is proven before any reversion: only a
-            // placeholder whose inline identity decodes for this connection's
-            // workspace and agrees with the registry item and content version
-            // is ever converted. A foreign, unknown or unreadable placeholder
-            // is preserved untouched and blocks unregistration — NTFS
-            // identity alone never authorizes a change to it.
+            // Conversion preserves the file's bytes, so workspace and item
+            // ownership is enough. A stale content version is exactly what a
+            // dirty/local placeholder can carry; it must not block a safe
+            // removal. Entries a lossy removal would abandon are in `skip`
+            // and were never converted; they still require exact-version
+            // proof at deletion time.
             match hfdrive_windows::cfapi::read_placeholder_identity(
                 &absolute,
                 Some(self.config.workspace),
             ) {
-                Ok(Some(identity))
-                    if identity.item == item.item_id
-                        && identity.version == item.content_version_id => {}
+                Ok(Some(identity)) if identity.item == item.item_id => {}
                 Ok(Some(_)) | Ok(None) => {
                     blocked.push(path.to_string_lossy().into_owned());
                     continue;
