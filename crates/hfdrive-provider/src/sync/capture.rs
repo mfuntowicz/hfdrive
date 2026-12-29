@@ -412,32 +412,36 @@ async fn capture_local_change_inner(
         && let PendingTransitionOutcome::Applied { usn } =
             apply_pending_transition(&request.source, &transition, &observed)?
     {
-        // Remember the provider's own stamp in the durable observation
-        // first: the watcher's USN comparison must never read it as a
-        // fresh local edit, even if the source moves on immediately after.
-        rebind_observation_usn(
-            state,
-            request.connection_id,
-            request.item_id,
-            transition.observed_generation(),
-            usn,
-        )
-        .await?;
         // The transition is metadata-only: the source must still be the
         // same object with the same bytes, now carrying the placeholder
         // state the transition just stamped. This rebound observation —
-        // including the stamped USN — is what the coherent read binds to.
+        // including the actual post-transition USN — is what the coherent
+        // read binds to.
         let rebound = query_file_state(&request.source).map_err(classify_missing)?;
         if rebound.identity.file_id != observed.identity.file_id
             || rebound.identity.volume_serial_number != observed.identity.volume_serial_number
             || rebound.size != observed.size
             || rebound.last_write_time_100ns != observed.last_write_time_100ns
-            || usn.is_some_and(|stamped| rebound.usn != Some(stamped))
+            || usn.is_some_and(|stamped| stamped != 0 && rebound.usn != Some(stamped))
         {
             // The file moved past our own transition: re-observe instead
             // of binding the read to evidence that is already stale.
             return Err(CaptureFailure::Retry(FsError::IdentityChanged));
         }
+        // Remember the provider's own stamp in the durable observation:
+        // the watcher's USN comparison must never read it as a fresh local
+        // edit. CFAPI can report a zero USN when the stamp did not change
+        // the journal cursor; the rebound observation is the authoritative
+        // post-transition cursor in that case.
+        rebind_observation_usn(
+            state,
+            request.connection_id,
+            request.item_id,
+            transition.observed_generation(),
+            rebound.usn,
+        )
+        .await?;
+        rebound_usn = rebound.usn;
         observed = rebound;
         if let PendingTransition::Convert { identity, .. } = transition {
             // The source is our own placeholder now: the coherent read
@@ -447,7 +451,6 @@ async fn capture_local_change_inner(
             expected_placeholder = Some(identity);
             policy = PlaceholderPolicy::RecaptureBound(identity);
         }
-        rebound_usn = usn;
     }
 
     let staging_dir = request.staging_dir.clone();

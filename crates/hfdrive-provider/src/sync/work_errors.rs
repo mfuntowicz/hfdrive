@@ -149,6 +149,7 @@ pub fn retry_class_for_code(code: &str) -> Option<RetryClass> {
         | codes::CAPTURE_OS_ERROR
         | codes::CAPTURE_FAILED
         | codes::SNAPSHOT_UNAVAILABLE
+        | codes::SOURCE_UNAVAILABLE
         | "transport_failed"
         | "rate_limited"
         | "remote_content_unavailable"
@@ -157,7 +158,6 @@ pub fn retry_class_for_code(code: &str) -> Option<RetryClass> {
         | codes::HARD_LINKED
         | codes::REPARSE_POINT
         | codes::CAPTURE_BLOCKED
-        | codes::SOURCE_UNAVAILABLE
         | "permission_denied"
         | "storage_setup_required"
         | "read_only"
@@ -408,6 +408,7 @@ mod tests {
             codes::CAPTURE_OS_ERROR,
             codes::CAPTURE_FAILED,
             codes::SNAPSHOT_UNAVAILABLE,
+            codes::SOURCE_UNAVAILABLE,
         ] {
             assert_eq!(
                 retry_class_for_code(code),
@@ -420,7 +421,6 @@ mod tests {
             codes::HARD_LINKED,
             codes::REPARSE_POINT,
             codes::CAPTURE_BLOCKED,
-            codes::SOURCE_UNAVAILABLE,
         ] {
             assert_eq!(
                 retry_class_for_code(code),

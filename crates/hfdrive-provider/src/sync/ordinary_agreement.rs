@@ -104,6 +104,18 @@ pub(crate) struct StagingEvidence {
     /// The strong validator the ordinary object was last verified with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validator: Option<String>,
+    /// For a conflict-copy import: the validator of the **source** ordinary
+    /// key the bytes were read from. The conflict path's own `validator` is
+    /// overwritten by its publish, so the source guard a colliding local
+    /// create needs is retained separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_validator: Option<String>,
+    /// The exact source bytes the conflict copy preserved, so the source
+    /// guard cannot be paired with a later conflicting-copy edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<Sha256Digest>,
     /// The listing modification stamp last observed at this path (the cheap
     /// unchanged-since-agreement filter).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -620,10 +632,19 @@ async fn owned_staging(
     if let Some(snapshot_id) = staging.snapshot_id {
         retire_staged_snapshot(state, connection, snapshot_id).await;
     }
-    if let Some(replacement) = staging.pre_cas_replacement
+    if let Some(replacement) = staging.pre_cas_replacement.take()
         && let Some(snapshot_id) = replacement.snapshot_id
     {
         retire_staged_snapshot(state, connection, snapshot_id).await;
+    }
+    if staging.source_validator.is_some() {
+        // A conflict copy's source-key guard must outlive settlement: the
+        // colliding local create still has to replace that exact source key
+        // on a later round. Keep the settled staging metadata but no staged
+        // bytes; ordinary transition ownership is already settled.
+        staging.snapshot_id = None;
+        staging.object = None;
+        return Some(staging);
     }
     None
 }
@@ -1475,6 +1496,9 @@ pub(crate) fn staging(
         snapshot_id: None,
         object: None,
         validator: None,
+        source_validator: None,
+        source_size: None,
+        source_sha256: None,
         modified: None,
         item_id: None,
         parent_ids: Vec::new(),

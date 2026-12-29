@@ -34,7 +34,7 @@
 //! Read-only connections materialize committed state the same way and never
 //! initialize, upload, or mutate remotely.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use hfdrive_core::catalog::{CatalogRoot, CatalogWriter};
@@ -46,7 +46,7 @@ use hfdrive_core::ids::{
     UploadId, VersionId, WorkspaceId,
 };
 use hfdrive_core::reconcile::{CatalogView, ReconcileMode, ReconcilePlan};
-use hfdrive_core::storage::{ObjectRef, Sha256Digest, StableSnapshot};
+use hfdrive_core::storage::{ObjectRef, OrdinaryPath, Sha256Digest, StableSnapshot};
 use hfdrive_publication::MetadataRecord;
 use hfdrive_publication::coordinator::{
     HeadVersion, InitOutcome, PublicationCandidate, PublishResult,
@@ -91,6 +91,8 @@ async fn read_valid_head<R: RemoteOps>(
 async fn ordinary_context<'a, R: RemoteOps>(
     ctx: &'a RoundContext<'_, R>,
     writable: bool,
+    deferred_paths: BTreeSet<OrdinaryPath>,
+    local_paths: BTreeMap<OrdinaryPath, ItemId>,
 ) -> Result<ordinary_work::OrdinaryContext<'a, R>, PublishError> {
     let connection = ctx
         .state
@@ -110,11 +112,117 @@ async fn ordinary_context<'a, R: RemoteOps>(
         workspace: ctx.workspace,
         root_item: ctx.root_item_id,
         binding,
+        root: ctx.root,
         staging_dir: ctx.staging_dir,
         scheduler: ctx.scheduler,
         writable,
+        deferred_paths,
+        local_paths,
         cancel: ctx.cancel,
     })
+}
+
+/// Local items with active work, by the exact path their latest intent will
+/// occupy. A Move's registry path is still its old location until the move
+/// commits, so the intent's target parent/name is authoritative; using the
+/// stale registry path would make an ordinary import treat the vacated name
+/// as occupied and mint a spurious conflict copy.
+async fn local_paths<R: RemoteOps>(
+    ctx: &RoundContext<'_, R>,
+    entries: &[OutboxEntry],
+) -> BTreeMap<OrdinaryPath, ItemId> {
+    let mut locations: BTreeMap<ItemId, (u64, OperationId, std::path::PathBuf)> = BTreeMap::new();
+    let mut fallback: BTreeMap<ItemId, std::path::PathBuf> = BTreeMap::new();
+    for entry in entries {
+        let Some(item) = entry.item_id else {
+            continue;
+        };
+        let Ok(intent) = parse_intent(entry) else {
+            continue;
+        };
+        let location = match &intent {
+            SyncIntent::Create {
+                parent_id, name, ..
+            }
+            | SyncIntent::Move {
+                parent_id, name, ..
+            }
+            | SyncIntent::MoveAndContent {
+                parent_id, name, ..
+            }
+            | SyncIntent::Resolve {
+                parent_id, name, ..
+            } => {
+                let Ok(parent) = ItemId::from_uuid(*parent_id) else {
+                    continue;
+                };
+                let mut path = if parent == ctx.root_item_id {
+                    std::path::PathBuf::new()
+                } else {
+                    let Some(path) =
+                        crate::sync::controller::registry_path(ctx.state, ctx.connection, parent)
+                            .await
+                    else {
+                        continue;
+                    };
+                    path
+                };
+                path.push(name);
+                Some(path)
+            }
+            _ => None,
+        };
+        if let Some(path) = location {
+            let candidate = (entry.observed_generation, entry.operation_id, path);
+            locations
+                .entry(item)
+                .and_modify(|current| *current = current.clone().max(candidate.clone()))
+                .or_insert(candidate);
+        } else if let Some(path) =
+            crate::sync::controller::registry_path(ctx.state, ctx.connection, item).await
+        {
+            fallback.insert(item, path);
+        }
+    }
+    let mut paths = BTreeMap::new();
+    for item in fallback
+        .keys()
+        .chain(locations.keys())
+        .copied()
+        .collect::<BTreeSet<_>>()
+    {
+        let Some(path) = locations
+            .get(&item)
+            .map(|(_, _, path)| path.clone())
+            .or_else(|| fallback.get(&item).cloned())
+        else {
+            continue;
+        };
+        let mut text = String::new();
+        for component in path.components() {
+            if !text.is_empty() {
+                text.push('/');
+            }
+            text.push_str(&component.as_os_str().to_string_lossy());
+        }
+        if let Ok(path) = OrdinaryPath::new(text) {
+            paths.insert(path, item);
+        }
+    }
+    paths
+}
+
+/// Exact ordinary paths of items whose local content is still uncaptured,
+/// derived from the same intent-target map the ordinary pass uses.
+fn deferred_paths(
+    local_paths: &BTreeMap<OrdinaryPath, ItemId>,
+    items: &HashSet<ItemId>,
+) -> BTreeSet<OrdinaryPath> {
+    local_paths
+        .iter()
+        .filter(|(_, item)| items.contains(*item))
+        .map(|(path, _)| path.clone())
+        .collect()
 }
 
 /// The items whose final content is a historical restore (or a resolved
@@ -883,6 +991,8 @@ async fn run_round_inner<R: RemoteOps>(
     // journal; a missing journal blocks explicitly.
     recover_ready_captures(ctx, &mut all).await?;
     let superseded_before_capture = plan::superseded_uncaptured(&all);
+    let superseded_content_before_capture = plan::superseded_content_uncaptured(&all);
+    let active_local_paths = local_paths(ctx, &all).await;
     let mut replacements_pending = false;
     let mut unresolved_replacements = HashSet::new();
     let mut unresolved_paths = HashSet::new();
@@ -930,6 +1040,14 @@ async fn run_round_inner<R: RemoteOps>(
         // User/auth-parked rows are not eligible for planning or reconciliation;
         // retry_now or the user action that resolves them clears the class.
         if is_user_parked(&entry) {
+            continue;
+        }
+        // A newer uncaptured observation of the same item already owns the
+        // next capture. Driving the older one too would race two operations
+        // that both rewrite the same placeholder identity. A deletion-
+        // superseded row is different: it still follows the normal durable
+        // completion path below.
+        if superseded_content_before_capture.contains(&entry.operation_id) {
             continue;
         }
         if entry.object_ref.is_none() && !superseded_before_capture.contains(&entry.operation_id) {
@@ -1132,8 +1250,12 @@ async fn run_round_inner<R: RemoteOps>(
         );
         planning.clear();
     }
-    let mut ordinary =
-        ordinary_work::collect_ordinary(&ordinary_context(ctx, writable).await?, &remote).await?;
+    let deferred_paths = deferred_paths(&active_local_paths, &unresolved_replacements);
+    let mut ordinary = ordinary_work::collect_ordinary(
+        &ordinary_context(ctx, writable, deferred_paths, active_local_paths).await?,
+        &remote,
+    )
+    .await?;
     if recovery_only {
         // Recovered placeholder conversion is part of settling the old
         // candidate. Finish it before unrelated ordinary Hub observations can
@@ -1183,7 +1305,21 @@ async fn run_round_inner<R: RemoteOps>(
         !recovered_candidate_items.contains_key(item) && !recovery_deferred.contains(item)
     });
     let base = plan::materialization_base(base, missing_materializations)?;
-    let intents = build_local_intents(&planning, &base, &plan_remote);
+    // `build_local_intents` suppresses every intent for an item that has any
+    // unbound content, but only among the rows it receives. `planning` omits
+    // rows waiting on a capture/upload step, so filter the whole unresolved
+    // set here: a bound later edit must not reach core while its item's
+    // create/content chain is still incomplete.
+    let planning_for_intents: Vec<OutboxEntry> = planning
+        .iter()
+        .filter(|entry| {
+            parse_intent(entry)
+                .map(|intent| !unresolved_replacements.contains(&intent.item_id()))
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+    let intents = build_local_intents(&planning_for_intents, &base, &plan_remote);
     let sources = PlanSources {
         base,
         remote: plan_remote,
@@ -1282,14 +1418,24 @@ async fn run_round_inner<R: RemoteOps>(
     defer_recovery_only_items(&mut planned, &recovery_deferred);
     // Verified ordinary deltas coalesce with the planner's final claims and
     // rebase onto the real committed revisions: one final mutation per item,
-    // every conflict action and immutable content version preserved.
+    // every conflict action and immutable content version preserved. An
+    // item whose local bytes are still uncaptured must not take the ordinary
+    // remote version this round: doing so would replace the file the capture
+    // has to read.
+    ordinary.deferred = unresolved_replacements.iter().copied().collect();
     ordinary_work::coalesce(&remote, &ordinary, &mut planned.plan)?;
     // Coalescing puts ordinary observations first and can therefore move a
     // child's final claim ahead of its new parent, or a final name claim
     // ahead of the committed occupant that must vacate it. Restore those
     // catalog-write dependencies while retaining unrelated planner order.
     order_remote_operation_dependencies(&remote, &mut planned.plan)?;
-    plan_enqueue_only_updates(ctx, &planning, &sources, &mut planned.plan, false)?;
+    plan_enqueue_only_updates(
+        ctx,
+        &planning_for_intents,
+        &sources,
+        &mut planned.plan,
+        false,
+    )?;
     plan_enqueue_only_updates(ctx, &recovered_commands, &sources, &mut planned.plan, true)?;
     // Command materialization is added after the core plan's unresolved-item
     // filter, so it needs the same guard after both command sources. A refused
@@ -1668,7 +1814,7 @@ async fn run_round_inner<R: RemoteOps>(
     #[cfg(test)]
     tests::before_ordinary_publication();
     let ordinary_publication = ordinary_work::publish_ordinary(
-        &ordinary_context(ctx, writable).await?,
+        &ordinary_context(ctx, writable, BTreeSet::new(), BTreeMap::new()).await?,
         &remote,
         &batch.remote_ops,
         &batch_versions,
@@ -10201,6 +10347,68 @@ mod tests {
         (item, operation, version)
     }
 
+    /// One new local file recorded exactly as the create observation does
+    /// (item row + intent) but without capturing/uploading its bytes yet.
+    async fn record_unbound_new_file(
+        fixture: &crate::sync::test_support::TestConnection,
+        base_commit: CommitId,
+        name: &str,
+        bytes: &[u8],
+    ) -> (ItemId, OperationId, VersionId) {
+        let item = ItemId::new();
+        let operation = OperationId::new();
+        let version = VersionId::new();
+        let upload = UploadId::new();
+        let path = fixture.root.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let live = hfdrive_windows::filesystem::volume::query_file_state(&path).unwrap();
+        let modified_at = "2026-12-04T00:00:00Z";
+        let entry = intent_entry(
+            fixture.connection,
+            operation,
+            Some(item),
+            Some(base_commit),
+            None,
+            1,
+            &SyncIntent::Create {
+                item_id: *item.as_uuid(),
+                parent_id: *fixture.root_item.as_uuid(),
+                name: name.to_owned(),
+                kind: crate::sync::outbox::IntentKind::File,
+                content: Some(PendingContent {
+                    upload_id: *upload.as_uuid(),
+                    version_id: *version.as_uuid(),
+                    modified_at: modified_at.to_owned(),
+                }),
+            },
+        )
+        .unwrap();
+        let source_row = hfdrive_state::ItemRecord {
+            connection_id: fixture.connection,
+            item_id: item,
+            parent_id: Some(fixture.root_item),
+            name: name.to_owned(),
+            name_key: String::from_utf8(hfdrive_core::names::collision_key(name))
+                .expect("collision keys are UTF-8"),
+            kind: hfdrive_state::ItemKind::File,
+            revision: operation,
+            content_version_id: None,
+            deleted: false,
+            metadata_json: serde_json::json!({
+                "size": live.size,
+                "modified_at": modified_at,
+                "last_write_time_100ns": live.last_write_time_100ns,
+                "file_id": hex::encode(live.identity.file_id),
+            }),
+        };
+        fixture
+            .account
+            .record_observed_work(Some(source_row), entry, None)
+            .await
+            .unwrap();
+        (item, operation, version)
+    }
+
     /// One local content change recorded exactly as the create observation
     /// does (item row + intent), ready for a test-driven `upload_entry`.
     async fn record_content_entry(
@@ -18628,6 +18836,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unbound_first_create_defers_ordinary_replacement_and_preserves_both() {
+        let fixture = connection_fixture().await;
+        let remote = MemoryRemote::new(16, 4);
+        let initial = CommitId::new();
+        let local_bytes = b"local first-create bytes";
+        let (_item, operation, _version) =
+            record_unbound_new_file(&fixture, initial, "same.txt", local_bytes).await;
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            OperationId::new(),
+        );
+        let (metadata, _catalog_root, mut head) =
+            committed_catalog(fixture.workspace, initial, std::slice::from_ref(&root)).await;
+        head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+        remote.serve_catalog(head, metadata);
+        let peer_bytes = b"peer bytes at the original name";
+        remote.seed("same.txt", peer_bytes, Some("2026-12-04T00:00:00Z"));
+        record_common_bases(&fixture.account, fixture.connection, initial, &[root])
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+            .await
+            .unwrap();
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+
+        remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+        // The test process cannot create native CFAPI placeholders for the
+        // conflict copy; the ordinary planning/publication evidence is the
+        // observable behavior here.
+        let _ = run_round(&context, true).await;
+        assert_eq!(
+            std::fs::read(fixture.root.join("same.txt")).unwrap(),
+            local_bytes,
+            "the uncaptured local file must not be replaced by the Hub object"
+        );
+        assert_eq!(
+            remote.bytes_of("same.txt").unwrap().as_ref(),
+            peer_bytes,
+            "the Hub object must not be overwritten before the conflict is known"
+        );
+
+        // The provider's upload pass runs after the planning round even when
+        // the ordinary key write was deferred.
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, operation)
+            .await
+            .unwrap()
+            .unwrap();
+        upload_entry(&context, &entry).await.unwrap();
+        remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+        // The test process cannot create native CFAPI placeholders; the
+        // publication itself is the observable conflict evidence.
+        let _ = run_round(&context, true).await;
+
+        let candidates = remote.published_candidates();
+        let names: Vec<&str> = candidates
+            .iter()
+            .flat_map(|candidate| {
+                candidate
+                    .versions
+                    .iter()
+                    .map(|version| version.display.name.as_str())
+            })
+            .collect();
+        let conflict_name = names
+            .iter()
+            .copied()
+            .find(|name| name.contains("conflict"))
+            .expect("the Hub bytes are preserved under a conflict name");
+        assert!(names.contains(&"same.txt"));
+        assert_eq!(
+            remote.bytes_of(conflict_name).unwrap().as_ref(),
+            peer_bytes,
+            "the Hub bytes are preserved at the conflict path"
+        );
+        assert_eq!(
+            remote.bytes_of("same.txt").unwrap().as_ref(),
+            local_bytes,
+            "the local create keeps its original path"
+        );
+        fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn landed_conflict_renamed_first_create_preserves_both_files_and_bytes() {
         let fixture = connection_fixture().await;
         let remote = MemoryRemote::new(16, 4);
@@ -21038,7 +21340,9 @@ mod tests {
             hfdrive_core::reconcile::CatalogView::new(vec![item_state(&root), item_state(&file)])
                 .unwrap();
         let ordinary = ordinary_work::collect_ordinary(
-            &ordinary_context(&context, true).await.unwrap(),
+            &ordinary_context(&context, true, BTreeSet::new(), BTreeMap::new())
+                .await
+                .unwrap(),
             &committed_view,
         )
         .await
@@ -29433,9 +29737,12 @@ mod tests {
                 fixture.workspace,
                 fixture.root_item,
             ),
+            root: &fixture.root,
             staging_dir: fixture.directory.path(),
             scheduler: &scheduler,
             writable: true,
+            deferred_paths: BTreeSet::new(),
+            local_paths: BTreeMap::new(),
             cancel: &cancel,
         };
         let captured = {

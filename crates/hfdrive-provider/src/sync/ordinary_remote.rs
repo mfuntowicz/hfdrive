@@ -173,8 +173,11 @@ pub fn classify_inventory(entries: &[OrdinaryEntry]) -> OrdinaryTree {
     let mut invalid: Vec<OrdinaryConflict> = Vec::new();
     for entry in entries {
         let key = entry.key.as_str();
-        // The managed control namespace never joins the ordinary tree.
-        if is_control_key(key) {
+        // Managed control descendants (and the directory marker itself) never
+        // join the ordinary tree. A root **file** named exactly `.hfdrive` is
+        // different: it occupies the namespace a later enable would need, so
+        // it must surface as a reserved-path conflict rather than disappear.
+        if key.starts_with(".hfdrive/") || (key == ".hfdrive" && !entry.is_file) {
             continue;
         }
         // A key spelled with a trailing slash is directory structure — it can
@@ -433,6 +436,29 @@ mod tests {
             OrdinaryConflictKind::InvalidPath(error)
                 if matches!(error.kind, hfdrive_core::storage::OrdinaryPathErrorKind::InvalidName(_))
         ));
+    }
+
+    #[test]
+    fn root_hfdrive_file_is_a_reserved_conflict_but_its_directory_marker_is_control() {
+        let tree = classify_inventory(&[file(".hfdrive", 1)]);
+        assert!(tree.files.is_empty());
+        assert_eq!(tree.conflicts.len(), 1);
+        assert!(matches!(
+            &tree.conflicts[0].kind,
+            OrdinaryConflictKind::InvalidPath(error)
+                if matches!(
+                    error.kind,
+                    hfdrive_core::storage::OrdinaryPathErrorKind::ReservedNamespace
+                )
+        ));
+
+        let tree = classify_inventory(&[
+            directory(".hfdrive"),
+            directory(".hfdrive/"),
+            file(".hfdrive/HEAD", 4),
+        ]);
+        assert!(tree.conflicts.is_empty());
+        assert!(tree.files.is_empty());
     }
 
     #[test]

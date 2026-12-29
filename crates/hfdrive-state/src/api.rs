@@ -934,6 +934,36 @@ impl AccountStore {
             .await
     }
 
+    /// Atomically replaces one still-uncaptured observed intent with a newer
+    /// observation of the same item.
+    pub async fn record_observed_work_replacing(
+        &self,
+        item: Option<ItemRecord>,
+        entry: OutboxEntry,
+        usn: Option<u64>,
+        replaced: OperationId,
+    ) -> Result<OutboxEntry, StateError> {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| {
+                db.record_observed_work_replacing(account, item.as_ref(), entry, usn, replaced)
+            })
+            .await
+    }
+
+    /// Active durable work for one item, oldest first.
+    pub async fn active_outbox_for_item(
+        &self,
+        connection_id: ConnectionId,
+        item_id: ItemId,
+        limit: u32,
+    ) -> Result<Vec<OutboxEntry>, StateError> {
+        let (account, queue) = (self.account, self.queue.clone());
+        queue
+            .call(move |db| db.active_outbox_for_item(account, connection_id, item_id, limit))
+            .await
+    }
+
     pub async fn work_counts(
         &self,
         connection_id: ConnectionId,

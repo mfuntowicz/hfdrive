@@ -171,19 +171,32 @@ pub(crate) fn ordinary_file_record(
 /// catalog. The planner may replace any of them with a final local/remote
 /// conflict outcome, but its operation is rebased to the actual committed
 /// revision instead of the synthetic ordinary overlay.
+///
+/// `unbound_local` names items whose local content is still being captured.
+/// Their ordinary import is deferred: until the local bytes are durable, the
+/// planner has no local content intent to merge, and applying the remote
+/// version would replace the very file the capture must read.
 pub(crate) fn coalesce_plan(
     actual: &CatalogView,
     ordinary_ops: &[RemoteOp],
     ordinary_versions: &[PlannedVersion],
+    unbound_local: &BTreeSet<ItemId>,
     planned: &mut ReconcilePlan,
 ) -> Result<(), OrdinaryPlanError> {
     let mut remaining = std::mem::take(&mut planned.remote_ops);
     let mut final_ops = Vec::with_capacity(ordinary_ops.len() + remaining.len());
+    let mut deferred_versions = BTreeSet::new();
     for ordinary in ordinary_ops {
-        let mut op = if let Some(index) = remaining
+        let planned_index = remaining
             .iter()
-            .position(|candidate| candidate.record.item_id == ordinary.record.item_id)
-        {
+            .position(|candidate| candidate.record.item_id == ordinary.record.item_id);
+        if planned_index.is_none() && unbound_local.contains(&ordinary.record.item_id) {
+            if let Some(version) = ordinary.record.content_version_id {
+                deferred_versions.insert(version);
+            }
+            continue;
+        }
+        let mut op = if let Some(index) = planned_index {
             remaining.remove(index)
         } else {
             ordinary.clone()
@@ -205,6 +218,13 @@ pub(crate) fn coalesce_plan(
 
     let mut versions = BTreeMap::new();
     for version in ordinary_versions.iter().chain(planned.versions.iter()) {
+        if deferred_versions.contains(&version.version_id)
+            && !final_ops
+                .iter()
+                .any(|op| op.record.content_version_id == Some(version.version_id))
+        {
+            continue;
+        }
         if let Some(previous) = versions.insert(version.version_id, version.clone())
             && previous != *version
         {
@@ -408,6 +428,7 @@ mod tests {
             &actual,
             &[imported],
             &[planned_version(imported_version)],
+            &BTreeSet::new(),
             &mut planned,
         )
         .unwrap();
@@ -436,6 +457,81 @@ mod tests {
         assert!(
             !planned.operation_ids.contains(&imported_revision),
             "the superseded synthetic import is not a second committed operation"
+        );
+    }
+
+    #[test]
+    fn unbound_local_capture_defers_the_ordinary_import() {
+        let workspace = WorkspaceId::new();
+        let root = ItemId::new();
+        let item = ItemId::new();
+        let old_revision = OperationId::new();
+        let imported_revision = OperationId::new();
+        let imported_version = VersionId::new();
+        let actual = view(&[
+            record(root, None, "", None, old_revision),
+            record(
+                item,
+                Some(root),
+                "secret.txt",
+                Some(VersionId::new()),
+                old_revision,
+            ),
+        ]);
+        let imported = op(
+            record(
+                item,
+                Some(root),
+                "secret.txt",
+                Some(imported_version),
+                imported_revision,
+            ),
+            ChangeKind::Content,
+            Some(old_revision),
+        );
+        let deferred = BTreeSet::from([item]);
+
+        // No local content intent exists yet (the bytes are still being
+        // captured), so the ordinary import must not replace the local file.
+        let mut planned = plan(workspace, Vec::new(), Vec::new());
+        coalesce_plan(
+            &actual,
+            std::slice::from_ref(&imported),
+            &[planned_version(imported_version)],
+            &deferred,
+            &mut planned,
+        )
+        .unwrap();
+        assert!(planned.remote_ops.is_empty());
+        assert!(planned.versions.is_empty());
+
+        // Once the planner has a real local outcome, that outcome still wins;
+        // deferral only suppresses an unopposed ordinary replacement.
+        let final_version = VersionId::new();
+        let final_op = op(
+            record(
+                item,
+                Some(root),
+                "secret.txt",
+                Some(final_version),
+                OperationId::new(),
+            ),
+            ChangeKind::Content,
+            Some(old_revision),
+        );
+        let mut planned = plan(workspace, vec![final_op], Vec::new());
+        coalesce_plan(
+            &actual,
+            &[imported],
+            &[planned_version(imported_version)],
+            &deferred,
+            &mut planned,
+        )
+        .unwrap();
+        assert_eq!(planned.remote_ops.len(), 1);
+        assert_eq!(
+            planned.remote_ops[0].record.content_version_id,
+            Some(final_version)
         );
     }
 
@@ -481,6 +577,7 @@ mod tests {
                 op(created_record, ChangeKind::Create, Some(new_revision)),
             ],
             &[],
+            &BTreeSet::new(),
             &mut planned,
         )
         .unwrap();
@@ -628,7 +725,13 @@ mod tests {
         );
         let mut planned = plan(workspace, vec![delta.clone(), delta.clone()], Vec::new());
         assert_eq!(
-            coalesce_plan(&actual, std::slice::from_ref(&delta), &[], &mut planned),
+            coalesce_plan(
+                &actual,
+                std::slice::from_ref(&delta),
+                &[],
+                &BTreeSet::new(),
+                &mut planned,
+            ),
             Err(OrdinaryPlanError::DuplicateItem(item))
         );
 
@@ -636,7 +739,13 @@ mod tests {
         let mut conflicting = planned_version(version);
         conflicting.object.size = 8;
         let mut planned = plan(workspace, Vec::new(), vec![conflicting]);
-        let result = coalesce_plan(&actual, &[], &[planned_version(version)], &mut planned);
+        let result = coalesce_plan(
+            &actual,
+            &[],
+            &[planned_version(version)],
+            &BTreeSet::new(),
+            &mut planned,
+        );
         assert_eq!(result, Err(OrdinaryPlanError::VersionConflict(version)));
     }
 }

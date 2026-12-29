@@ -496,6 +496,13 @@ impl Provider {
         }
 
         // ---- Registry sides before any CFAPI work ----
+        // A reviewed local/remote collision is preserved before the runtime
+        // starts observing the root: the local file moves to its deterministic
+        // conflict name, then ordinary sync brings the Hub object back at the
+        // original path. Both versions stay ordinary bucket objects.
+        if stored_mode == StoredMode::Writable {
+            preserve_reviewed_local_collisions(&root, &accepted, connection)?;
+        }
         // The durable registry commit is inside the same account admission as
         // the runtime installation. A request displaced while awaiting this
         // lease is rejected before it can finalize A's durable row.
@@ -1334,6 +1341,117 @@ fn require_public_consent(
     Ok(())
 }
 
+/// Resolves reviewed `different_content` collisions by moving the local file
+/// to a deterministic conflict name before the sync runtime starts. The
+/// remote object keeps its ordinary key; both versions then synchronize as
+/// separate items. The rename is idempotent for a retried connect.
+fn preserve_reviewed_local_collisions(
+    root: &std::path::Path,
+    accepted: &serde_json::Value,
+    connection: ConnectionId,
+) -> Result<(), wire::ProtocolError> {
+    let Some(entries) = accepted.get("entries").and_then(|value| value.as_array()) else {
+        return Ok(());
+    };
+    let occupied: std::collections::BTreeSet<Vec<u8>> = entries
+        .iter()
+        .filter_map(|entry| entry.get("relative_path").and_then(|value| value.as_str()))
+        .map(hfdrive_core::names::collision_key)
+        .collect();
+    for entry in entries {
+        let action = entry.get("action").and_then(|value| value.as_str());
+        let collision = entry.get("collision_kind").and_then(|value| value.as_str());
+        let has_local = entry
+            .get("has_local")
+            .and_then(|value| value.as_bool())
+            .unwrap_or_else(|| entry.get("local").is_some_and(|value| !value.is_null()));
+        let has_remote = entry
+            .get("has_remote")
+            .and_then(|value| value.as_bool())
+            .unwrap_or_else(|| entry.get("remote").is_some_and(|value| !value.is_null()));
+        let preserve = (collision == Some("different_content")
+            && has_local
+            && has_remote
+            && matches!(action, Some("keep_both" | "requires_review")))
+            || (collision == Some("case_collision") && has_local);
+        if !preserve {
+            continue;
+        }
+        let Some(relative) = entry.get("relative_path").and_then(|value| value.as_str()) else {
+            continue;
+        };
+        let source = root.join(relative);
+        let conflict_id = hfdrive_core::ids::ConflictId::from_uuid(uuid::Uuid::new_v5(
+            connection.as_uuid(),
+            relative.as_bytes(),
+        ))
+        .map_err(|_| crate::operations::internal())?;
+        let parent = std::path::Path::new(relative)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(""));
+        let file_name = std::path::Path::new(relative)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                error(
+                    wire::ProtocolErrorCode::PreviewChanged,
+                    "A colliding local path is no longer representable",
+                )
+            })?;
+        let candidate = |name: &str| {
+            let path = parent.join(name);
+            let text = path.to_string_lossy().replace('\\', "/");
+            (path, text)
+        };
+        let candidate_key = |text: &str| hfdrive_core::names::collision_key(text);
+        let source_exists = std::fs::symlink_metadata(&source)
+            .map(|metadata| metadata.file_type().is_file())
+            .unwrap_or(false);
+        if !source_exists {
+            // A retry after the rename sees the conflict copy and no source.
+            let already_moved = hfdrive_core::reconcile::ConflictNames::new(file_name, conflict_id)
+                .take(32)
+                .any(|name| {
+                    let (path, _) = candidate(&name);
+                    root.join(path).exists()
+                });
+            if already_moved {
+                continue;
+            }
+            return Err(error(
+                wire::ProtocolErrorCode::PreviewChanged,
+                "A reviewed local collision changed before it could be preserved",
+            ));
+        }
+        let mut renamed = false;
+        for name in hfdrive_core::reconcile::ConflictNames::new(file_name, conflict_id) {
+            let (relative_conflict, conflict_text) = candidate(&name);
+            if occupied.contains(&candidate_key(&conflict_text)) {
+                continue;
+            }
+            let destination = root.join(&relative_conflict);
+            if destination.exists() {
+                continue;
+            }
+            std::fs::rename(&source, &destination).map_err(|_| {
+                error(
+                    wire::ProtocolErrorCode::LocalRootInvalid,
+                    "The local collision copy could not be created",
+                )
+            })?;
+            renamed = true;
+            break;
+        }
+        if !renamed {
+            return Err(error(
+                wire::ProtocolErrorCode::LocalRootInvalid,
+                "No free conflict name is available for the local collision",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A preview that requires collision review authorizes dispatch only with the
 /// caller's explicit acceptance of that exact reviewed plan. Checked while
 /// planning, before any binding, probe, HEAD or registration effect.
@@ -2033,6 +2151,76 @@ mod tests {
     }
 
     // ---- public consent before any mutation ----
+
+    #[test]
+    fn reviewed_local_collision_moves_once_to_a_conflict_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join(".secret"), b"local bytes").unwrap();
+        let accepted = serde_json::json!({
+            "entries": [{
+                "relative_path": ".secret",
+                "has_local": true,
+                "has_remote": true,
+                "local_size": 11,
+                "remote_size": 12,
+                "action": "keep_both",
+                "collision_kind": "different_content"
+            }]
+        });
+        let connection = ConnectionId::new();
+        preserve_reviewed_local_collisions(root, &accepted, connection).unwrap();
+        assert!(!root.join(".secret").exists());
+        let moved: Vec<_> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(moved.len(), 1);
+        assert_ne!(moved[0], ".secret");
+        assert!(moved[0].contains("conflict"));
+        assert_eq!(std::fs::read(root.join(&moved[0])).unwrap(), b"local bytes");
+        // A retried connect sees the conflict copy and does not move it again.
+        preserve_reviewed_local_collisions(root, &accepted, connection).unwrap();
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn reviewed_case_collision_moves_the_local_spelling_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("Foo.txt"), b"local bytes").unwrap();
+        let accepted = serde_json::json!({
+            "entries": [
+                {
+                    "relative_path": "Foo.txt",
+                    "has_local": true,
+                    "has_remote": false,
+                    "action": "requires_review",
+                    "collision_kind": "case_collision"
+                },
+                {
+                    "relative_path": "foo.txt",
+                    "has_local": false,
+                    "has_remote": true,
+                    "action": "requires_review",
+                    "collision_kind": "case_collision"
+                }
+            ]
+        });
+        preserve_reviewed_local_collisions(root, &accepted, ConnectionId::new()).unwrap();
+        assert!(!root.join("Foo.txt").exists());
+        let moved: Vec<_> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(moved.len(), 1);
+        assert!(moved[0].contains("conflict"));
+        assert_ne!(
+            hfdrive_core::names::collision_key(&moved[0]),
+            hfdrive_core::names::collision_key("foo.txt")
+        );
+        assert_eq!(std::fs::read(root.join(&moved[0])).unwrap(), b"local bytes");
+    }
 
     #[test]
     fn public_consent_is_required_before_any_remote_mutation() {

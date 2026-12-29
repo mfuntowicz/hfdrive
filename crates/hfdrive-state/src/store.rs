@@ -2513,6 +2513,77 @@ impl Db {
         }
     }
 
+    /// Replaces one still-uncaptured observed intent with a newer observation
+    /// of the same item. The old row must still be `Observed` with no staged
+    /// snapshot or uploaded payload; otherwise the caller must keep both
+    /// generations and let the normal supersession rules decide.
+    pub(crate) fn record_observed_work_replacing(
+        &mut self,
+        account: AccountKey,
+        item: Option<&ItemRecord>,
+        entry: OutboxEntry,
+        usn: Option<u64>,
+        replaced: OperationId,
+    ) -> SResult<OutboxEntry> {
+        self.account_conn(account)?
+            .execute_batch("SAVEPOINT observed_work_replacing")?;
+        let is_create = entry
+            .intent_json
+            .get("intent")
+            .and_then(|value| value.as_str())
+            == Some("create")
+            || (entry.intent_json.get("intent").is_none()
+                && entry.intent_json.get("parent_id").is_some()
+                && entry.intent_json.get("name").is_some());
+        let result = (|| {
+            let deleted = self.account_conn(account)?.execute(
+                "DELETE FROM outbox
+                 WHERE connection_id = ?1 AND operation_id = ?2
+                   AND state = 'observed' AND snapshot_id IS NULL AND object_ref_json IS NULL",
+                params![
+                    entry.connection_id.as_bytes().as_slice(),
+                    replaced.as_bytes().as_slice()
+                ],
+            )?;
+            if deleted != 1 {
+                return Err(StateError::invalid_state(
+                    "outbox",
+                    replaced,
+                    "the uncaptured intent being replaced changed first",
+                ));
+            }
+            let mut entry = self.record_observed_work(account, item, entry, usn)?;
+            if is_create {
+                // A create must remain older than every later content
+                // observation of the same item: applying a content intent
+                // before its create has no namespace to attach to.
+                self.account_conn(account)?.execute(
+                    "UPDATE outbox SET observed_generation = 0
+                     WHERE connection_id = ?1 AND operation_id = ?2",
+                    params![
+                        entry.connection_id.as_bytes().as_slice(),
+                        entry.operation_id.as_bytes().as_slice()
+                    ],
+                )?;
+                entry.observed_generation = 0;
+            }
+            Ok(entry)
+        })();
+        match result {
+            Ok(entry) => {
+                self.account_conn(account)?
+                    .execute_batch("RELEASE observed_work_replacing")?;
+                Ok(entry)
+            }
+            Err(error) => {
+                self.account_conn(account)?.execute_batch(
+                    "ROLLBACK TO observed_work_replacing; RELEASE observed_work_replacing",
+                )?;
+                Err(error)
+            }
+        }
+    }
+
     pub(crate) fn update_observed_usn(
         &mut self,
         account: AccountKey,
@@ -2656,6 +2727,32 @@ impl Db {
                  ORDER BY created_at_ms, operation_id LIMIT ?2"
             ),
             params![connection_id.as_bytes().as_slice(), i64::from(limit)],
+            s::read_outbox,
+        )
+    }
+
+    /// Active durable work for one item, oldest first. The item filter stays
+    /// in SQL so a local observation never deserializes another item's work.
+    pub(crate) fn active_outbox_for_item(
+        &mut self,
+        account: AccountKey,
+        connection_id: ConnectionId,
+        item_id: ItemId,
+        limit: u32,
+    ) -> SResult<Vec<OutboxEntry>> {
+        let conn = self.account_conn(account)?;
+        query_many(
+            conn,
+            &format!(
+                "SELECT {OUTBOX_COLUMNS} FROM outbox INDEXED BY outbox_active_by_creation
+                 WHERE connection_id = ?1 AND item_id = ?2 AND state <> 'complete'
+                 ORDER BY created_at_ms, operation_id LIMIT ?3"
+            ),
+            params![
+                connection_id.as_bytes().as_slice(),
+                item_id.as_bytes().as_slice(),
+                i64::from(limit)
+            ],
             s::read_outbox,
         )
     }

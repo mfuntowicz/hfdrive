@@ -2092,18 +2092,121 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
         // intent commit together under the action's operation, so the requeued
         // intent path adopts the recorded replacement instead of minting a
         // second identity.
-        let operation = replaces.and_then(|action| OperationId::from_uuid(*action.as_uuid()).ok());
+        let mut operation =
+            replaces.and_then(|action| OperationId::from_uuid(*action.as_uuid()).ok());
+        let mut replaced_operation = None;
+        let mut reusable = None;
+        if !is_create {
+            // A repeated observation of one uncaptured file must update the
+            // existing intent, not mint a second capture operation. Prefer a
+            // still-uncaptured Create: a later Content intent cannot create
+            // the item's namespace on its own.
+            let mut content_candidate = None;
+            for entry in self
+                .state
+                .active_outbox_for_item(self.config.connection_id, item_id, 16)
+                .await
+                .map_err(|_| ())?
+            {
+                if entry.object_ref.is_some() || entry.snapshot_id.is_some() {
+                    continue;
+                }
+                match parse_intent(&entry) {
+                    Ok(intent @ SyncIntent::Create { .. }) => {
+                        reusable = Some((entry.operation_id, intent));
+                        break;
+                    }
+                    Ok(intent @ SyncIntent::Content { .. }) => {
+                        content_candidate = Some((entry.operation_id, intent));
+                    }
+                    _ => {}
+                }
+            }
+            if reusable.is_none() {
+                reusable = content_candidate;
+            }
+        }
         let Some(parent) = self.resolve_parent(relative_path).await else {
             return Err(());
         };
         let name = file_name(relative_path);
         let modified_at = display_timestamp(state.last_write_time_100ns);
+        let metadata_json = serde_json::json!({
+            "size": state.size,
+            "modified_at": modified_at,
+            "last_write_time_100ns": state.last_write_time_100ns,
+            "file_id": hex::encode(state.identity.file_id),
+        });
+        if !is_create {
+            // A placeholder transition changes the USN, not the file's
+            // identity, size or timestamps. Rebinding the observation cursor
+            // is enough; minting another content intent here would race the
+            // capture that is already in flight for the same bytes.
+            let existing = self
+                .state
+                .item(self.config.connection_id, item_id)
+                .await
+                .map_err(|_| ())?;
+            if let Some(existing) = existing {
+                let metadata = &existing.metadata_json;
+                let same_file = metadata.get("file_id").and_then(|value| value.as_str())
+                    == Some(hex::encode(state.identity.file_id).as_str());
+                let same_size =
+                    metadata.get("size").and_then(|value| value.as_u64()) == Some(state.size);
+                let same_mtime = match metadata
+                    .get("last_write_time_100ns")
+                    .and_then(|value| value.as_i64())
+                {
+                    Some(value) => value == state.last_write_time_100ns,
+                    None => {
+                        metadata.get("modified_at").and_then(|value| value.as_str())
+                            == Some(display_timestamp(state.last_write_time_100ns).as_str())
+                    }
+                };
+                if same_file && same_size && same_mtime {
+                    if let Some(observation) = self
+                        .state
+                        .observation(self.config.connection_id, item_id)
+                        .await
+                        .map_err(|_| ())?
+                        && let Some(usn) = state.usn.and_then(|usn| u64::try_from(usn).ok())
+                    {
+                        self.state
+                            .update_observed_usn(
+                                self.config.connection_id,
+                                item_id,
+                                observation.generation,
+                                usn,
+                            )
+                            .await
+                            .map_err(|_| ())?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
         let content = (!is_directory.unwrap_or(false)).then(|| PendingContent {
             upload_id: *UploadId::new().as_uuid(),
             version_id: *VersionId::new().as_uuid(),
             modified_at: modified_at.clone(),
         });
-        let intent = if is_create {
+        let intent = if let Some((existing_operation, mut existing_intent)) = reusable {
+            match &mut existing_intent {
+                SyncIntent::Create {
+                    content: Some(pending),
+                    ..
+                }
+                | SyncIntent::Content {
+                    content: pending, ..
+                } => {
+                    pending.modified_at = modified_at.clone();
+                }
+                _ => {}
+            }
+            operation = Some(existing_operation);
+            replaced_operation = Some(existing_operation);
+            existing_intent
+        } else if is_create {
             SyncIntent::Create {
                 item_id: *item_id.as_uuid(),
                 parent_id: parent,
@@ -2143,20 +2246,25 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                 revision: operation.unwrap_or_default(),
                 content_version_id: None,
                 deleted: false,
-                metadata_json: serde_json::json!({
-                    "size": state.size,
-                    "modified_at": display_timestamp(state.last_write_time_100ns),
-                    "file_id": hex::encode(state.identity.file_id),
-                }),
+                metadata_json: metadata_json.clone(),
             })
         } else {
-            None
+            let mut existing = self
+                .state
+                .item(self.config.connection_id, item_id)
+                .await
+                .map_err(|_| ())?;
+            if let Some(existing) = &mut existing {
+                existing.metadata_json = metadata_json;
+            }
+            existing
         };
         self.persist_intent(
             intent,
             item,
             state.usn.and_then(|usn| u64::try_from(usn).ok()),
             operation,
+            replaced_operation,
         )
         .await
     }
@@ -2179,6 +2287,7 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             },
             None,
             _state.usn.and_then(|usn| u64::try_from(usn).ok()),
+            None,
             None,
         )
         .await
@@ -2219,6 +2328,7 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
         item: Option<hfdrive_state::ItemRecord>,
         usn: Option<u64>,
         operation: Option<OperationId>,
+        replaces: Option<OperationId>,
     ) -> Result<(), ()> {
         let result = async {
             let base = self
@@ -2238,7 +2348,14 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
             .map_err(|_| {
                 hfdrive_state::StateError::Io(std::io::Error::other("invalid local intent"))
             })?;
-            self.state.record_observed_work(item, entry, usn).await
+            match replaces {
+                Some(replaced) => {
+                    self.state
+                        .record_observed_work_replacing(item, entry, usn, replaced)
+                        .await
+                }
+                None => self.state.record_observed_work(item, entry, usn).await,
+            }
         }
         .await
         .map(|_| ())
@@ -2445,6 +2562,7 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                             SyncIntent::Delete {
                                 item_id: *item.item_id.as_uuid(),
                             },
+                            None,
                             None,
                             None,
                             None,
@@ -2967,6 +3085,7 @@ impl<R: RemoteOps> ConnectionRuntime<R> {
                 },
                 None,
                 state.usn.and_then(|usn| u64::try_from(usn).ok()),
+                None,
                 None,
             )
             .await;

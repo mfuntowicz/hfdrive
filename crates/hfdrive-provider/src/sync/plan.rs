@@ -327,39 +327,114 @@ impl From<hfdrive_core::reconcile::IntentOutcomeKind> for IntentOutcomeKind {
 }
 
 /// Genuinely uncaptured content generations retired by a later verified local
-/// deletion. `SnapshotReady` already owns retained bytes and must finish its
-/// normal upload transitions, so absence of `object_ref` alone is not enough.
-/// The deletion intent is durable evidence that the source was observed absent;
-/// an unavailable source without that later deletion remains blocked instead.
+/// deletion or by a newer uncaptured content observation of the same item.
+/// `SnapshotReady` already owns retained bytes and must finish its normal
+/// upload transitions, so absence of `object_ref` alone is not enough.
+///
+/// The second rule keeps one file's repeated observations from minting
+/// concurrent capture operations. A plain `Create` is never superseded by
+/// `Content`: its create record may still be the only thing that can add the
+/// item to the committed namespace.
 pub(crate) fn superseded_uncaptured(entries: &[OutboxEntry]) -> HashSet<OperationId> {
+    superseded_uncaptured_sets(entries).0
+}
+
+/// The subset of [`superseded_uncaptured`] superseded by a newer uncaptured
+/// content observation rather than by a verified deletion. Only these rows
+/// are skipped by the round's capture loop: deletion-superseded rows still
+/// need their normal durable completion path.
+pub(crate) fn superseded_content_uncaptured(entries: &[OutboxEntry]) -> HashSet<OperationId> {
+    superseded_uncaptured_sets(entries).1
+}
+
+fn superseded_uncaptured_sets(
+    entries: &[OutboxEntry],
+) -> (HashSet<OperationId>, HashSet<OperationId>) {
     let mut deletions: HashMap<ItemId, u64> = HashMap::new();
+    let mut newest_content: HashMap<ItemId, (u64, OperationId)> = HashMap::new();
+    let mut uncaptured_creates: HashSet<ItemId> = HashSet::new();
+    for entry in entries {
+        if entry.state != OutboxState::Complete
+            && entry.object_ref.is_none()
+            && entry.snapshot_id.is_none()
+            && let Ok(intent) = parse_intent(entry)
+            && matches!(&intent, SyncIntent::Create { .. })
+        {
+            uncaptured_creates.insert(intent.item_id());
+        }
+    }
     for entry in entries {
         if entry.state == OutboxState::Complete {
             continue;
         }
-        let Ok(intent @ SyncIntent::Delete { .. }) = parse_intent(entry) else {
+        let Ok(intent) = parse_intent(entry) else {
             continue;
         };
-        deletions
+        if matches!(&intent, SyncIntent::Delete { .. }) {
+            deletions
+                .entry(intent.item_id())
+                .and_modify(|generation| *generation = (*generation).max(entry.observed_generation))
+                .or_insert(entry.observed_generation);
+            continue;
+        }
+        if entry.object_ref.is_some()
+            || entry.snapshot_id.is_some()
+            || !matches!(
+                &intent,
+                SyncIntent::Content { .. } | SyncIntent::MoveAndContent { .. }
+            )
+        {
+            continue;
+        }
+        let candidate = (entry.observed_generation, entry.operation_id);
+        newest_content
             .entry(intent.item_id())
-            .and_modify(|generation| *generation = (*generation).max(entry.observed_generation))
-            .or_insert(entry.observed_generation);
+            .and_modify(|newest| *newest = (*newest).max(candidate))
+            .or_insert(candidate);
     }
-    entries
-        .iter()
-        .filter(|entry| {
-            entry.state != OutboxState::Complete
-                && entry.object_ref.is_none()
-                && entry.snapshot_id.is_none()
-                && intent_of(entry).is_some_and(|intent| {
-                    intent.has_content()
-                        && deletions
-                            .get(&intent.item_id())
-                            .is_some_and(|generation| *generation > entry.observed_generation)
-                })
-        })
-        .map(|entry| entry.operation_id)
-        .collect()
+    let mut retired = HashSet::new();
+    let mut content_superseded = HashSet::new();
+    for entry in entries {
+        if entry.state == OutboxState::Complete
+            || entry.object_ref.is_some()
+            || entry.snapshot_id.is_some()
+        {
+            continue;
+        }
+        let Some(intent) = intent_of(entry) else {
+            continue;
+        };
+        if !intent.has_content() {
+            continue;
+        }
+        if uncaptured_creates.contains(&intent.item_id())
+            && matches!(
+                &intent,
+                SyncIntent::Content { .. } | SyncIntent::MoveAndContent { .. }
+            )
+        {
+            content_superseded.insert(entry.operation_id);
+            continue;
+        }
+        if deletions
+            .get(&intent.item_id())
+            .is_some_and(|generation| *generation > entry.observed_generation)
+        {
+            retired.insert(entry.operation_id);
+            continue;
+        }
+        if matches!(
+            &intent,
+            SyncIntent::Content { .. } | SyncIntent::MoveAndContent { .. }
+        ) && newest_content
+            .get(&intent.item_id())
+            .is_some_and(|newest| (entry.observed_generation, entry.operation_id) < *newest)
+        {
+            content_superseded.insert(entry.operation_id);
+        }
+    }
+    retired.extend(content_superseded.iter().copied());
+    (retired, content_superseded)
 }
 
 /// Builds the local intents of one planning round from durable outbox entries.
@@ -450,7 +525,13 @@ pub fn build_local_intents(
             continue;
         }
         let mut ordered = indices.clone();
-        ordered.sort_by_key(|&index| (intents[index].observed_generation, index));
+        ordered.sort_by_key(|&index| {
+            let create_first = !matches!(
+                intents[index].change,
+                hfdrive_core::reconcile::LocalChange::Create { .. }
+            );
+            (create_first, intents[index].observed_generation, index)
+        });
         for pair in ordered.windows(2) {
             if !after[pair[0]].contains(&pair[1]) {
                 after[pair[0]].push(pair[1]);
@@ -2075,6 +2156,78 @@ mod tests {
             )
             .is_empty(),
             "an unavailable source without verified deletion stays blocked"
+        );
+    }
+
+    #[test]
+    fn uncaptured_create_defers_content_until_the_create_is_captured() {
+        use crate::sync::outbox::{IntentKind, PendingContent};
+        use hfdrive_core::ids::{UploadId, VersionId};
+
+        let connection_id = ConnectionId::new();
+        let item_id = ItemId::new();
+        let entry = |intent: SyncIntent, generation| OutboxEntry {
+            connection_id,
+            operation_id: OperationId::new(),
+            item_id: Some(intent.item_id()),
+            base_commit: None,
+            base_json: None,
+            observed_generation: generation,
+            intent_json: serde_json::to_value(&intent).unwrap(),
+            state: OutboxState::Observed,
+            snapshot_id: None,
+            object_ref: None,
+            candidate_commit: None,
+            candidate_head_json: None,
+            expected_etag: None,
+            retry_class: hfdrive_state::RetryClass::None,
+            next_attempt_at_ms: None,
+        };
+        let pending = || PendingContent {
+            upload_id: *UploadId::new().as_uuid(),
+            version_id: *VersionId::new().as_uuid(),
+            modified_at: "2026-12-04T00:00:00Z".to_owned(),
+        };
+        let older = entry(
+            SyncIntent::Content {
+                item_id: *item_id.as_uuid(),
+                content: pending(),
+            },
+            1,
+        );
+        let newer = entry(
+            SyncIntent::Content {
+                item_id: *item_id.as_uuid(),
+                content: pending(),
+            },
+            2,
+        );
+        let create = entry(
+            SyncIntent::Create {
+                item_id: *item_id.as_uuid(),
+                parent_id: *ItemId::new().as_uuid(),
+                name: "new.txt".to_owned(),
+                kind: IntentKind::File,
+                content: Some(pending()),
+            },
+            1,
+        );
+        let superseded = superseded_uncaptured(&[older.clone(), newer.clone(), create.clone()]);
+        assert_eq!(
+            superseded,
+            HashSet::from([older.operation_id, newer.operation_id]),
+            "content waits for the create that must enter the namespace first"
+        );
+        assert!(
+            !superseded.contains(&create.operation_id),
+            "a plain create is not replaced by later content observations"
+        );
+
+        let mut staged = older;
+        staged.snapshot_id = Some(hfdrive_core::ids::SnapshotId::new());
+        assert!(
+            superseded_uncaptured(&[staged, newer]).is_empty(),
+            "a durable staged capture still owns its exact bytes"
         );
     }
 

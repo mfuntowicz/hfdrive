@@ -58,9 +58,21 @@ pub(crate) struct OrdinaryContext<'a, R: RemoteOps> {
     pub workspace: hfdrive_core::ids::WorkspaceId,
     pub root_item: ItemId,
     pub binding: hfdrive_core::path_agreement::AgreementBinding,
+    /// Local sync root; conflict-copy names are checked against its
+    /// filesystem so an uncaptured user file is never overwritten.
+    pub root: &'a Path,
     pub staging_dir: &'a Path,
     pub scheduler: &'a Scheduler,
     pub writable: bool,
+    /// Exact ordinary paths whose local bytes are still being captured. Their
+    /// remote object is left untouched this pass so it cannot replace the
+    /// local file before the capture is durable.
+    pub deferred_paths: BTreeSet<OrdinaryPath>,
+    /// Local items with active work, by their intended exact path. Ordinary
+    /// imports use these to detect an uncommitted local occupant and preserve
+    /// the Hub object at a conflict path instead of merging it into that
+    /// local item.
+    pub local_paths: BTreeMap<OrdinaryPath, ItemId>,
     pub cancel: &'a CancellationToken,
 }
 
@@ -100,6 +112,10 @@ pub(crate) struct OrdinaryOverlay {
     /// directory component. Publication also checks a path's ancestors so a
     /// new local descendant absent from both inventories stays quarantined.
     pub quarantined: BTreeSet<OrdinaryPath>,
+    /// Items whose local content is still being captured. Their ordinary
+    /// import is deferred for this round so the remote version cannot replace
+    /// the local file before its bytes are durable.
+    pub deferred: BTreeSet<ItemId>,
 }
 
 // ---------------------------------------------------------------------------
@@ -161,6 +177,11 @@ impl Occupancy {
     /// with a tombstone, the tombstone otherwise.
     pub(crate) fn get(&self, path: &OrdinaryPath) -> Option<&ItemState> {
         self.live.get(path).or_else(|| self.historical.get(path))
+    }
+
+    /// The live occupant of one exact path, ignoring tombstones.
+    pub(crate) fn live_at(&self, path: &OrdinaryPath) -> Option<&ItemState> {
+        self.live.get(path)
     }
 
     /// The preferred occupant of every path (live over historical).
@@ -605,6 +626,17 @@ fn write_staged(file: &mut std::fs::File, chunk: &[u8]) -> Result<(), OrdinaryEr
     })
 }
 
+/// Makes the staged bytes durable before the snapshot row is marked Ready.
+/// Without this, a power loss can leave durable metadata pointing at bytes
+/// that never reached the disk.
+fn sync_staged(file: &std::fs::File) -> Result<(), OrdinaryError> {
+    file.sync_all().map_err(|error| {
+        OrdinaryError::Remote(RemoteError::Rejected {
+            detail: format!("staging file could not be flushed: {error}"),
+        })
+    })
+}
+
 /// Admits one ordinary staged source through the same account-wide byte
 /// budget and staging-volume free-space floor as local captures. The guard is
 /// held through snapshot completion (or failure cleanup), so durable and live
@@ -867,11 +899,12 @@ async fn stage_download<R: RemoteOps>(
             hasher.update(&chunk);
             write_staged(&mut file, &chunk)?;
         }
-        drop(file);
         if total != observed_size {
             return Err(OrdinaryError::Remote(RemoteError::InvalidResponse));
         }
         let sha256 = Sha256Digest::from_bytes(hasher.clone().finalize().into());
+        sync_staged(&file)?;
+        drop(file);
         completed_sha256 = Some(sha256);
         ctx.state
             .complete_snapshot(ctx.connection, snapshot_id, total, sha256)
@@ -968,7 +1001,6 @@ async fn stage_retained<R: RemoteOps>(
                 }
             }
         }
-        drop(file);
         if total != object.size {
             return Err(OrdinaryError::Remote(RemoteError::InvalidResponse));
         }
@@ -976,6 +1008,8 @@ async fn stage_retained<R: RemoteOps>(
         if sha256 != object.sha256 {
             return Err(OrdinaryError::SourceChanged);
         }
+        sync_staged(&file)?;
+        drop(file);
         ctx.state
             .complete_snapshot(ctx.connection, snapshot_id, total, sha256)
             .await?;
@@ -1226,6 +1260,54 @@ async fn local_agreement_rows(
         }
     }
     Ok(rows)
+}
+
+/// Chooses the deterministic ordinary conflict path for a remote object whose
+/// exact key is occupied by a local item that is not committed yet. The local
+/// item keeps its path; the Hub bytes are imported at this conflict path and
+/// published there, so both versions survive as separate ordinary objects.
+fn conflict_copy_path<R: RemoteOps>(
+    ctx: &OrdinaryContext<'_, R>,
+    source: &OrdinaryPath,
+    local_item: ItemId,
+    committed: &Occupancy,
+    tree: &OrdinaryTree,
+    rows: &BTreeMap<OrdinaryPath, hfdrive_state::PathAgreementWorkRow>,
+) -> Option<OrdinaryPath> {
+    let conflict_id = hfdrive_core::ids::ConflictId::from_uuid(uuid::Uuid::new_v5(
+        local_item.as_uuid(),
+        source.as_str().as_bytes(),
+    ))
+    .ok()?;
+    let parent = source.parent();
+    for name in hfdrive_core::reconcile::ConflictNames::new(source.name(), conflict_id) {
+        let candidate = match &parent {
+            Some(parent) => parent.join(&name).ok()?,
+            None => OrdinaryPath::new(name).ok()?,
+        };
+        let derived = ordinary_item_id(ctx.workspace, &candidate);
+        let ours = committed
+            .get(&candidate)
+            .is_some_and(|state| state.item_id == derived)
+            || rows
+                .get(&candidate)
+                .and_then(|row| ordinary_agreement::decode_work(row).ok())
+                .is_some_and(|work| match work.record.agreed {
+                    AgreedState::Present(content) => content.item_id == derived,
+                    AgreedState::Deleted(deletion) => deletion.item_id == derived,
+                });
+        if !ours
+            && (tree.files.contains_key(&candidate)
+                || rows.contains_key(&candidate)
+                || committed.get(&candidate).is_some()
+                || ctx.local_paths.contains_key(&candidate)
+                || ctx.root.join(candidate.as_str()).exists())
+        {
+            continue;
+        }
+        return Some(candidate);
+    }
+    None
 }
 
 /// The exact manual Hub actions still outstanding in this device's local
@@ -1537,11 +1619,53 @@ async fn collect_ordinary_pass<R: RemoteOps>(
         return Ok(overlay);
     }
 
+    // A Hub object whose exact key is occupied by a local item that is not
+    // committed yet must not merge into that item: the planner would pick the
+    // local Create and overwrite the Hub bytes. Import the remote object at a
+    // deterministic conflict key instead; the local item keeps its path, and
+    // both versions become ordinary objects. A local item already committed
+    // at the path is a normal remote edit and follows the agreement path.
+    let mut redirects: BTreeMap<OrdinaryPath, OrdinaryPath> = BTreeMap::new();
+    let mut redirected_sources: BTreeSet<OrdinaryPath> = BTreeSet::new();
+    for source in tree.files.keys() {
+        let Some(local_item) = ctx.local_paths.get(source).copied() else {
+            continue;
+        };
+        if committed_paths.live_at(source).is_some() {
+            // The catalog already owns this path: the core planner resolves
+            // the local create/move against that committed item, including
+            // its conflict copy. Redirecting here would create a second
+            // conflict identity for the same collision.
+            continue;
+        }
+        if let Some(conflict) =
+            conflict_copy_path(ctx, source, local_item, &committed_paths, &tree, &rows)
+        {
+            redirects.insert(conflict, source.clone());
+            redirected_sources.insert(source.clone());
+        } else {
+            // No conflict name is available: keep both sides untouched and
+            // block the local item's own key write, which would otherwise
+            // overwrite the Hub object without a preserved copy.
+            redirected_sources.insert(source.clone());
+            overlay.deferred.insert(local_item);
+            overlay.drift += 1;
+            overlay.conflicts.push(OrdinaryConflict {
+                key: source.as_str().to_owned(),
+                kind: OrdinaryConflictKind::CaseCollision {
+                    with: "no free conflict name is available for the Hub object".to_owned(),
+                },
+            });
+        }
+    }
+
     // Candidate paths: every listed ordinary file, every agreement record and
-    // every live catalog path (a published file whose key must exist).
+    // every live catalog path (a published file whose key must exist), plus
+    // this pass's conflict copies.
     let mut candidates: BTreeSet<OrdinaryPath> = tree.files.keys().cloned().collect();
     candidates.extend(rows.keys().cloned());
     candidates.extend(committed_paths.keys().cloned());
+    candidates.extend(redirects.keys().cloned());
 
     // Keep the committed identity/content proof immutable. The working index
     // below is overlaid with verified imports as collection visits paths, but
@@ -1552,6 +1676,18 @@ async fn collect_ordinary_pass<R: RemoteOps>(
     // committed catalog plus this pass's already-built deltas.
     let mut paths = std::mem::take(&mut committed_paths);
     for path in candidates {
+        if redirected_sources.contains(&path) {
+            // Its bytes are imported at the conflict path below.
+            continue;
+        }
+        if ctx.deferred_paths.contains(&path) {
+            // A local create/edit at this path is still being captured. Do
+            // not import the remote object yet: the planner has no local
+            // content to merge it against, and applying it would replace the
+            // file the capture must read.
+            overlay.drift += 1;
+            continue;
+        }
         if overlay.quarantined.contains(&path) {
             // Quarantine skips the source and destination reproof that would
             // normally withdraw a stale cleanup instruction. Suppress the
@@ -1594,7 +1730,10 @@ async fn collect_ordinary_pass<R: RemoteOps>(
             overlay.drift += 1;
             continue;
         }
-        let entry = by_file.get(path.as_str()).copied();
+        let entry = match redirects.get(&path) {
+            Some(source) => by_file.get(source.as_str()).copied(),
+            None => by_file.get(path.as_str()).copied(),
+        };
         let state = paths.get(&path).cloned();
         // Decisions are never made against a stale mirror: every candidate's
         // shared record is re-read and re-mirrored before it is stepped, so a
@@ -1633,6 +1772,37 @@ async fn collect_ordinary_pass<R: RemoteOps>(
             Err(error) => return Err(error),
         }
     }
+    // A local create at a redirected source path must replace the peer key
+    // it collided with, not race it as an expected absence. The conflict
+    // copy's durable staging evidence carries the source key's validator;
+    // reuse it only after the conflict import has settled far enough to own
+    // the source bytes.
+    for (conflict, source) in &redirects {
+        if overlay.guards.contains_key(source) {
+            continue;
+        }
+        let Some(work) = load_agreement(ctx, conflict).await? else {
+            continue;
+        };
+        let Some(staging) = work.staging.as_ref() else {
+            continue;
+        };
+        let (Some(size), Some(sha256), Some(validator)) = (
+            staging.source_size,
+            staging.source_sha256,
+            staging.source_validator.clone(),
+        ) else {
+            continue;
+        };
+        overlay.guards.insert(
+            source.clone(),
+            Some(DestinationEvidence {
+                size,
+                sha256,
+                validator,
+            }),
+        );
+    }
     Ok(overlay)
 }
 
@@ -1648,6 +1818,12 @@ async fn step_path<R: RemoteOps>(
     paths: &mut Occupancy,
     overlay: &mut OrdinaryOverlay,
 ) -> Result<(), OrdinaryError> {
+    // The key whose bytes this pass reads. It differs from the catalog path
+    // only for a conflict copy: the remote source key stays occupied by the
+    // local item while the Hub bytes are imported at the conflict path.
+    let source = listed
+        .and_then(|entry| OrdinaryPath::new(entry.key.clone()).ok())
+        .unwrap_or_else(|| path.clone());
     // A pending transition is authoritative for this path: resume it, settle
     // it, or suppress re-import of an unchanged old name awaiting removal.
     if let Some(work) = &work
@@ -1655,6 +1831,7 @@ async fn step_path<R: RemoteOps>(
     {
         return step_pending(
             ctx,
+            &source,
             path,
             listed,
             work,
@@ -1672,6 +1849,7 @@ async fn step_path<R: RemoteOps>(
         Some(entry) => {
             step_present(
                 ctx,
+                &source,
                 path,
                 entry,
                 work,
@@ -1694,6 +1872,7 @@ async fn step_path<R: RemoteOps>(
                     // what counts.
                     step_present(
                         ctx,
+                        &source,
                         path,
                         &synthetic_entry(path, object.size),
                         work,
@@ -1904,6 +2083,7 @@ async fn settle_proved_deletion<R: RemoteOps>(
 #[allow(clippy::too_many_arguments)]
 async fn step_present<R: RemoteOps>(
     ctx: &OrdinaryContext<'_, R>,
+    source: &OrdinaryPath,
     path: &OrdinaryPath,
     entry: &OrdinaryEntry,
     work: Option<AgreementWork>,
@@ -2148,7 +2328,17 @@ async fn step_present<R: RemoteOps>(
     // bytes and overlay the delta on the committed catalog. The pending
     // transition (with its durable operation identity) is recorded before the
     // retain upload.
-    import_ordinary(ctx, path, Some(entry), work, committed, paths, overlay).await
+    import_ordinary(
+        ctx,
+        source,
+        path,
+        Some(entry),
+        work,
+        committed,
+        paths,
+        overlay,
+    )
+    .await
 }
 
 /// The destination evidence of an agreed object: the exact bytes and the
@@ -2329,8 +2519,10 @@ async fn release_superseded_put_source<R: RemoteOps>(
 /// hash while downloading, verify against a second direct observation, then
 /// retain the verified bytes under `.hfdrive/objects/<upload-id>` through the
 /// existing native checkpoints.
+#[allow(clippy::too_many_arguments)]
 async fn import_ordinary<R: RemoteOps>(
     ctx: &OrdinaryContext<'_, R>,
+    source: &OrdinaryPath,
     path: &OrdinaryPath,
     entry: Option<&OrdinaryEntry>,
     mut work: Option<AgreementWork>,
@@ -2486,7 +2678,8 @@ async fn import_ordinary<R: RemoteOps>(
     let reused_snapshot = resume
         .as_ref()
         .and_then(|(_, staging, _)| staging.snapshot_id);
-    let mut verified = match stage_one_take(ctx, path, &mut staging).await {
+    let redirected = source != path;
+    let mut verified = match stage_one_take(ctx, source, &mut staging).await {
         Ok(verified) => verified,
         Err(error) => {
             if let Some(snapshot_id) = reused_snapshot
@@ -2517,7 +2710,7 @@ async fn import_ordinary<R: RemoteOps>(
         upload_id = UploadId::new();
         version_id = VersionId::new();
         staging = ordinary_agreement::staging(OperationId::new(), upload_id, version_id);
-        verified = stage_one_take(ctx, path, &mut staging).await?;
+        verified = stage_one_take(ctx, source, &mut staging).await?;
     }
     let Some((mut snapshot, observed)) = verified else {
         // The object keeps changing under the import: leave it for the next
@@ -2543,6 +2736,11 @@ async fn import_ordinary<R: RemoteOps>(
     staging.version_id = *version_id.as_uuid();
     staging.modified = entry.and_then(|entry| entry.modified.clone());
     staging.validator = Some(observed.validator.clone());
+    if redirected {
+        staging.source_validator = Some(observed.validator.clone());
+        staging.source_size = Some(snapshot.size);
+        staging.source_sha256 = Some(snapshot.sha256);
+    }
 
     // The exact catalog identities and the canonical display timestamp of
     // this transition's catalog mutation are decided and persisted **before**
@@ -2555,6 +2753,7 @@ async fn import_ordinary<R: RemoteOps>(
         path,
         committed.as_ref(),
         paths,
+        &ctx.local_paths,
         staging.item_id,
     );
     staging.item_id = Some(*item_id.as_uuid());
@@ -2566,7 +2765,13 @@ async fn import_ordinary<R: RemoteOps>(
             .live_location(item_id)
             .map(|(location, _)| location.as_str().to_owned());
     }
-    let planned_parents = parent_plan(ctx.workspace, path, paths, &staging.parent_ids);
+    let planned_parents = parent_plan(
+        ctx.workspace,
+        path,
+        paths,
+        &ctx.local_paths,
+        &staging.parent_ids,
+    );
     staging.parent_ids = planned_parents
         .iter()
         .map(|(_, id)| *id.as_uuid())
@@ -2634,7 +2839,11 @@ async fn import_ordinary<R: RemoteOps>(
         },
         TransitionEvidence {
             candidate: Some(candidate),
-            destination: Some(ordinary_agreement::destination(&observed, snapshot.sha256)),
+            // A conflict copy writes a different key than it reads: the
+            // source key's validator proves the bytes, while the conflict
+            // key is an expected absence (or guarded below on replay).
+            destination: (!redirected)
+                .then(|| ordinary_agreement::destination(&observed, snapshot.sha256)),
         },
         None,
         Some(staging.clone()),
@@ -2749,14 +2958,29 @@ async fn import_ordinary<R: RemoteOps>(
         object,
         display,
     });
-    overlay
-        .adopted
-        .insert(path.clone(), (snapshot.size, snapshot.sha256));
+    if !redirected {
+        overlay
+            .adopted
+            .insert(path.clone(), (snapshot.size, snapshot.sha256));
+    }
     // The verified observation is this pass's destination guard for the path.
+    // A conflict copy reads the source key but writes the conflict key, whose
+    // expected state is absence; `publish_ordinary` creates it under the
+    // create guard rather than the source key's validator.
     overlay.guards.insert(
         path.clone(),
-        Some(ordinary_agreement::destination(&observed, snapshot.sha256)),
+        (!redirected).then(|| ordinary_agreement::destination(&observed, snapshot.sha256)),
     );
+    if redirected {
+        // The conflict copy now owns the source key's bytes. The local
+        // create at the source path may replace that key under the exact
+        // source validator, never under a create guard that would lose a
+        // race against the peer object.
+        overlay.guards.insert(
+            source.clone(),
+            Some(ordinary_agreement::destination(&observed, snapshot.sha256)),
+        );
+    }
     Ok(())
 }
 
@@ -2855,10 +3079,19 @@ fn resolved_item_id(
     path: &OrdinaryPath,
     committed: Option<&ItemState>,
     paths: &Occupancy,
+    local_paths: &BTreeMap<OrdinaryPath, ItemId>,
     evidence_id: Option<uuid::Uuid>,
 ) -> ItemId {
     if let Some(item_id) = evidence_id.and_then(|id| ItemId::from_uuid(id).ok()) {
         return item_id;
+    }
+    if let Some(state) = paths.live_at(path)
+        && state.kind == ItemKind::File
+    {
+        return state.item_id;
+    }
+    if let Some(item_id) = local_paths.get(path) {
+        return *item_id;
     }
     if let Some(state) = paths.get(path).or(committed)
         && state.kind == ItemKind::File
@@ -2887,6 +3120,7 @@ fn parent_plan(
     workspace: hfdrive_core::ids::WorkspaceId,
     path: &OrdinaryPath,
     paths: &Occupancy,
+    local_paths: &BTreeMap<OrdinaryPath, ItemId>,
     evidence_ids: &[uuid::Uuid],
 ) -> Vec<(usize, ItemId)> {
     let depth = path.as_str().matches('/').count() + 1;
@@ -2905,14 +3139,14 @@ fn parent_plan(
                 // A freed name: the directory is a fresh live identity, never
                 // the dead occupant's.
                 Some(_) => ItemId::new(),
-                None => {
+                None => local_paths.get(&prefix).copied().unwrap_or_else(|| {
                     let derived = ordinary_item_id(workspace, &prefix);
                     if paths.carried_elsewhere(&prefix, derived) {
                         ItemId::new()
                     } else {
                         derived
                     }
-                }
+                }),
             });
         plan.push((ancestor, identity));
     }
@@ -3167,6 +3401,7 @@ fn emit_parents(
 #[allow(clippy::too_many_arguments)]
 async fn step_pending<R: RemoteOps>(
     ctx: &OrdinaryContext<'_, R>,
+    source: &OrdinaryPath,
     path: &OrdinaryPath,
     listed: Option<&OrdinaryEntry>,
     work: &AgreementWork,
@@ -3322,6 +3557,7 @@ async fn step_pending<R: RemoteOps>(
                         } else {
                             import_ordinary(
                                 ctx,
+                                source,
                                 path,
                                 listed,
                                 Some(work.clone()),
@@ -3361,6 +3597,7 @@ async fn step_pending<R: RemoteOps>(
                 if staging.pre_cas_journal {
                     return import_ordinary(
                         ctx,
+                        source,
                         path,
                         listed,
                         Some(work.clone()),
@@ -3603,6 +3840,7 @@ async fn step_pending<R: RemoteOps>(
                             // item.
                             settle_observed_reality(
                                 ctx,
+                                source,
                                 path,
                                 work,
                                 live.as_ref(),
@@ -3624,6 +3862,7 @@ async fn step_pending<R: RemoteOps>(
                         TransitionKind::Adopt => {
                             import_ordinary(
                                 ctx,
+                                source,
                                 path,
                                 listed,
                                 Some(work.clone()),
@@ -3665,6 +3904,7 @@ async fn step_pending<R: RemoteOps>(
             if safe_elsewhere {
                 return settle_observed_reality(
                     ctx,
+                    source,
                     path,
                     work,
                     live.as_ref(),
@@ -3688,6 +3928,7 @@ async fn step_pending<R: RemoteOps>(
                     // superseding adoption is installed.
                     import_ordinary(
                         ctx,
+                        source,
                         path,
                         listed,
                         Some(work.clone()),
@@ -3705,6 +3946,7 @@ async fn step_pending<R: RemoteOps>(
                     overlay.guards.insert(path.clone(), None);
                     settle_observed_reality(
                         ctx,
+                        source,
                         path,
                         work,
                         live.as_ref(),
@@ -3806,6 +4048,7 @@ async fn settle_adopted<R: RemoteOps>(
 #[allow(clippy::too_many_arguments)]
 async fn settle_observed_reality<R: RemoteOps>(
     ctx: &OrdinaryContext<'_, R>,
+    source: &OrdinaryPath,
     path: &OrdinaryPath,
     work: &AgreementWork,
     live: Option<&ItemState>,
@@ -3897,6 +4140,7 @@ async fn settle_observed_reality<R: RemoteOps>(
                 DestinationCheck::Different(_) => {
                     import_ordinary(
                         ctx,
+                        source,
                         path,
                         listed,
                         Some(work.clone()),
@@ -3930,6 +4174,7 @@ async fn settle_observed_reality<R: RemoteOps>(
             // bytes: fresh ordinary content at this exact path.
             import_ordinary(
                 ctx,
+                source,
                 path,
                 listed,
                 Some(work.clone()),
@@ -4070,7 +4315,7 @@ async fn reemit_transition<R: RemoteOps>(
     // follows the identity's current location, whose parents are the ones the
     // namespace already carries.
     let planned: Vec<(usize, ItemId)> = if merged {
-        parent_plan(ctx.workspace, &target, paths, &[])
+        parent_plan(ctx.workspace, &target, paths, &ctx.local_paths, &[])
     } else {
         staging
             .parent_ids
@@ -4080,13 +4325,20 @@ async fn reemit_transition<R: RemoteOps>(
             .collect()
     };
     let planned = if planned.is_empty() {
-        parent_plan(ctx.workspace, &target, paths, &[])
+        parent_plan(ctx.workspace, &target, paths, &ctx.local_paths, &[])
     } else {
         planned
     };
     let emitted_depths = emitted_parent_depths(&target, paths);
     let old_revision = paths.get(&target).map(|state| state.item_revision);
-    let item_id = resolved_item_id(ctx.workspace, &target, None, paths, staging.item_id);
+    let item_id = resolved_item_id(
+        ctx.workspace,
+        &target,
+        None,
+        paths,
+        &ctx.local_paths,
+        staging.item_id,
+    );
     let mut builder = paths.merged();
     drop_freed_names(&target, &mut builder);
     let (mut record, parents) = ordinary_file_record(
@@ -4442,7 +4694,7 @@ async fn step_cleanup_present<R: RemoteOps>(
     // a refused download must never leave a visible request to delete these
     // replacement bytes. Use the advanced writable revision for the adoption.
     let work = update_cleanup_instruction(ctx, path, work, pending, false).await?;
-    import_ordinary(ctx, path, None, Some(work), committed, paths, overlay).await
+    import_ordinary(ctx, path, path, None, Some(work), committed, paths, overlay).await
 }
 
 // ---------------------------------------------------------------------------
@@ -4507,7 +4759,13 @@ pub(crate) fn coalesce(
     overlay: &OrdinaryOverlay,
     planned: &mut ReconcilePlan,
 ) -> Result<(), OrdinaryError> {
-    coalesce_plan(actual, &overlay.ops, &overlay.versions, planned)?;
+    coalesce_plan(
+        actual,
+        &overlay.ops,
+        &overlay.versions,
+        &overlay.deferred,
+        planned,
+    )?;
     Ok(())
 }
 
@@ -4612,6 +4870,14 @@ pub(crate) async fn publish_ordinary<R: RemoteOps>(
             Some(*size) == item.content_size && Some(*sha256) == item.content_sha256
         }) {
             publication.unchanged += 1;
+            continue;
+        }
+        // The local bytes are still being captured and the ordinary import
+        // was deferred. Publishing this key now would overwrite the remote
+        // object before the planner ever sees it; block the commit so the
+        // next round can merge both sides as a conflict.
+        if overlay.deferred.contains(&item.item_id) {
+            publication.unlanded += 1;
             continue;
         }
         let (Some(version_id), Some(size), Some(sha256)) = (
@@ -6900,9 +7166,12 @@ mod tests {
             workspace: fixture.workspace,
             root_item: fixture.root_item,
             binding: binding(fixture),
+            root: &fixture.root,
             staging_dir: fixture.directory.path(),
             scheduler,
             writable,
+            deferred_paths: BTreeSet::new(),
+            local_paths: BTreeMap::new(),
             cancel,
         }
     }
@@ -7392,6 +7661,7 @@ mod tests {
         step_pending(
             &ctx,
             &scenario.path,
+            &scenario.path,
             Some(&listed),
             &work,
             &pending,
@@ -7600,6 +7870,7 @@ mod tests {
             let listed = synthetic_entry(&scenario.path, scenario.object.size);
             step_pending(
                 &ctx,
+                &scenario.path,
                 &scenario.path,
                 Some(&listed),
                 &work,
@@ -8182,6 +8453,60 @@ mod tests {
             }
             other => panic!("expected agreed present, got {other:?}"),
         }
+        fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deferred_local_capture_blocks_the_ordinary_write() {
+        let fixture = connection_fixture().await;
+        let remote = EngineRemote::default();
+        let scheduler = Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let root = view(vec![root_state(fixture.root_item)]);
+        let ctx = context(&fixture, &remote, &scheduler, &cancel, true);
+        let item = ItemId::new();
+        let version = VersionId::new();
+        let operation = OperationId::new();
+        let plan = plan_for(
+            fixture.workspace,
+            vec![RemoteOp {
+                record: file_record(item, fixture.root_item, "report.txt", version, operation),
+                change: ChangeKind::Create,
+                old_revision: None,
+            }],
+            vec![planned_version(
+                version,
+                seed_payload(&remote.bucket, b"local bytes"),
+                "report.txt",
+            )],
+        );
+        remote.bucket.put("report.txt", b"remote bytes");
+        let mut overlay = OrdinaryOverlay::default();
+        overlay.deferred.insert(item);
+        let publication = publish_ordinary(
+            &ctx,
+            &root,
+            &plan.remote_ops,
+            &plan.versions,
+            &overlay,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(publication.unlanded, 1);
+        assert_eq!(
+            remote.bucket.bytes_of("report.txt").unwrap(),
+            b"remote bytes"
+        );
+        assert!(
+            !remote
+                .bucket
+                .writes()
+                .iter()
+                .any(|line| line.contains("ordinary report.txt")),
+            "the deferred local capture must not overwrite the remote object"
+        );
         fixture.state.close().await.unwrap();
     }
 
@@ -12048,9 +12373,12 @@ mod tests {
             workspace: fixture.workspace,
             root_item: fixture.root_item,
             binding: binding(&fixture),
+            root: &fixture.root,
             staging_dir: &staging_dir,
             scheduler: &scheduler,
             writable: true,
+            deferred_paths: BTreeSet::new(),
+            local_paths: BTreeMap::new(),
             cancel: &cancel,
         };
         let root = view(vec![root_state(fixture.root_item)]);
