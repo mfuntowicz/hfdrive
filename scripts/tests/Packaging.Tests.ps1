@@ -211,8 +211,14 @@ Assert-HfDrive ($packageScript -match 'Production packages must be signed and ti
 Assert-HfDrive ($packageScript -match 'if \(-not \$Unsigned\)') 'Certificate discovery/signing must be conditional on signed mode.'
 Assert-HfDrive ($packageScript -match 'Unsigned development package: no certificate discovery, signing, trust, or install') `
     'Unsigned mode must state that no certificate/trust/install action occurs.'
-Assert-HfDrive ($packageScript -match 'startIndexAt = ''assets''') `
-    'PRI generation must index only application-owned assets and avoid WinUI-internal duplicates.'
+Assert-HfDrive ($packageScript -match '\$priRoot = Join-Path \$stagingDir ''pri-root''') `
+    'PRI generation must use an isolated application-owned staging root.'
+Assert-HfDrive ($packageScript -match 'Copy-Item -LiteralPath \$assetDir -Destination \(Join-Path \$priRoot ''assets''\)') `
+    'PRI generation must stage application-owned assets.'
+Assert-HfDrive ($packageScript -match 'Copy-Item -Path \(Join-Path \$layoutDir ''\*\.xbf''\)') `
+    'PRI generation must stage compiled XAML separately from the desktop publish tree.'
+Assert-HfDrive ($packageScript -match 'startIndexAt = ''\.''') `
+    'PRI generation must index the isolated root, not WinUI publish output.'
 Assert-HfDrive ($packageScript -match 'shell\\HfDrive\.Shell\\HfDrive\.Shell\.dll') `
     'package.ps1 must stage the shell COM DLL at the manifest path shell\HfDrive.Shell\HfDrive.Shell.dll.'
 Assert-HfDrive ($packageScript -match 'Path="shell\\HfDrive\.Shell\\HfDrive\.Shell\.dll"') `
