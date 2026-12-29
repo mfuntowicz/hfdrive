@@ -73,6 +73,10 @@ pub(crate) struct OrdinaryContext<'a, R: RemoteOps> {
     /// the Hub object at a conflict path instead of merging it into that
     /// local item.
     pub local_paths: BTreeMap<OrdinaryPath, ItemId>,
+    /// Verified local payload identity for items whose bytes are already
+    /// captured/uploaded: exact size and Xet content id. A Hub object with the
+    /// same identity is adoptable in place, never a conflict copy.
+    pub local_content: BTreeMap<ItemId, (u64, String)>,
     pub cancel: &'a CancellationToken,
 }
 
@@ -1631,6 +1635,22 @@ async fn collect_ordinary_pass<R: RemoteOps>(
         let Some(local_item) = ctx.local_paths.get(source).copied() else {
             continue;
         };
+        if ctx.deferred_paths.contains(source) {
+            // The local bytes are still being captured; the ordinary import
+            // is deferred with them. Decide identity/conflict once the
+            // capture is bound, so identical bytes adopt without a copy.
+            continue;
+        }
+        if let Some(entry) = by_file.get(source.as_str())
+            && let Some((size, content_id)) = ctx.local_content.get(&local_item)
+            && entry.size == *size
+            && entry.content_id.as_deref() == Some(content_id.as_str())
+        {
+            // The local create already holds exactly the Hub bytes. Let the
+            // normal adoption path merge it into the local item instead of
+            // minting a conflict copy.
+            continue;
+        }
         if committed_paths.live_at(source).is_some() {
             // The catalog already owns this path: the core planner resolves
             // the local create/move against that committed item, including
@@ -7172,6 +7192,7 @@ mod tests {
             writable,
             deferred_paths: BTreeSet::new(),
             local_paths: BTreeMap::new(),
+            local_content: BTreeMap::new(),
             cancel,
         }
     }
@@ -12379,6 +12400,7 @@ mod tests {
             writable: true,
             deferred_paths: BTreeSet::new(),
             local_paths: BTreeMap::new(),
+            local_content: BTreeMap::new(),
             cancel: &cancel,
         };
         let root = view(vec![root_state(fixture.root_item)]);

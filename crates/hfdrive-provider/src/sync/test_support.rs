@@ -537,6 +537,9 @@ struct MemoryObject {
     etag: String,
     /// The listing stamp of this object; `None` when the listing has none.
     modified: Option<String>,
+    /// Native content identity reported by the listing, when the scenario
+    /// models a service that exposes it.
+    content_id: Option<String>,
 }
 
 struct MemoryRecord {
@@ -738,6 +741,18 @@ impl MemoryRemote {
 
     /// Seeds content already in the bucket (a Hub-side upload, not our write).
     pub(crate) fn seed(&self, key: &str, bytes: &[u8], modified: Option<&str>) {
+        self.seed_with_content_id(key, bytes, modified, None);
+    }
+
+    /// Seeds an ordinary object with the native content identity a Xet-backed
+    /// service would report.
+    pub(crate) fn seed_with_content_id(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        modified: Option<&str>,
+        content_id: Option<String>,
+    ) {
         let mut state = self.state.lock().unwrap();
         state.revision += 1;
         let etag = format!("\"mem-{}\"", state.revision);
@@ -747,6 +762,7 @@ impl MemoryRemote {
                 bytes: Bytes::copy_from_slice(bytes),
                 etag,
                 modified: modified.map(str::to_owned),
+                content_id,
             },
         );
     }
@@ -887,8 +903,7 @@ impl MemoryRemote {
                 size: object.bytes.len() as u64,
                 is_file: true,
                 modified: object.modified.clone(),
-                // This fixture's service reports no native content identity.
-                content_id: None,
+                content_id: object.content_id.clone(),
             });
         }
         for key in &state.directories {
@@ -1002,6 +1017,7 @@ impl MemoryRemote {
                 bytes,
                 etag: etag.clone(),
                 modified,
+                content_id: None,
             },
         );
         if std::mem::take(&mut state.lose_next_response) {

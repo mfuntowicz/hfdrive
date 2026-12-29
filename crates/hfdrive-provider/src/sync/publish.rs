@@ -93,6 +93,7 @@ async fn ordinary_context<'a, R: RemoteOps>(
     writable: bool,
     deferred_paths: BTreeSet<OrdinaryPath>,
     local_paths: BTreeMap<OrdinaryPath, ItemId>,
+    local_content: BTreeMap<ItemId, (u64, String)>,
 ) -> Result<ordinary_work::OrdinaryContext<'a, R>, PublishError> {
     let connection = ctx
         .state
@@ -118,8 +119,40 @@ async fn ordinary_context<'a, R: RemoteOps>(
         writable,
         deferred_paths,
         local_paths,
+        local_content,
         cancel: ctx.cancel,
     })
+}
+
+/// Exact local payload identities for items whose bytes are already bound.
+/// The ordinary pass uses these to recognize a Hub object that is byte-equal
+/// to a local first-create and adopt it instead of minting a conflict copy.
+fn local_content(entries: &[OutboxEntry]) -> BTreeMap<ItemId, (u64, String)> {
+    let mut latest: BTreeMap<ItemId, (u64, (u64, String))> = BTreeMap::new();
+    for entry in entries {
+        let Some(item) = entry.item_id else {
+            continue;
+        };
+        let Some(object) = entry.object_ref.as_ref() else {
+            continue;
+        };
+        let candidate = (
+            entry.observed_generation,
+            (object.size, object.xet_file_id.as_str().to_owned()),
+        );
+        latest
+            .entry(item)
+            .and_modify(|current| {
+                if current.0 <= candidate.0 {
+                    *current = candidate.clone();
+                }
+            })
+            .or_insert(candidate);
+    }
+    latest
+        .into_iter()
+        .map(|(item, (_, content))| (item, content))
+        .collect()
 }
 
 /// Local items with active work, by the exact path their latest intent will
@@ -993,6 +1026,7 @@ async fn run_round_inner<R: RemoteOps>(
     let superseded_before_capture = plan::superseded_uncaptured(&all);
     let superseded_content_before_capture = plan::superseded_content_uncaptured(&all);
     let active_local_paths = local_paths(ctx, &all).await;
+    let active_local_content = local_content(&all);
     let mut replacements_pending = false;
     let mut unresolved_replacements = HashSet::new();
     let mut unresolved_paths = HashSet::new();
@@ -1252,7 +1286,14 @@ async fn run_round_inner<R: RemoteOps>(
     }
     let deferred_paths = deferred_paths(&active_local_paths, &unresolved_replacements);
     let mut ordinary = ordinary_work::collect_ordinary(
-        &ordinary_context(ctx, writable, deferred_paths, active_local_paths).await?,
+        &ordinary_context(
+            ctx,
+            writable,
+            deferred_paths,
+            active_local_paths,
+            active_local_content,
+        )
+        .await?,
         &remote,
     )
     .await?;
@@ -1814,7 +1855,14 @@ async fn run_round_inner<R: RemoteOps>(
     #[cfg(test)]
     tests::before_ordinary_publication();
     let ordinary_publication = ordinary_work::publish_ordinary(
-        &ordinary_context(ctx, writable, BTreeSet::new(), BTreeMap::new()).await?,
+        &ordinary_context(
+            ctx,
+            writable,
+            BTreeSet::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .await?,
         &remote,
         &batch.remote_ops,
         &batch_versions,
@@ -18836,6 +18884,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn identical_first_create_adopts_the_hub_object_without_a_conflict_copy() {
+        let fixture = connection_fixture().await;
+        let remote = MemoryRemote::new(16, 4);
+        let initial = CommitId::new();
+        let root = item_record(
+            fixture.root_item,
+            None,
+            "",
+            ItemKind::Directory,
+            None,
+            OperationId::new(),
+        );
+        let (metadata, _catalog_root, mut head) =
+            committed_catalog(fixture.workspace, initial, std::slice::from_ref(&root)).await;
+        head.etag = Some(hfdrive_publication::OpaqueEtag::new("\"head-1\"".to_owned()).unwrap());
+        remote.serve_catalog(head, metadata);
+        record_common_bases(&fixture.account, fixture.connection, initial, &[root])
+            .await
+            .unwrap();
+        fixture
+            .account
+            .set_baseline(fixture.connection, BaselineKind::Applied, Some(initial))
+            .await
+            .unwrap();
+        let scheduler = crate::scheduler::Scheduler::new(Default::default());
+        let cancel = CancellationToken::new();
+        let echo = tokio::sync::Mutex::new(crate::sync::observe::EchoTable::default());
+        let context = round_context(&fixture, &remote, &scheduler, &cancel, &echo);
+        let bytes = b"identical local and Hub bytes";
+        let (_item, operation, _version) =
+            stage_new_file(&fixture, &context, initial, "same.txt", bytes).await;
+        let entry = fixture
+            .account
+            .outbox_entry(fixture.connection, operation)
+            .await
+            .unwrap()
+            .unwrap();
+        let content_id = entry
+            .object_ref
+            .as_ref()
+            .unwrap()
+            .xet_file_id
+            .as_str()
+            .to_owned();
+        remote.seed_with_content_id(
+            "same.txt",
+            bytes,
+            Some("2026-12-04T00:00:00Z"),
+            Some(content_id),
+        );
+        remote.script_publication(hfdrive_publication::PublishOutcome::Committed);
+        let _ = run_round(&context, true).await;
+
+        assert_eq!(remote.bytes_of("same.txt").unwrap().as_ref(), bytes);
+        for candidate in remote.published_candidates() {
+            assert!(
+                candidate
+                    .versions
+                    .iter()
+                    .all(|version| !version.display.name.contains("conflict")),
+                "identical bytes are adopted, not duplicated into a conflict copy"
+            );
+        }
+        fixture.state.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn unbound_first_create_defers_ordinary_replacement_and_preserves_both() {
         let fixture = connection_fixture().await;
         let remote = MemoryRemote::new(16, 4);
@@ -21340,9 +21455,15 @@ mod tests {
             hfdrive_core::reconcile::CatalogView::new(vec![item_state(&root), item_state(&file)])
                 .unwrap();
         let ordinary = ordinary_work::collect_ordinary(
-            &ordinary_context(&context, true, BTreeSet::new(), BTreeMap::new())
-                .await
-                .unwrap(),
+            &ordinary_context(
+                &context,
+                true,
+                BTreeSet::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap(),
             &committed_view,
         )
         .await
@@ -29743,6 +29864,7 @@ mod tests {
             writable: true,
             deferred_paths: BTreeSet::new(),
             local_paths: BTreeMap::new(),
+            local_content: BTreeMap::new(),
             cancel: &cancel,
         };
         let captured = {

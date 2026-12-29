@@ -15,6 +15,15 @@ place; enabling HF Drive never moves, renames, deletes or rewrites an unchanged
 object merely to manage it. Website and other bucket-client changes are inputs
 to reconciliation, not artificial local NTFS edits.
 
+A first local create that meets different bytes at the same ordinary key never
+overwrites the Hub object blind. The Hub bytes are imported at a deterministic
+`name (conflict <id>).ext` key; the local file keeps its path, and the original
+key is replaced only under the exact source validator after the conflict copy
+is durable. During Connect preview, a reviewed keep-both collision is resolved
+before the runtime starts by moving the local file to its conflict name; the
+Hub key itself is left untouched. The same preservation applies when a local
+move targets an occupied ordinary key.
+
 Only the first `.hfdrive` path component is reserved. Its control layout is:
 
 | Raw key | Meaning |
@@ -332,57 +341,64 @@ test buckets only.
    adoption; verified bytes were retained under `.hfdrive/`; `FETCH_DATA`
    serves the required ranges (4096-aligned except EOF) from the retained
    version. Cancel of an overlapping read leaves other range interests alive.
-2. **Local save → ordinary publication.** Save a differently named file in the
+2. **First-create collision.** With a local file at a path that already holds a
+   different ordinary object, enable and run one sync. Expect: the Hub bytes
+   are imported under a `name (conflict <id>).ext` key, the local file keeps
+   its original path, and both byte strings remain downloadable from the
+   bucket. No guard is lost and no conflict copy is created for identical
+   bytes. A retry after an interrupted conflict import resumes the same
+   conflict identity rather than minting another copy.
+3. **Local save → ordinary publication.** Save a differently named file in the
    root. Expect: generation bump + `Observed` intent; one staged snapshot;
    three Xet checkpoints; a guarded ordinary create and conditional `HEAD`
    write. Download the same ordinary path through the Hub web UI and compare
    SHA-256 with Explorer. Placeholders on a second device converge; the source
    ends in-sync only when its live identity/generation still matches capture.
-3. **Edit during upload.** Save again while the first upload is in flight.
+4. **Edit during upload.** Save again while the first upload is in flight.
    Expect: the first may publish; the second stays dirty with its own intent
    and publishes separately; `complete_outbox` reports
    `CompletedWithNewerGeneration` for the first.
-4. **Crash boundaries.** Kill the provider after observation, snapshot,
+5. **Crash boundaries.** Kill the provider after observation, snapshot,
    retained payload, ordinary-write dispatch, metadata and `HEAD`-CAS. Expect
    on restart: no acknowledged version lost; ordinary destination bytes and
    pending ancestry resolve an unknown write before settlement; a dispatched
    candidate is found through committed ancestry or re-planned with fresh
    commit IDs and the same path-operation identity; staged work resumes;
    guarded local actions are classified before replay.
-5. **Watcher overflow / USN reset.** Overflow the directory watcher or reset
+6. **Watcher overflow / USN reset.** Overflow the directory watcher or reset
    the journal. Expect: `RescanRequired` invalidates scan evidence; parked
    removals stay parked; a fresh completed scan releases deletions; nothing is
    deleted from an incomplete scan.
-6. **Hub-only change.** Upload a change through the website while this
+7. **Hub-only change.** Upload a change through the website while this
    connection has no local intents. Expect: direct observations and complete
    inventory import the actual changed bytes, retain them for history, commit
    the catalog delta and open the changed bytes locally. An incomplete listing
    never deletes anything.
-7. **Read-only connection.** Connect without publication credentials. Expect:
+8. **Read-only connection.** Connect without publication credentials. Expect:
    committed content browsable and hydratable through native reads; local
    edits remain pending with the read-only explanation; no remote mutation is
    ever dispatched.
-8. **Pause/resume.** Pause during pending work. Expect: observation and
+9. **Pause/resume.** Pause during pending work. Expect: observation and
    intent continue; no remote dispatch; resume revalidates capabilities before
    the next dispatch.
-9. **Pin / free space.** Pin an online-only file (expect requested-vs-resident
+10. **Pin / free space.** Pin an online-only file (expect requested-vs-resident
    reported separately), then free space on a clean committed file (expect
    dehydration only with all evidence flags) and on a dirty file (expect
    refusal).
-10. **Empty folders and `.empty`.** Create an empty folder and verify that no
+11. **Empty folders and `.empty`.** Create an empty folder and verify that no
     marker object appears. Add `Empty/.empty` with zero and then nonzero
     contents and verify those exact bytes on the Hub; the previously empty
     folder appears. Remove `.empty` and verify that it is not recreated and
     that the catalog-only folder survives loss of its last ordinary child.
-11. **Safe unlink.** With hydrated, partial and dirty content present, run
+12. **Safe unlink.** With hydrated, partial and dirty content present, run
     `prepare_unlink`. Expect: exact counts and blockers; with blockers, safe
     removal is refused; clear them, then `execute_unlink` preserves, converts
     and unregisters. The explicit disconnect-keep-registration path keeps the
     registration and warns that online-only bytes cannot open.
-12. **Provider drain.** `Exit provider`/upgrade. Expect: scheduling stops,
+13. **Provider drain.** `Exit provider`/upgrade. Expect: scheduling stops,
     state checkpoints, CFAPI callbacks disconnect while the context is valid,
     registration and data survive; the next logon reconnects idempotently.
-13. **Two-device reconciliation.** With two hosts on one disposable bucket:
+14. **Two-device reconciliation.** With two hosts on one disposable bucket:
     divergent edits converge as one conflict identity with both versions
     preserved at identifiable ordinary paths; a delete-vs-edit keeps the edit
     as recovered content; history restore writes retained bytes to the
