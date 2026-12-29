@@ -65,6 +65,7 @@ fn wide_str(s: &str) -> Vec<u16> {
 /// metadata; never triggers data recalls). `open_reparse_point` opens the
 /// reparse point itself instead of following it.
 pub(crate) fn open_query(path: &Path, open_reparse_point: bool) -> Result<OwnedHandle, u32> {
+    super::placeholder::expose();
     let w = wide(path);
     let mut flags =
         FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_SEQUENTIAL_SCAN.0);
@@ -94,6 +95,7 @@ pub(crate) fn open_query(path: &Path, open_reparse_point: bool) -> Result<OwnedH
 /// holds this through its WinRT effect so the path it resolves always names
 /// the bound object.
 pub(crate) fn open_bound(path: &Path) -> Result<OwnedHandle, u32> {
+    super::placeholder::expose();
     let w = wide(path);
     // SAFETY: `w` is NUL-terminated; the returned handle has one RAII owner.
     unsafe {
@@ -119,6 +121,7 @@ pub(crate) fn open_bound(path: &Path) -> Result<OwnedHandle, u32> {
 /// is denied while the object is inspected and moved, so the checked object
 /// cannot be removed or replaced by a path race between check and rename.
 pub(crate) fn open_rename(path: &Path) -> Result<OwnedHandle, u32> {
+    super::placeholder::expose();
     use windows::Win32::Storage::FileSystem::DELETE;
     let w = wide(path);
     // SAFETY: `w` is NUL-terminated; the returned handle has one RAII owner.
@@ -178,6 +181,7 @@ pub(crate) fn rename_to(handle: &OwnedHandle, target: &Path) -> Result<(), u32> 
 /// delete sharing are denied while the object is inspected and marked, so a
 /// path replacement or concurrent writer cannot occur between check/delete.
 pub(crate) fn open_delete(path: &Path) -> Result<OwnedHandle, u32> {
+    super::placeholder::expose();
     use windows::Win32::Storage::FileSystem::DELETE;
     let w = wide(path);
     // SAFETY: `w` is NUL-terminated; the returned handle has one RAII owner.
@@ -225,6 +229,7 @@ pub(crate) fn mark_deleted(handle: &OwnedHandle) -> Result<(), u32> {
 /// read) into another volume; the safe layer verifies the handle before any
 /// byte is read.
 pub(crate) fn open_read_coherent(path: &Path) -> Result<OwnedHandle, u32> {
+    super::placeholder::expose();
     let w = wide(path);
     // SAFETY: as `open_query`.
     unsafe {
@@ -257,6 +262,7 @@ pub(crate) fn handle_into_file(handle: OwnedHandle) -> std::fs::File {
 /// Open metadata updates without following reparse points. Deny competing
 /// writes/deletes while captured bytes are guarded and bound to publication.
 pub(crate) fn open_read_write(path: &Path) -> Result<OwnedHandle, u32> {
+    super::placeholder::expose();
     let w = wide(path);
     // SAFETY: `w` is NUL-terminated; the returned handle is owned exactly
     // once by `OwnedHandle`.
@@ -340,6 +346,7 @@ pub(crate) struct AttrTag {
 }
 
 pub(crate) fn attr_tag(handle: &impl Win32Handle) -> Result<AttrTag, u32> {
+    super::placeholder::expose();
     let info: FILE_ATTRIBUTE_TAG_INFO = file_info(handle, FileAttributeTagInfo)?;
     Ok(AttrTag {
         attributes: info.FileAttributes,

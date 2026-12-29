@@ -134,6 +134,7 @@ impl VolumeIdentity {
 /// call is expected to match; identity drift raises
 /// [`FsError::IdentityChanged`], never a silent overwrite.
 pub fn query_file_state(path: &Path) -> FsResult<FileState> {
+    crate::ffi::placeholder::expose();
     let handle = raw::open_query(path, true).map_err(|code| classify_open(path, code))?;
     let id = raw::id_info(&handle).map_err(op("GetFileInformationByHandleEx(FileIdInfo)"))?;
     let std = raw::standard_info(&handle)

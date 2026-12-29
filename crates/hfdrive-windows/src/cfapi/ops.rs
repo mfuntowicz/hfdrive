@@ -267,6 +267,25 @@ fn map_open(code: u32) -> CfError {
     }
 }
 
+/// CFAPI may return USN 0 when the transition did not produce a journal
+/// cursor (notably `CfUpdatePlaceholder` with a zero input USN). Zero is not
+/// a usable observation cursor, so read the resulting USN from the same
+/// guarded handle before it closes.
+fn applied_usn(handle: &impl Win32Handle, reported: i64) -> CfResult<i64> {
+    if reported != 0 {
+        return Ok(reported);
+    }
+    match crate::ffi::usn::file_usn(handle).map_err(|code| CfError::Win32 {
+        operation: "FSCTL_READ_FILE_USN_DATA",
+        code,
+    })? {
+        Some(usn) if usn != 0 => Ok(usn),
+        _ => Err(CfError::Precondition(
+            "the placeholder transition produced no usable USN",
+        )),
+    }
+}
+
 fn map_fs(error: super::super::filesystem::FsError) -> CfError {
     use super::super::filesystem::FsError;
     match error {
@@ -398,7 +417,9 @@ pub fn update_placeholder(
         operation: "CfUpdatePlaceholder",
         code,
     })?;
-    Ok(GuardOutcome::Applied { usn: Some(usn) })
+    Ok(GuardOutcome::Applied {
+        usn: Some(applied_usn(&alias, usn)?),
+    })
 }
 
 /// Bind a verified, already-published local version without invalidating bytes.
@@ -423,7 +444,12 @@ pub fn convert_published(
                 None,
                 &bytes,
                 &[],
-                expect.usn.expect("the strict guard verified a known USN"),
+                // The strict guard above already proved the exact USN on this
+                // open. Passing that positive USN to CfUpdatePlaceholder makes
+                // Windows reject the call with 0x80070179 (not-in-sync), even
+                // when it matches the file. Zero means "no additional USN
+                // precondition" and preserves the guard we actually verified.
+                0,
                 false,
             ),
             "CfUpdatePlaceholder(published identity)",
@@ -435,7 +461,9 @@ pub fn convert_published(
         )
     };
     let usn = result.map_err(|code| CfError::Win32 { operation, code })?;
-    Ok(GuardOutcome::Applied { usn: Some(usn) })
+    Ok(GuardOutcome::Applied {
+        usn: Some(applied_usn(&handle, usn)?),
+    })
 }
 
 /// Convert a plain local file awaiting its **first** publication into a
@@ -503,7 +531,9 @@ pub fn convert_pending(
             operation: "CfConvertToPlaceholder",
             code,
         })?;
-    Ok(GuardOutcome::Applied { usn: Some(usn) })
+    Ok(GuardOutcome::Applied {
+        usn: Some(applied_usn(&handle, usn)?),
+    })
 }
 
 /// Convert a placeholder back into a normal, unmanaged file — the safe
@@ -991,6 +1021,19 @@ mod tests {
     use super::*;
     use crate::cfapi::identity::IdentityError;
     use hfdrive_core::ids::{ItemId, VersionId, WorkspaceId};
+
+    #[test]
+    fn a_zero_reported_usn_is_rebound_from_the_same_handle() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("usn.txt");
+        std::fs::write(&path, b"usn evidence").unwrap();
+        let handle = raw_volume::open_read_write(&path).unwrap();
+        let rebound = applied_usn(&handle, 0).unwrap();
+        let observed = crate::ffi::usn::file_usn(&handle).unwrap().unwrap();
+        assert!(rebound > 0);
+        assert_eq!(rebound, observed);
+        assert_eq!(applied_usn(&handle, observed).unwrap(), observed);
+    }
 
     #[test]
     fn published_binding_preserves_a_file_when_capture_identity_is_wrong() {

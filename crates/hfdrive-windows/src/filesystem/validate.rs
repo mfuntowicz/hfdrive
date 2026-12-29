@@ -58,6 +58,7 @@ pub struct ValidatedRoot {
 
 /// Validate `root` as an HF Drive sync root.
 pub fn validate_sync_root(root: &Path, context: &RootContext) -> FsResult<ValidatedRoot> {
+    crate::ffi::placeholder::expose();
     // 1. Every path component must be a supported final-component name.
     validate_components(root)?;
 

@@ -75,6 +75,7 @@ pub fn scan_metadata(
     cancel: &AtomicBool,
     visit: &mut dyn FnMut(&MetadataEntry) -> VisitFlow,
 ) -> FsResult<ScanReport> {
+    crate::ffi::placeholder::expose();
     let mut report = ScanReport {
         complete: true,
         ..Default::default()

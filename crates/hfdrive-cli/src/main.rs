@@ -162,6 +162,7 @@ where
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    hfdrive_windows::expose_placeholders();
     let arguments = Cli::parse();
     match run(arguments).await {
         Ok(()) => ExitCode::SUCCESS,

@@ -55,6 +55,10 @@ fn policy() -> Result<IpcPolicy, HostError> {
 }
 
 fn main() -> ExitCode {
+    // Rust executables have no supportedOS manifest, so Windows disguises
+    // Cloud Files placeholders as ordinary files. Every identity guard in
+    // this process depends on seeing the real reparse points.
+    hfdrive_windows::expose_placeholders();
     // AWS SDK/S3 request futures have deep native call stacks. Give Tokio
     // workers an explicit bounded stack instead of relying on the small
     // platform default or a process-global RUST_MIN_STACK override.

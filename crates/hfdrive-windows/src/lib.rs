@@ -38,3 +38,12 @@ pub mod ownership;
 pub mod shell;
 
 pub use error::{CredentialError, IpcError, OwnershipError};
+
+/// Make Cloud Files placeholders visible to this process's file metadata
+/// queries. Call before the first filesystem operation; safe to call
+/// repeatedly. Without this, a Rust executable's default manifest puts
+/// Windows in placeholder-disguise mode and every placeholder looks like an
+/// ordinary file, so identity guards cannot work.
+pub fn expose_placeholders() {
+    ffi::placeholder::expose();
+}

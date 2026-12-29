@@ -5513,24 +5513,40 @@ async fn mark_entry_in_sync<R: RemoteOps>(
 }
 
 /// Proves the crash window after `CfConvertToPlaceholder`/`CfUpdatePlaceholder`
-/// succeeded but before its new USN reached the observation cursor. The old
-/// capture's USN must mismatch in that state. The selected HFDR identity, the
-/// original NTFS object and a coherent digest of the exact published bytes are
-/// the replacement proof; every other capture guard remains unchanged.
-async fn completed_conversion_usn<R: RemoteOps>(
+/// changed the local placeholder but before its new USN reached the
+/// observation cursor. The old capture's USN must mismatch in that state. The
+/// selected HFDR identity, the original NTFS object and a coherent digest of
+/// the exact published bytes are the replacement proof; every other capture
+/// guard remains unchanged.
+///
+/// `in_sync` distinguishes a conversion that fully landed from one whose
+/// CFAPI call changed the identity/USN but failed before marking the
+/// placeholder in-sync. The caller may finish the latter with a fresh guarded
+/// transition; an already-in-sync conversion only needs its cursor rebound.
+struct ConversionRecovery {
+    usn: i64,
+    at_selected_identity: bool,
+    in_sync: bool,
+}
+
+async fn conversion_recovery<R: RemoteOps>(
     ctx: &RoundContext<'_, R>,
     path: &std::path::Path,
     identity: &hfdrive_windows::cfapi::identity::PlaceholderIdentity,
+    pending_identity: Option<&hfdrive_windows::cfapi::identity::PlaceholderIdentity>,
     evidence: &CaptureEvidence,
     object: &ObjectRef,
-) -> Result<Option<i64>, PublishError> {
+) -> Result<Option<ConversionRecovery>, PublishError> {
     let read_identity = hfdrive_windows::cfapi::read_placeholder_identity;
     #[cfg(test)]
     let read_identity = tests::identity_reader(read_identity);
     let converted = read_identity(path, Some(ctx.workspace)).map_err(|_| {
         PublishError::LocalApply("the converted publication identity could not be read")
     })?;
-    if converted.as_ref() != Some(identity) {
+    let at_selected_identity = converted.as_ref() == Some(identity);
+    let at_pending_identity =
+        pending_identity.is_some_and(|pending| converted.as_ref() == Some(pending));
+    if !at_selected_identity && !at_pending_identity {
         return Ok(None);
     }
     let target = path.to_path_buf();
@@ -5549,15 +5565,15 @@ async fn completed_conversion_usn<R: RemoteOps>(
     {
         return Ok(None);
     }
-    // The replay shortcut additionally requires the live placeholder to be
-    // actually in-sync: identity+digest+size+mtime alone would accept an
-    // edited-back file that was explicitly stamped not-in-sync after its USN
-    // advanced, and the shortcut would then clear the cursor over real local
-    // edits.
-    if !live_placeholder_in_sync(&live) {
-        return Ok(None);
-    }
-    Ok(live.usn)
+    Ok(live.usn.map(|usn| ConversionRecovery {
+        usn,
+        at_selected_identity,
+        // A not-in-sync placeholder (or one still carrying the pending
+        // version) is not accepted as proof by itself. The caller may re-run
+        // the guarded transition against this exact live state; only an
+        // already-in-sync conversion at the selected identity needs no write.
+        in_sync: live_placeholder_in_sync(&live),
+    }))
 }
 
 /// True only when the live object is this provider's placeholder that is
@@ -6091,6 +6107,7 @@ async fn mark_capture_in_sync<R: RemoteOps>(
     let mark = apply::mark_published_in_sync;
     #[cfg(test)]
     let mark = tests::publication_marker(mark);
+    let pending_identity = intent.pending_identity(ctx.workspace);
     let absolute = ctx.root.join(&path);
     let marked = mark(
         &absolute,
@@ -6114,12 +6131,44 @@ async fn mark_capture_in_sync<R: RemoteOps>(
             // A moved capture's strict USN guard can never match again: the
             // coherent replay proof — the exact identity plus a coherent
             // digest of the published bytes and the live in-sync state — is
-            // what finishes the cursor rebind at the move's target.
+            // what finishes the cursor rebind at the move's target. The same
+            // proof also recognizes a conversion whose CFAPI call changed
+            // identity/USN but failed before marking in-sync, whether the
+            // placeholder still carries the durable pending identity or has
+            // already advanced to the selected one. Only an unmoved capture
+            // may finish that interrupted transition, using a fresh guard on
+            // the exact proven live state.
             let object = entry
                 .object_ref
                 .as_ref()
                 .ok_or(PublishError::UnsupportedFormat)?;
-            completed_conversion_usn(ctx, &absolute, &identity, &evidence, object).await?
+            match conversion_recovery(
+                ctx,
+                &absolute,
+                &identity,
+                pending_identity.as_ref(),
+                &evidence,
+                object,
+            )
+            .await?
+            {
+                Some(recovery) if recovery.at_selected_identity && recovery.in_sync => {
+                    Some(recovery.usn)
+                }
+                Some(recovery) if !renamed && generation == entry.observed_generation => {
+                    let mut rebound = evidence.clone();
+                    rebound.rebind_usn(recovery.usn);
+                    mark(
+                        &absolute,
+                        &identity,
+                        &rebound,
+                        generation,
+                        entry.observed_generation,
+                    )
+                    .map_err(PublishError::LocalApply)?
+                }
+                _ => None,
+            }
         }
         None => None,
     };

@@ -14,6 +14,7 @@ pub(crate) mod handle;
 pub(crate) mod nls;
 pub(crate) mod package;
 pub(crate) mod pipe;
+pub(crate) mod placeholder;
 pub(crate) mod process;
 pub(crate) mod shell;
 pub(crate) mod sid;

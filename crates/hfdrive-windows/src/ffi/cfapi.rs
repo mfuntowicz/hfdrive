@@ -1417,6 +1417,7 @@ pub(crate) fn open_with_oplock(
     write: bool,
     exclusive: bool,
 ) -> Result<ProtectedHandle, u32> {
+    super::placeholder::expose();
     let w = wide(path);
     let mut flags = CF_OPEN_FILE_FLAG_FOREGROUND;
     if write {
